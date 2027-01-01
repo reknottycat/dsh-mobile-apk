@@ -2,7 +2,9 @@
 """ci-verify-snapshot.py — CI snapshot gate: ELF arch + secrets scan + plugin consistency + profile patch consistency.
 Usage:
   python3 ci-verify-snapshot.py <snapshot.tar.xz> <expect-arch> <plugins-dir>...
-  expect-arch: aarch64 | x86_64
+  expect-arch: aarch64 | arm64 | x86_64 | x86-64
+    (aliases are normalized to one ELF machine name; the criteria are unchanged -- see
+     normalize_expect_arch)
 Checks:
   1. usr/bin/node ELF machine matches expect-arch (streamed from tar).
   2. Sensitive paths absent: .credentials / sessions/ / storages/ / anon-id / settings.yaml / .npmrc / private sourcemaps.
@@ -14,6 +16,7 @@ Exit 0 = pass; exit 1 = fail with reasons.
 """
 import hashlib
 import io
+import json
 import lzma
 import os
 import re
@@ -21,7 +24,23 @@ import struct
 import sys
 import tarfile
 
+from runtime_peers import runtime_manifest
+
 MACHINES = {0x3E: 'x86_64', 0xB7: 'aarch64', 0x28: 'arm', 0x03: 'i386'}
+# ABI 别名（2026-11-01 实锤，确定性缺陷）：两条构建链传的是 Android 打包口径的 ABI 名
+# （build-apk-013.ps1:529 传 $abi、build-apk.mjs:403 传 ABI，取值域都是 arm64 / x86_64），
+# 而本门禁比的是 ELF 机器名 aarch64 / x86_64。x86_64 恰好两边同名所以一直没暴露，
+# arm64 则**每一次**都被拒：SNAPSHOT_GATE_ERROR -> Deny-Abi SNAPSHOT_PKG_NAME_MISMATCH，
+# 双 ABI 链在 arm64 上恒断。受控反证：同一快照传 aarch64 exit 0，传 arm64 exit 2。
+#
+# 这里只做**命名对齐**：别名映射到同一个 ELF 机器名后，走的仍是原来那条
+# arch != expect 比对，判据强度不变。未知值仍按原样报错 exit 2。
+EXPECT_ALIASES = {
+    'aarch64': 'aarch64',
+    'arm64': 'aarch64',
+    'x86_64': 'x86_64',
+    'x86-64': 'x86_64',
+}
 SENSITIVE = (
     'home/.dsh/.credentials',
     'home/.dsh/sessions/',
@@ -49,51 +68,20 @@ AUTHORITATIVE_PATCH_NAME = 'profile-web.cordis.patch.yml'
 
 
 def app_id_from_gradle() -> str:
-    """Read applicationId from the APK repo's build.gradle.kts. Works both in
-    CI (workflow root is the dsh-mobile-apk checkout, this script lives under
-    <root>/dsh-mobile/scripts/) and locally (<root>/dsh-mobile-apk/)."""
-    script = os.path.abspath(__file__)
-    root2 = os.path.dirname(os.path.dirname(script))
-    root3 = os.path.dirname(root2)
-    candidates = (
-        os.path.join(root3, 'app', 'build.gradle.kts'),            # CI layout: <work>/app/...
-        os.path.join(root2, 'dsh-mobile-apk', 'app', 'build.gradle.kts'),  # local layout: <root>/dsh-mobile-apk/app/...
-    )
-    for gradle in candidates:
-        try:
-            text = open(gradle, 'r', encoding='utf-8').read()
-        except OSError:
-            continue
-        m = re.search(r'applicationId\s*=\s*"([^"]+)"', text)
-        if m:
-            return m.group(1)
-    return None
+    """Only this checkout may declare the package ID used by its snapshots."""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    try:
+        with open(os.path.join(root, 'app', 'build.gradle.kts'), encoding='utf-8') as source:
+            match = re.search(r'applicationId\s*=\s*"([^"]+)"', source.read())
+    except OSError:
+        return None
+    return match.group(1) if match else None
 
 
 def authoritative_patch_path() -> str:
-    """Locate the authoritative profile-web.cordis.patch.yml in both layouts.
-    A missing authoritative file is a FAILURE (no silent SKIP): the gate must compare
-    against the真源, otherwise a stale/incorrect path can pass again."""
-    script = os.path.abspath(__file__)
-    script_dir = os.path.dirname(script)
-    root2 = os.path.dirname(script_dir)
-    root3 = os.path.dirname(root2)
-    candidates = (
-        os.path.join(script_dir, AUTHORITATIVE_PATCH_NAME),                                # CI: <work>/dsh-mobile/scripts/
-        os.path.normpath(os.path.join(root2, '..', 'scripts', AUTHORITATIVE_PATCH_NAME)),  # local: <root>/scripts/
-        os.path.join(root3, 'scripts', AUTHORITATIVE_PATCH_NAME),
-        os.path.join(root2, 'scripts', AUTHORITATIVE_PATCH_NAME),
-        os.path.join(root3, 'dsh-mobile', 'scripts', AUTHORITATIVE_PATCH_NAME),
-    )
-    seen = []
-    for cand in candidates:
-        cand = os.path.normpath(cand)
-        if cand in seen:
-            continue
-        seen.append(cand)
-        if os.path.isfile(cand):
-            return cand
-    return None
+    """Do not accept a profile from a parent or sibling checkout."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), AUTHORITATIVE_PATCH_NAME)
+    return path if os.path.isfile(path) else None
 
 
 def check_patch_pkg(label: str, patch_text: str, app_id: str, fail: list) -> None:
@@ -117,20 +105,69 @@ def elf_machine(data: bytes) -> str:
     return MACHINES.get(machine, '0x%x' % machine)
 
 
-def scan(snapshot: str, expect: str, plugin_dirs):
+def normalize_expect_arch(expect: str):
+    """Map an ABI alias onto the ELF machine name this gate compares against.
+
+    Returns None for anything not in EXPECT_ALIASES -- the caller keeps the historical
+    'unknown ABI' exit 2 so a typo (riscv64, arm, aarch64-) can never be silently accepted.
+    This is a naming alignment only: it does not weaken the arch check below.
+    """
+    return EXPECT_ALIASES.get(str(expect).strip().lower())
+
+
+def scan(snapshot: str, expect: str, plugin_dirs, gradle_reader=app_id_from_gradle):
+    """Gate a snapshot archive.
+
+    Tests may inject a fixture package ID. Builds must use the local Gradle file.
+    """
+    # 输入前置校验（2026-10-27，issue #154 C2）。本门禁被接进两条构建链后是**硬阻断点**，
+    # 输入缺失时必须给出「一眼能分清是环境问题还是真判红」的信息，不能抛 Python traceback
+    # ——构建者看到 FileNotFoundError 栈看不出「我忘了先跑 build-snapshot-013.mjs」。
+    # 约定：exit 2 = 环境/用法错误（区别于 exit 1 = 判据不通过）。
+    raw_expect = expect
+    expect = normalize_expect_arch(expect)
+    if expect is None:
+        print('SNAPSHOT_GATE_ERROR: 未知 ABI "' + str(raw_expect) + '"（只接受 aarch64 | arm64 | x86_64 | x86-64）')
+        sys.exit(2)
+    if not os.path.isfile(snapshot):
+        print('SNAPSHOT_GATE_ERROR: 快照文件不存在: ' + str(snapshot))
+        print('  → 先跑 node scripts/build-snapshot-013.mjs <abi> 产出快照，或检查 --snapshot 路径')
+        sys.exit(2)
+    if not plugin_dirs:
+        print('SNAPSHOT_GATE_ERROR: 未提供任何插件目录（至少要给一个 plugins/<name>）')
+        sys.exit(2)
+    missing_dirs = [d for d in plugin_dirs if not os.path.isdir(d)]
+    if missing_dirs:
+        print('SNAPSHOT_GATE_ERROR: 插件目录不存在: ' + ', '.join(missing_dirs))
+        print('  → 插件 lib/ 需先 npm run build；目录名拼写也要核对')
+        sys.exit(2)
+
     fail = []
     checked_elf = False
     # profile -> set(注入包名)：插件必须在**每个**装配 profile 里在场
     found_pkgs = {}
     # profile -> cordis.patch.yml 原始字节
     profile_patches = {}
-    app_id = app_id_from_gradle()
+    app_id = gradle_reader()
     if app_id is None:
         fail.append('applicationId not found in app/build.gradle.kts')
 
     expected = {}
     for d in plugin_dirs:
-        name = os.path.basename(os.path.normpath(d))
+        manifest_path = os.path.join(d, 'package.json')
+        try:
+            with open(manifest_path, 'rb') as f:
+                package_bytes = runtime_manifest(f.read())
+            package_name = json.loads(package_bytes)['name']
+            if not isinstance(package_name, str) or not re.fullmatch(r'@dsh-android/[^/]+', package_name):
+                raise ValueError('expected an @dsh-android package name')
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            fail.append(f'plugin manifest {manifest_path}: {error}')
+            continue
+        name = package_name.split('/', 1)[1]
+        if name in expected:
+            fail.append(f'duplicate plugin package name: {package_name}')
+            continue
         files = {}
         lib = os.path.join(d, 'lib')
         if not os.path.isdir(lib):
@@ -143,8 +180,7 @@ def scan(snapshot: str, expect: str, plugin_dirs):
                 full = os.path.join(root, fn)
                 rel = os.path.relpath(full, lib).replace('\\', '/')
                 files['lib/' + rel] = hashlib.sha256(open(full, 'rb').read()).hexdigest()
-        with open(os.path.join(d, 'package.json'), 'rb') as f:
-            files['package.json'] = hashlib.sha256(f.read()).hexdigest()
+        files['package.json'] = hashlib.sha256(package_bytes).hexdigest()
         expected[name] = files
 
     with lzma.open(snapshot, 'rb') as f:
@@ -152,6 +188,11 @@ def scan(snapshot: str, expect: str, plugin_dirs):
     with tarfile.open(fileobj=io.BytesIO(raw), mode='r:*') as tf:
         for m in tf:
             n = m.name
+            # Build artifacts only: never inspect or remove user-installed plugins.
+            # Catch the profile symlink itself and unlinked pnpm store copies.
+            if 'dsh-code-diff-viewer' in n and re.search(
+                    r'(?:^|/)node_modules/(?:\.pnpm/)?dsh-code-diff-viewer(?:@|/|$)', n):
+                fail.append(f'independent plugin in snapshot: {n}')
             if not m.isfile():
                 continue
             if n == 'usr/bin/node' and not checked_elf:
@@ -182,6 +223,8 @@ def scan(snapshot: str, expect: str, plugin_dirs):
                     if rel.endswith('.map'):
                         fail.append(f'private sourcemap ({profile}): {n}')
                         continue
+                    if profile not in ASSEMBLY_PROFILES:
+                        continue
                     h = hashlib.sha256(tf.extractfile(m).read()).hexdigest()
                     want = expected[pkg].get(rel)
                     if want is None:
@@ -210,7 +253,7 @@ def scan(snapshot: str, expect: str, plugin_dirs):
     auth_bytes = None
     if auth_path is None:
         fail.append(f'authoritative patch not found ({AUTHORITATIVE_PATCH_NAME}) — searched next to the '
-                    f'script and the coordinator scripts/ dir; 无权威真源不得放行')
+                    f'script; 无权威真源不得放行')
     else:
         with open(auth_path, 'rb') as f:
             auth_bytes = f.read()
@@ -241,7 +284,20 @@ def scan(snapshot: str, expect: str, plugin_dirs):
           f'profiles checked={sorted(profile_patches)}, ELF={expect})')
 
 
+def run_self_test() -> int:
+    import unittest
+
+    suite = unittest.defaultTestLoader.discover(
+        os.path.dirname(os.path.abspath(__file__)),
+        pattern='test_ci_verify_snapshot.py',
+    )
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    return 0 if result.wasSuccessful() else 1
+
+
 if __name__ == '__main__':
+    if sys.argv[1:] == ['--self-test']:
+        sys.exit(run_self_test())
     if len(sys.argv) < 4:
         print(__doc__)
         sys.exit(2)

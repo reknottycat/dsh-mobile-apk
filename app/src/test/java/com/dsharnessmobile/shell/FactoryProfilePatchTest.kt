@@ -85,6 +85,73 @@ class FactoryProfilePatchTest {
     assertTrue(result.changes.isNotEmpty())
   }
 
+  /**
+   * issue #1623：工厂件里**多子条目的 `- insert:` 组**，组内声明的 disabled 同样具有权威。
+   *
+   * 缺陷形态：`merge()` 收集工厂 disabled 语义时的条件是 `want != null && block.entries.size == 1`。
+   * 任何 insert 组只要有两个及以上子条目，组子条目声明的 disabled 就被静默丢弃——既不纠正 live，
+   * 也不进 factoryDisabled。当前工厂件的 disabled 全在顶层单条目块上，所以今天不触发；双条目组
+   * （shell-termux + host-web-compat）只要加一行 disabled 就掉进这个洞，且零日志。
+   *
+   * 判据是**行为**：同样两份文本，只有在组里放两个子条目时才判红——把块级限制加回去即复现。
+   */
+  @Test
+  fun multiEntryInsertGroupStillOwnsItsDisabledSemantics() {
+    val factory = """
+      - insert:
+        - id: shell-termux
+          name: '@dsh-android/dsh-shell-termux'
+          disabled: false
+        - id: host-web-compat
+          name: '@dsh-android/dsh-host-web-compat'
+          disabled: false
+    """.trimIndent() + "\n"
+    // live 两个子条目都残留旧版 disabled: true（用户升级前的工厂件形态）。
+    val live = """
+      - insert:
+        - id: shell-termux
+          name: '@dsh-android/dsh-shell-termux'
+          disabled: true
+        - id: host-web-compat
+          name: '@dsh-android/dsh-host-web-compat'
+          disabled: true
+    """.trimIndent() + "\n"
+
+    val result = FactoryProfilePatch.merge(live, factory)
+
+    // 组内第一个子条目的工厂语义必须落到 live 上（旧实现只在「块里只有一个条目」时才收集）。
+    val group = FactoryProfilePatch.topLevelBlocks(result.text).first { it.contains("shell-termux") }
+    assertTrue(
+      "多子条目组内的工厂 disabled 必须纠正 live（实测：" + result.text.replace("\n", " | ") + "）",
+      group.contains("disabled: false"),
+    )
+    assertFalse("不得把仍然 disabled: true 的子条目留在组里", group.contains("disabled: true"))
+    assertTrue("必须留下可追溯的纠正说明", result.changes.any { it.contains("disabled") })
+  }
+
+  /**
+   * 反证（负控）对照：单条目 insert 组的行为**不得**因为上面放宽而改变。
+   * 两条一起跑才能把「放宽了块级限制」与「干脆不纠正」区分开。
+   */
+  @Test
+  fun singleEntryInsertGroupKeepsItsDisabledSemantics() {
+    val factory = """
+      - insert:
+        - id: shell-termux
+          name: '@dsh-android/dsh-shell-termux'
+          disabled: true
+    """.trimIndent() + "\n"
+    val live = """
+      - insert:
+        - id: shell-termux
+          name: '@dsh-android/dsh-shell-termux'
+    """.trimIndent() + "\n"
+
+    val result = FactoryProfilePatch.merge(live, factory)
+    val group = FactoryProfilePatch.topLevelBlocks(result.text).first { it.contains("shell-termux") }
+    assertTrue("单条目组的工厂 disabled 语义恒在（这条不许被上面的放宽改坏）", group.contains("disabled: true"))
+  }
+
   @Test
   fun userOwnedBlocksSurviveUntouched() {
     val factory = "- id: bash-sandbox\n  disabled: true\n"
@@ -212,6 +279,145 @@ class FactoryProfilePatchTest {
 
     assertEquals(currentFactory, result.text)
     assertTrue(result.changes.isEmpty())
+  }
+
+  @Test
+  fun retiredFactoryPluginIsRemovedOnUpgradeButUserDataKeepsItsBackup() {
+    val live = """
+      # 旧工厂块
+      - insert:
+          - id: dsh-undo-savepoint
+            name: dsh-undo-savepoint
+      - insert:
+          - id: dshmarketplace
+            name: dshmarketplace-plugin
+    """.trimIndent() + "\n"
+    val result = FactoryProfilePatch.repairRetiredEntries(
+      live,
+      retiredFactories = FactoryProfilePatch.RETIRED_FACTORY_ENTRIES,
+    )
+    assertFalse("退役工厂插件的安装项必须消失", result.text.contains("dsh-undo-savepoint"))
+    assertTrue("其它装配条目必须原样保留", result.text.contains("dshmarketplace-plugin"))
+    assertTrue("必须报告这次迁移", result.changes.any { it.contains("dsh-undo-savepoint") })
+  }
+
+  @Test
+  fun retiredFactoryPluginIsNotReaddedByFactoryMerge() {
+    val mirror = listOf(
+      File("../scripts/profile-web.cordis.patch.yml"),
+      File("scripts/profile-web.cordis.patch.yml"),
+    ).firstOrNull { it.isFile } ?: return
+    val factory = mirror.readText()
+    val live = "- id: dshmarketplace\n  name: dshmarketplace-plugin\n"
+    val result = FactoryProfilePatch.merge(live, factory)
+    assertFalse("新快照工厂件不得把退役 undo 插件重新追加", result.text.contains("id: dsh-undo-savepoint"))
+  }
+
+  @Test
+  fun retiredFactoryPluginKeepsUserOwnedOrConfiguredEntries() {
+    val configured = """
+      - insert:
+          - id: dsh-undo-savepoint
+            name: dsh-undo-savepoint
+            config:
+              keep: true
+    """.trimIndent() + "\n"
+    val configuredResult = FactoryProfilePatch.repairRetiredEntries(
+      configured,
+      retiredFactories = FactoryProfilePatch.RETIRED_FACTORY_ENTRIES,
+    )
+    assertEquals("带用户配置的同名条目不得被迁移改写", configured, configuredResult.text)
+    val userOwned = """
+      - insert:
+          - id: dsh-undo-savepoint
+            name: '@vendor/my-undo'
+    """.trimIndent() + "\n"
+    assertEquals(
+      "用户自装的同名 id 不得被误删",
+      userOwned,
+      FactoryProfilePatch.repairRetiredEntries(
+        userOwned,
+        retiredFactories = FactoryProfilePatch.RETIRED_FACTORY_ENTRIES,
+      ).text,
+    )
+  }
+
+  @Test
+  fun retiredFactoryMigrationOnlyOwnsNamedEntriesWithNoUserConfig() {
+    val retiredWithoutName = """
+      - insert:
+          - id: some-other-plugin
+            config:
+              keep: true
+      - insert:
+          - id: dshmarketplace
+            disabled: true
+          - id: dsh-undo-savepoint
+            name: dsh-undo-savepoint
+    """.trimIndent() + "\n"
+
+    val result = FactoryProfilePatch.repairRetiredEntries(
+      retiredWithoutName,
+      retiredFactories = FactoryProfilePatch.RETIRED_FACTORY_ENTRIES,
+    )
+
+    assertFalse("仅已知 id 且名称匹配的 undo 工厂条目才可移除", result.text.contains("id: dsh-undo-savepoint"))
+    assertTrue("无 name 的正常 id 条目必须保留", result.text.contains("id: some-other-plugin"))
+    assertTrue("无 name 的普通 disabled 行必须保留", result.text.contains("id: dshmarketplace"))
+    assertTrue("用户 config 必须原样保留", result.text.contains("keep: true"))
+  }
+
+  @Test
+  fun emptyRetiredFactoriesNeverRemovesAnEntryWithoutAName() {
+    val live = """
+      - insert:
+          - id: dsh-undo-savepoint
+            disabled: true
+    """.trimIndent() + "\n"
+
+    val result = FactoryProfilePatch.repairRetiredEntries(
+      live,
+      retired = emptySet(),
+      retiredFactories = emptyMap(),
+    )
+
+    assertEquals("空退役表是纯 no-op", live, result.text)
+    assertTrue(result.changes.isEmpty())
+  }
+
+  @Test
+  fun nameLessRetiredIdWithoutConfigIsPreservedBecauseOwnershipIsNotProven() {
+    val live = """
+      - insert:
+          - id: dsh-undo-savepoint
+            disabled: true
+    """.trimIndent() + "\n"
+
+    val result = FactoryProfilePatch.repairRetiredEntries(
+      live,
+      retiredFactories = FactoryProfilePatch.RETIRED_FACTORY_ENTRIES,
+    )
+
+    assertEquals("键在场但 name 缺失时不能凭 null==null 判定为工厂条目", live, result.text)
+    assertTrue(result.changes.isEmpty())
+  }
+
+  @Test
+  fun retiredFactoryMigrationKeepsUserConfiguredUndoEvenWhenNameMatches() {
+    val configured = """
+      - insert:
+          - id: dsh-undo-savepoint
+            name: dsh-undo-savepoint
+            config:
+              keep: true
+    """.trimIndent() + "\n"
+
+    val result = FactoryProfilePatch.repairRetiredEntries(
+      configured,
+      retiredFactories = FactoryProfilePatch.RETIRED_FACTORY_ENTRIES,
+    )
+
+    assertEquals("历史 undo 条目带用户 config 时必须保留", configured, result.text)
   }
 
   /**
@@ -479,6 +685,19 @@ class FactoryProfilePatchTest {
    * 「disable 上游行 + 换 `agent-default-model-mobile` 新 id insert」两条顶层块，改为**同 id 就地
    * 覆盖 config**（一条顶层块）⇒ 顶层条目数少一条。旧写法使 session-controller 的
    * `agentDefaultModel` 供给依赖一条自定义 id 的条目，它 pending 即整个 session 面静默消失。
+   * 21 增回 22 是 0.14.3 追版 0.2.0-rc.2 的产品改动：上游 `bundle/web-app/cordis.patch.yml` 新增
+   * `desktop-product-telemetry` 与 `product-analytics` 两行（桌面产品遥测/分析，不是 Android 服务），
+   * 我方按 Android 面显式 disable 这两行——不禁则设备上会去连桌面遥测端点。两条都经
+   * `check-contract.mjs` §8 核对「上游确实存在该 id」后才允许写入，不存在空指向。
+   * 22 增为 23 条条目（块数 23 → 24）是 issue #1344 的产品改动：`@deepseek-ai/dsh-terminal-bash` 的
+   * 两个 loader 入口（`optional-terminal-bash` / `optional-terminal-pwsh`，来自可选 bundle
+   * `@deepseek-ai/dsh-experimental-terminal-bundle/cordis.patch.yml`）都按包内
+   * `Config.backendType = z.string().default("shell")` 注册 PTY 后端，后者恒撞名
+   * （`TerminalError: a PTY backend named "shell" is already registered`）⇒ 插件页红色「组件启用失败」。
+   * 上游只靠那道 `!!js process.platform !== 'win32'` 兜底，现场（红米 K Pad / Android 16）两个入口同时
+   * 激活；本仓在 profile 层用**字面量** `disabled: true` 默认关掉 pwsh 入口（Android 快照里没有 pwsh
+   * 可执行文件）。该行经 `check-contract.mjs` §8 核对（上游行集已把可选 terminal bundle 纳入）后写入，
+   * 字面判据见 `scripts/check-terminal-entries.test.mjs`。
    */
   @Test
   fun realFactoryFileSelfMergeIsByteIdentical() {
@@ -493,7 +712,43 @@ class FactoryProfilePatchTest {
     assertTrue("零改动时不得有改动说明", result.changes.isEmpty())
 
     val blocks = FactoryProfilePatch.topLevelBlocks(text)
-    assertEquals("顶层条目数（工厂件结构改变时同步本断言）", 21, blocks.size)
+    // Match the rows emitted by stage.mjs. A nested config.disabled flag does
+    // not disable its parent. Ignore comments but preserve field indentation.
+    fun content(block: String) = block.lineSequence()
+      .map { it.trimEnd() }
+      .filterNot { it.isEmpty() || it.trimStart().startsWith("#") }
+      .toList()
+
+    val desktopCuaIds = setOf("ui-cua", "cua-runtime")
+    val phoneRow = blocks.single { FactoryProfilePatch.blockIds(it) == listOf("android-phone-control") }
+    val phone = content(phoneRow)
+    val extra = blocks.filter { FactoryProfilePatch.blockIds(it).any(desktopCuaIds::contains) }
+    val selectors = text.lineSequence().count { it.trimStart().startsWith("androidCuaProfile:") }
+    val screen = phone.filter { it.trimStart().startsWith("screenId:") }
+    val timings = phone.any { it.trimStart().startsWith("traceTimings:") }
+    if (extra.isNotEmpty() || selectors != 0 || screen.isNotEmpty() || timings) {
+      assertEquals("Expected a single CUA profile selector", 1, selectors)
+      val screenNumber = screen.singleOrNull()?.substringAfter("screenId: virtual-", "")?.toULongOrNull()
+      assertTrue("Expected one positive uint64 virtual screen number", screenNumber != null && screenNumber > 0uL)
+      val selector = phone.single { it.trimStart().startsWith("androidCuaProfile:") }
+      assertTrue(selector in listOf("        androidCuaProfile: virtual-rc2", "        androidCuaProfile: managed-rc2"))
+      if (selector.endsWith("managed-rc2")) {
+        assertEquals(1uL, screenNumber)
+        assertFalse(timings)
+      }
+      val expected = listOf(
+        "      config:",
+        selector,
+        "        screenId: virtual-$screenNumber",
+      ) + if (timings) listOf("        traceTimings: true") else emptyList()
+      assertEquals("Expected the staged phone-control config", expected, phone.dropWhile { it != "      config:" })
+      assertEquals("Expected both desktop providers", 2, extra.size)
+      val disabledRows = desktopCuaIds.map { listOf("- id: $it", "  disabled: true") }.toSet()
+      assertEquals("Expected disabled top-level desktop providers", disabledRows, extra.map(::content).toSet())
+      assertEquals("Expected the standard profile plus both desktop exclusions", 23, blocks.size)
+    } else {
+      assertEquals("Expected the standard profile", 21, blocks.size)
+    }
     val groups = blocks.map { FactoryProfilePatch.blockIds(it) }.filter { it.size > 1 }
     assertEquals("唯一多子条目组 = shell-termux + host-web-compat", 1, groups.size)
     assertEquals(listOf("shell-termux", "host-web-compat"), groups.single())
@@ -502,7 +757,7 @@ class FactoryProfilePatchTest {
   /**
    * D10 的**真实形态**反证：拿仓库里的权威工厂件，人为抹掉 @BQ@host-web-compat@BQ@ 这一条
    * （设备上真实发生过的「同一组里少一个插件」形态），merge 必须把它补回**同一个** insert 组，
-   * 且其余 20 个顶层条目（21 - 1 = shell-termux 所在组）一字不动。
+   * 且其余顶层条目（20 - 1 = shell-termux 所在组）一字不动。
    *
    * 旧实现在这里 @BQ@changes=0@BQ@ 且零日志：工厂件里 @BQ@shell-termux@BQ@ 已让该块被判定「存在」。
    */
@@ -524,7 +779,11 @@ class FactoryProfilePatchTest {
 
     assertTrue("D10：缺失的组内兄弟必须被补回", result.text.contains("id: host-web-compat"))
     assertTrue("补回的是同一个组（shell-termux 仍是组首）", result.text.contains("id: shell-termux"))
-    assertEquals("顶层条目数不变（补进组内，不是追加成新块）", 21, FactoryProfilePatch.topLevelBlocks(result.text).size)
+    assertEquals(
+      "顶层条目数不变（补进组内，不是追加成新块）",
+      FactoryProfilePatch.topLevelBlocks(factory).size,
+      FactoryProfilePatch.topLevelBlocks(result.text).size,
+    )
     val group = FactoryProfilePatch.topLevelBlocks(result.text)
       .first { FactoryProfilePatch.blockIds(it).contains("shell-termux") }
     assertEquals(listOf("shell-termux", "host-web-compat"), FactoryProfilePatch.blockIds(group))
@@ -738,5 +997,159 @@ class FactoryProfilePatchTest {
       "不满足形态时返回空（用于「不动」判定）",
       FactoryProfilePatch.legacyMobileConfigLines("- id: unrelated\n").isEmpty(),
     )
+  }
+
+  @Test
+  fun quotedIdIsTheSameIdAsABareOne() {
+    // YAML 里 `- id: 'x'` 与 `- id: x` 是同一个值。旧实现三处 id 正则都用 (\S+) 原样取串 ⇒
+    // 带引号的 live id 与工厂件裸 id 不相等 ⇒ 判"缺失" ⇒ 每次 merge 都再追加一份同一插件。
+    val factory = "- insert:\n    - id: shell-termux\n      name: '@dsh/shell-termux'\n"
+    for (live in listOf(
+      "- insert:\n    - id: 'shell-termux'\n      name: '@dsh/shell-termux'\n",
+      "- insert:\n    - id: \"shell-termux\"\n      name: '@dsh/shell-termux'\n",
+    )) {
+      val out = FactoryProfilePatch.merge(live, factory)
+      val count = Regex("""id:\s*['"]?shell-termux""").findAll(out.text).count()
+      assertEquals("引号只是 YAML 写法 ⇒ 不得重复追加（实际 $count 次）：\n" + out.text, 1, count)
+    }
+    // 反向：工厂带引号、live 裸 —— 两个方向都必须认成同一个 id
+    val quotedFactory = "- insert:\n    - id: 'shell-termux'\n      name: '@dsh/shell-termux'\n"
+    val bareLive = "- insert:\n    - id: shell-termux\n      name: '@dsh/shell-termux'\n"
+    val reversed = FactoryProfilePatch.merge(bareLive, quotedFactory)
+    assertEquals("反向同样不得重复追加：\n" + reversed.text, 1,
+      Regex("""id:\s*['"]?shell-termux""").findAll(reversed.text).count())
+  }
+
+  @Test
+  fun genuinelyMissingEntryIsStillAppended() {
+    // 修法不得把"真的缺"也判成"已在场"（那是把补齐功能弄死）。
+    val factory = "- insert:\n    - id: shell-termux\n      name: a\n    - id: shell-web-compat\n      name: b\n"
+    val live = "- insert:\n    - id: 'shell-termux'\n      name: a\n"
+    val out = FactoryProfilePatch.merge(live, factory)
+    assertEquals("缺的那条仍要补进来：\n" + out.text, 1,
+      Regex("""id:\s*['"]?shell-web-compat""").findAll(out.text).count())
+    assertEquals("已在场的那条只能是 1 份：\n" + out.text, 1,
+      Regex("""id:\s*['"]?shell-termux""").findAll(out.text).count())
+  }
+
+  @Test
+  fun quotedIdWithSpacesIsOneId() {
+    // `- id: 'a b'` 也只得是一个 id（(\S+) 会截成 `'a`）。
+    val factory = "- insert:\n    - id: 'a b'\n      name: x\n"
+    val out = FactoryProfilePatch.merge(factory, factory)
+    assertEquals("含空格的引号 id 不得被截断成两个：\n" + out.text, 1,
+      Regex("""id:\s*["']?a""").findAll(out.text).count())
+  }
+
+  @Test
+  fun normalizeAndMergeReportRemovedLegacyMobileIdOnlyWhenNormalized() {
+    val normalized = FactoryProfilePatch.normalizeLegacyAgentDefaultModel(legacySinglePointLive)
+    assertEquals(setOf(FactoryProfilePatch.LEGACY_MOBILE_ID), normalized.removedIds)
+
+    val merged = FactoryProfilePatch.merge(legacySinglePointLive, newShapeFactory)
+    assertTrue(
+      "merge 归一旧单点写法后必须在 removedIds 记录 LEGACY_MOBILE_ID",
+      FactoryProfilePatch.LEGACY_MOBILE_ID in merged.removedIds,
+    )
+
+    val userOwned = """
+      - id: agent-default-model
+        disabled: true
+      - insert:
+          - id: agent-default-model-mobile
+            name: 'some-user-package'
+            config:
+              provider: user-choice
+    """.trimIndent() + "\n"
+    val userNormalized = FactoryProfilePatch.normalizeLegacyAgentDefaultModel(userOwned)
+    assertTrue("未触发归一不得把 LEGACY_MOBILE_ID 计入 removedIds", userNormalized.removedIds.isEmpty())
+    val userMerged = FactoryProfilePatch.merge(userOwned, newShapeFactory)
+    assertFalse("用户同名条目不得进入 removedIds", FactoryProfilePatch.LEGACY_MOBILE_ID in userMerged.removedIds)
+    assertTrue("用户同名条目必须保留", userMerged.text.contains("some-user-package"))
+  }
+
+  @Test
+  fun repairRetiredEntriesReportsOnlyActuallyDroppedIds() {
+    val live = """
+      - insert:
+          - id: dsh-undo-savepoint
+            name: dsh-undo-savepoint
+          - id: android-manage
+            name: '@dsh-android/dsh-android-manage'
+            config:
+              keep: true
+          - id: android-vdisplay
+            name: '@user/my-vdisplay'
+      - id: ui-layout
+        disabled: true
+    """.trimIndent() + "\n"
+    val result = FactoryProfilePatch.repairRetiredEntries(
+      live,
+      retiredFactories = FactoryProfilePatch.RETIRED_FACTORY_ENTRIES,
+    )
+    assertEquals(
+      setOf("dsh-undo-savepoint", "ui-layout"),
+      result.removedIds,
+    )
+  }
+
+  private val responsivePackage = "@dsh-android/dsh-client-ui-responsive"
+  private val responsiveFactory = "- insert:\n    - id: android-ui-responsive\n      name: '$responsivePackage'\n"
+
+  @Test
+  fun androidResponsiveMigrationPreservesConfigAndUpstreamService() {
+    val live = """
+      - insert:
+          - id: 'ui-responsive' # legacy Android
+            name: '$responsivePackage'
+            config:
+              id: ui-responsive
+              keep: true
+          - id: other
+            name: example-plugin
+      - id: ui-responsive
+        name: '@deepseek-ai/dsh-client-ui-responsive'
+    """.trimIndent() + "\n"
+    val result = FactoryProfilePatch.merge(live, responsiveFactory)
+    assertEquals(live.replaceFirst("'ui-responsive'", "'android-ui-responsive'"), result.text)
+    assertEquals(result.text, FactoryProfilePatch.merge(result.text, responsiveFactory).text)
+    assertFalse("upstream id must remain protected", "ui-responsive" in result.removedIds)
+  }
+
+  @Test
+  fun androidResponsiveMigrationDoesNotDuplicateMixedSnapshots() {
+    val old = responsiveFactory.replace("android-ui-responsive", "ui-responsive")
+    val other = "- insert:\n    - id: other\n      name: example-plugin\n"
+    for (live in listOf(old + other, old + responsiveFactory + other, responsiveFactory + old + other)) {
+      val result = FactoryProfilePatch.merge(live, responsiveFactory)
+      assertEquals(responsiveFactory + other, result.text)
+      assertEquals(setOf("ui-responsive"), result.removedIds)
+      assertEquals(result.text, FactoryProfilePatch.merge(result.text, responsiveFactory).text)
+    }
+  }
+
+  @Test
+  fun androidResponsiveMigrationRequiresTheExactPackageAndFactory() {
+    val old = responsiveFactory.replace("android-ui-responsive", "ui-responsive")
+    val custom = old.replace(responsivePackage, "custom-user-package")
+    val result = FactoryProfilePatch.merge(custom, responsiveFactory)
+    assertEquals(custom + responsiveFactory, result.text)
+    assertTrue(result.removedIds.isEmpty())
+    assertEquals(old, FactoryProfilePatch.merge(old, old).text)
+    assertEquals(responsiveFactory, FactoryProfilePatch.merge("", responsiveFactory).text)
+  }
+
+  @Test
+  fun androidResponsiveMigrationUsesTheRealProfileAndKeepsTheWriteGuard() {
+    val factory = listOf(File("../scripts/profile-web.cordis.patch.yml"), File("scripts/profile-web.cordis.patch.yml"))
+      .first { it.isFile }.readText()
+    assertTrue(factory.contains("- id: android-ui-responsive"))
+    val old = factory.replace("- id: android-ui-responsive", "- id: ui-responsive")
+    val result = FactoryProfilePatch.merge(old, factory)
+    assertEquals(factory, result.text)
+    assertEquals(setOf("ui-responsive"), FactoryProfilePatch.verifiedResponsiveRename(old, result.text))
+    assertTrue(FactoryProfilePatch.verifiedResponsiveRename(old, result.text.replace(responsivePackage, "other")).isEmpty())
+    assertTrue(FactoryProfilePatch.verifiedResponsiveRename(old + "- id: ui-responsive\n", result.text).isEmpty())
+    assertFalse("ui-responsive" in FactoryProfilePatch.ALLOWED_REMOVED_IDS)
   }
 }

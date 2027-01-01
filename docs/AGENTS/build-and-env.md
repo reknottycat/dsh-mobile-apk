@@ -1,88 +1,204 @@
 # build-and-env.md — 构建与验证命令 + 环境流程
 
+## fx2 本地来源链
+
+`node scripts/source-build/run-local-source-chain.mjs --list` / `--dry-run` 只读 committed HEAD 的 workflow；实际执行在原仓之外的独立浅检出。未提交源码不参与构建。用 `--build-workspace /tmp/dsh-build --from <阶段>` 指定可复核的续跑目录，必须属于同一 source/commit；输出留在该目录，不自动回写 base。隔离检出禁用 LFS smudge，sources 阶段负责重建 base，不能跳过缺失的实际输入。
+
+三项目组件的来源证明改为本次 APK commit、原目录、包身份、逐文件 SHA-256 与真实输出 SHA-256；不再用独立 host 仓旧 pin 与当前 APK 副本硬比。目录、tgz 以及独立仓入口不变。完整外部消费者迁移仍待确认。
+
+开发期按 AGENTS §2.2 选择测试，文档生成块用 `node scripts/check-maintenance-docs.mjs --write` 更新，再不带参数检查；该维护提示不替代功能门禁。最终完整验收与发布资格仍由双 ABI、设备三层及覆盖升级证据决定。
+
 > grep 用法：`grep -n "门禁\|Fast\|abi" docs/AGENTS/build-and-env.md`。
-
-# AGENTS.md — dsh-mobile-apk 开发地图
-
-> **AI 主动更新条款（必须最先执行）**：本文件面向人类与 AI 开发助手，是唯一权威的仓库开发地图。**任何代码变更导致本文件描述失真（文件作用、函数签名、桥协议、构建命令、关键实现落点）时，AI 必须在本轮同步更新本文件，并在文末「更新记录表」登记（时间 + 版本号）。** 变更未触及本文件描述范围时无需更新（避免无意义改写）。若发现本文件与源码不一致，以源码为准并当场修正本文件——不要忽略。
 >
-> **过期风险声明**：代码演进可能快于文档更新，本文件内容可能过时；一切以源码为准。
-
----
-
-## 1. 仓库概览与技术栈
-
-- **角色**：DeepSeek Harness 安卓壳应用（包名 `com.dsharnessmobile.shell`）。
-- **职责边界**：只保留安卓平台权能与桥——前台服务、看门狗、WebView（主 + 隔离 BrowserHost）、SAF 桥、快照解压与更新、崩溃回退闸门（UndoGate）、Shizuku 特权 transport 与虚拟屏、无障碍/ADB 授权原生写面、通知中心与通知内应答、返回网关、审计、内置控制台、日志。**AI 可见能力全部来自插件**。
-- **运行时形态**：壳内嵌 Termux 运行时快照（`assets/snapshot.tar.xz` → `files/usr` + `files/home`）；引擎（Node.js `@deepseek-ai/dsh`，基线 0.1.7-rc.2）监听 `127.0.0.1:3080`；WebView 加载引擎 Web UI。
-- **构建链**：minSdk 26 / targetSdk 34 / compileSdk 36；Kotlin 2.0.21；AGP 8.8.2；Java 17。
-- **依赖**：androidx.activity-ktx / core-ktx、dynamicanimation、commons-compress、xz；Shizuku `dev.rikka.shizuku:api/provider 13.1.5`（直连 transport）。
-- **兄弟仓库**（协调仓库下的子目录）：`dsh-shell-termux`（0.2.0，Termux 执行器 + 工具链单一表）、`dsh-client-ui-responsive`（0.3.3，移动 UI 注入层 + 来件消费端）、`dsh-host-web-compat`（0.1.13，页面注入/兼容）、`plugins/`（bridge 0.2.4 / manage 0.3.0 / model-capability 0.2.1 / file-open 0.1.0 / browser 0.1.0 / linux-env 0.1.2 / vdisplay 0.1.0，协调仓库内）、`vendor/`（dshmarketplace-plugin、dsh-undo-savepoint 固化副本 + PATCHES.md）。
-- **上游** `deepseek-ai/deepseek-harness`（本地 checkout `dsh/`）：只读参考，**零改动**；一切适配以补丁层/插件/壳侧实现。
-- **版本状态**：**0.14.0-preview 已发布（vc38，2026-09-13，9 资产）**：缺陷收口 + 门禁闭环（17 项聚合、SKIP=0）+ 返回手势/通知分级与通知内应答/外部文件草稿；浏览器与虚拟屏为实验特性不接产品路径。**0.13.8 已发布（vc37，2026-09-12，16 资产）**：控制协议 V2 + E6 能力补齐 + P2 收口 + 移动端体验修复。**工作区在 0.14.0-preview 上继续施工 Shizuku 特权 transport / 虚拟屏 viewer / 隔离 BrowserHost / 开放屏幕范围（未提交、未验收）**。详见 apk 仓 `release/`、`AGENTS.md §1` 与协调仓 `docs/0.14.0-preview-*.md`。
-- **环境无关声明**：本文档适用于任意环境（Windows/WSL/Linux/macOS、有/无真机）开发维护者；环境差异点（WSL、ADB 真机、run-as）已在对应章节标注。
+> 引擎基线、构建输入与分支核验见[迁移清单](../adapt/harness-040rc1.md)。历史交接记录仅用于复盘。
 
 ## 2. 构建与验证命令
 
+**本仓 PR 增量机密扫描**：`.github/workflows/pr-gate.yml` 的 `static` 仅保留 checkout（完整 Git 历史、禁止持久化凭据）→ Node 24 → `node scripts/check-added-secrets.mjs --self-test` → `node scripts/check-added-secrets.mjs --event "$GITHUB_EVENT_PATH"`。显示名继续使用「冲突标记与敏感信息扫描」，只为兼容 branch protection 已配置的 required status；名称不代表仍检查冲突标记。扫描器仅使用 Node 内置模块；PR 扫描 `merge-base(base.sha, head.sha)..head.sha` 的文本新增行，不取 checkout 的 synthetic merge；push 扫描 `before..after`，全零 `before` 按新 head 相对空树处理。缺失/非法提交或找不到 merge-base 一律 exit 2，不退回全树扫描。所有路径均纳入，扫描的是起止提交间的净新增行（net diff），不遍历中间提交历史；中间提交新增后又删除的机密不会命中。二进制跳过，LFS pointer 仅按文本扫描，不解包或拉取其对象；旧行与删除行不参与；四类模式仍为 `sk-`、`ghp_`、`AKIA`、`xox`，只报告路径、行号、类型，不输出令牌。
+
+`static` 不再执行冲突标记、业务回归、漂移对账、插件安装/构建/测试或发布门禁，也不把这些移除项搬进其他 required PR job。追补的独立 `changes` 作业经 checkout 完整历史 → Node 24 → `node scripts/pr-kotlin-changes.mjs --self-test` → `--event "$GITHUB_EVENT_PATH"`，只按路径筛选 Kotlin：复用扫描器同源 PR/push 提交范围，以 `git diff --name-only -z --no-renames` 纳入新增、修改、删除和重命名旧/新两侧；只有以 `.kt` 结尾的路径触发，`.kts` 不触发。脚本写出 `kotlin=true/false`，`compile` 使用 `needs: changes` 且仅在 `needs.changes.outputs.kotlin == 'true'` 时执行；没有 `.kt` 差异就跳过整个 compile（包括其既有门禁自测），事件或引用非法则 changes exit 2、不输出选择结果，不把失败当作无变更。compile 内部步骤保留；维护提示与推理回归不变，本地构建、云端构建、来源链和 release 的既有执行点不变。
+
+Build scripts, profiles and source-extracted host compatibility code use LF so POSIX consumers and exact-context tests agree across checkouts. Official patches, captured patch fixtures, the patch registry, the engine overlay manifest, distributed license texts, the verbatim browser stylesheet, cross-language screen-scope fixtures and the legacy recovery core retain exact bytes with `-text`. `node --test scripts/check-upstream-patch-bytes.test.mjs` checks actual bytes and checkout filtering with `core.autocrlf=true`; it is no longer an always-run PR static step.
+
+FileProvider path classification decodes XML attribute references exactly once before normalization. Decimal and hexadecimal representations of `.` or `..` retain the same broad-path policy as literal characters. `node --test scripts/check-manifest-hardening.test.mjs` exercises the complete gate with encoded broad paths, registered and unregistered callers, and narrow-path controls; it is no longer an always-run PR static step.
+
+**FileProvider 宽映射调用点门禁**：`scripts/check-manifest-hardening.mjs` 从 manifest 的 `FILE_PROVIDER_PATHS` metadata 读取实际 paths XML；当任一路径映射回到 provider 基目录、越出基目录或使用 `root-path` 时，递归扫描 Java/Kotlin 源码，并要求 `getUriForFile` 标识符命中的相对路径与数量逐项匹配登记表。源码注释或字符串中的示例也计入命中数。移动、增加或删除调用点时，更新脚本中的清单和用途说明。本地可先跑 `node scripts/check-manifest-hardening.mjs --self-test`，再跑真实树判据 `node scripts/check-manifest-hardening.mjs`；本仓 PR static 不再运行这两条。
+
 ```powershell
-# 一键双 ABI（协调仓库根；快照→注入→门禁→gradle→out/）：
+# 一键双 ABI（本仓根；快照→注入→门禁→Gradle→out/）：
 pwsh -File scripts\build-apk-013.ps1 -Suffix ""          # 产物 out\v<版本>\dsh-mobile-apk-v<ver>-<abi>.apk
 # dev 快速档（单 ABI 缺省 x86_64 + 注入 preset 1；产物仅 dev 装机，禁发布资产）：
 pwsh -File scripts\build-apk-013.ps1 -Fast
-# 快照（Termux 源 + TARGETS 预装（scripts/snapshot-config/preinstall.json）+ licenses + pnpm 装配 + 瘦身 + xz -T0 归档）：
+# 快照（Termux 源 + TARGETS 预装（scripts/snapshot-config/preinstall.json）+ licenses + pnpm 装配 + 瘦身 + 按 `DSH_CPU_THREADS` 上限归档）：
 node scripts\build-snapshot-013.mjs <arm64|x86_64>
 # 插件单测/冒烟：
 node scripts\smoke-bridge.mjs                             # bridge 冒烟（现 22 断言，grep -c assert 现数）
-cd ..\dsh-client-ui-responsive && npm test && npm run build
-cd ..\plugins\dsh-android-<pkg> && npm run build
+npm --prefix dsh-client-ui-responsive test && npm --prefix dsh-client-ui-responsive run build
+npm --prefix plugins\dsh-android-<pkg> run build
 ```
 
 > **多线程/并行优先铁律（2026-09-08 用户定例，改任何构建脚本都适用）**：编译、构建、打包、归档、解压**一律使用多线程脚本**，不得用单线程等价命令替代——目的就是省掉一切可以省掉的构建时间。现行落点：
-> - 快照归档 `tar -c ... | xz -T0 -6`（多线程压缩；裸 `tar -cJf` 单线程 ≈380s vs `xz -T0` ≈48s，2c 实测）；
-> - 快照/基座解压 `xz -dT0 | tar -x`（多线程解压，替代 `tar -xJf` 的单线程解码）；
-> - 注入链单 pass（`inject-all.py`，压缩次数 ×4→×1）+ dev 循环 `-Fast`（单 ABI + `DSH_INJECT_PRESET=1`）；
+> - 快照归档使用 GNU tar 的 `--sort=name` 和固定 mtime，通过管道直接送给 `xz -T8 -6`（默认 8 线程，由 `DSH_CPU_THREADS` 覆写）。`scripts/lib/snapshot-archive.mjs` 分别核对两段退出码，保留两边的错误信息。整个未压缩的 tar 无需落盘。
+> - 快照/基座解压 `xz -dT8 | tar -x`（与构建线程上限一致）（多线程解压，替代 `tar -xJf` 的单线程解码）；
+> - 最终注入 `inject-all.py` 用 Python LZMA 顺序读取和压缩，保留发布档单块 XZ preset 9，避免拆块后不同版本的库丢失共享字典。开发档 `-Fast` 使用单 ABI 和 `DSH_INJECT_PRESET=1`；
 > - gradle `org.gradle.parallel=true` / `caching` / `configuration-cache`（`gradle.properties`）；
 > - 门禁脚本能用流式并行就用（Python 侧 `tarfile` 单遍流式，勿反复解压同一归档）。
+**快照 node 工具链 shim 门禁（0.14.10）**：`scripts/check-snapshot-node-shims.mjs`——判据是产物面：`usr/bin/node` / `usr/bin/pnpm` / `usr/bin/npm` 三者存在且可执行，`usr/bin/npm` **必须是普通文件**（快照基座里它是指向 `npm-cli.js` 的软链，而该 target 的 shebang 被 `fix-shebang.py` 钉成构建期前缀 ⇒ 多用户设备上 `spawnSync('npm')` 直接 ENOENT），两个 shim 内不得出现 `/data/user/<n>/` 或旧 Termux 前缀字面量，且自定位行与 exec 目标必须在场。**为什么需要它**：构建期把「当前用户」烧进 exec 行（`/data/user/0/...`）时，user 0 机器全绿、多用户设备（user 10）上 `pnpm` 每次执行 exit 127，而没有任何一层为「前缀是否写死」负责。**执行点**：本地链 `build-apk-013.ps1` 与云端 `build-apk.mjs` 在 file-modes 之后对本次快照 tar 真跑（失败即拒打包）；无生产快照时可手动运行 `--self-test`（正样本 + 四种受控负控：硬编码前缀 / 缺 npm / npm 是软链 / 无执行位）自证判别力；它不再是本仓 PR static 的固定步骤。多用户回归的设备侧复现方式见 `docs/contrib/kelai141/2026-10-31-snapshot-node-shims-self-locating.md`。
+
 > 新增构建步骤若只能单线程，必须在脚本注释里写明原因（例：9p 写带宽是瓶颈，并行无收益）。
 
-**门禁（build-apk-013.ps1 内）**：聚合入口 `scripts/check-release-gates.mjs`（`--list` 现数，当前 27 项；**不要写死数字**；接进本地链 / 云端 `build-apk.mjs` / 两仓 CI / 发布链 `build-release.ps1`，发布链 `--run --require` 要求 SKIP=0）。内容 = vendor 统一补丁（`scripts/patches/apply-patches.mjs`：marketplace A-D/U2 + undo E1-E8/U1，registry.json 驱动，勿加 Select-First）→ 快照单 pass 注入（`inject-all.py`，补齐 + 修剪双向对齐）→ 注入产物完整性（`check-inject-completeness.mjs`）→ 挂载集（`check-patch-mounts.mjs`）→ 机密（`check-snapshot-secrets.mjs`）→ 第三方合规（`check-third-party.mjs`）→ 路由鉴权（`check-api-route-auth.mjs`）→ 工具 schema / 控制 op / 状态登记 / 桥对称 / 门禁 SKIP / 性能插桩 / Kotlin 注释 / 构建链中止 / strip no-op → 运行时资产（`check-runtime-assets.mjs`）→ 快照指纹（`check-snapshot-fingerprint.mjs`）→ elf-check → 许可资产拷贝（LICENSES → assets/licenses）→ gradle。
+**门禁（build-apk-013.ps1 内）**：聚合入口 `scripts/check-release-gates.mjs`（`--list` 现数，不维护数量；接进本地链 / 云端 `build-apk.mjs` / 两仓 CI / 发布链 `build-release.ps1`，发布链 `--run --require` 要求 SKIP=0）。内容 = vendor 统一补丁（`scripts/patches/apply-patches.mjs`：活动 vendor 项由 registry.json 驱动，完整清单见 RUNTIME-PATCHES.md §6.1；market-A/C 已退役，undo S1/S2 在活动清单内，勿加 Select-First）→ 快照单 pass 注入（`inject-all.py`，补齐 + 修剪双向对齐）→ 注入产物完整性（`check-inject-completeness.mjs`）→ 挂载集（`check-patch-mounts.mjs`）→ 机密（`check-snapshot-secrets.mjs`）→ 第三方合规（`check-third-party.mjs`）→ 路由鉴权（`check-api-route-auth.mjs`）→ 工具 schema / 控制 op / 状态登记 / 桥对称 / 门禁 SKIP / 性能插桩 / Kotlin 注释 / 构建链中止 / strip no-op → 运行时资产（`check-runtime-assets.mjs`）→ 快照指纹（`check-snapshot-fingerprint.mjs`）→ elf-check → 许可资产拷贝（LICENSES → assets/licenses）→ gradle。
+
+**内嵌快照可解压门禁（0.14.7 / task-9）**：`scripts/check-snapshot-decode.mjs`——用**与设备同一套** streaming 解码器（`org.tukaani:xz` + `commons-compress`，版本对账 `app/build.gradle.kts` 的声明值，不一致即判红）把 `assets/snapshot.tar.xz` 完整解压一遍，判据 = 无异常 + 条目数 > 0 + 实读字节数 == 条目声明 size 之和。**为什么需要它**：指纹门禁虽使用 Python 解码核对工厂插件，但不能替代设备实际使用的 Java 解码器（见坑 285）。**执行点**：本地链 `build-apk-013.ps1` 在 `assemble` 之后 per-ABI 段，云端 `build-apk.mjs` 在组装后均对本次实际资产严格解码；PR CI 的条件 compile 作业无生产快照，在 `.kt` 差异触发后运行 `--self-test-runtime` 生成合成小归档，并用同一 Java streaming probe 验证有效输入通过、截断/字节翻转被拒，另独立自测 SHA-256 指纹门禁正反例。这些合成输入只证明门禁判别力，**不代表最终 APK 的快照已通过解码**。正式构建链仍须对实际资产运行 `--require`，无 Java、jar 或快照时拒绝继续。普通 `--self-test` 保留为不依赖 Java/Gradle 缓存的纯判据自测。**证据边界**：既往真实资产实测曾报告 `entries=49521 bytes=710586232`，这不是本次 PR CI 或最终候选包的验证结果；新版本的运行时合成自测由 CI 独立报告。
+
+**维护文档对账**：Gradle 版本/依赖与活动补丁清单由 `node scripts/check-maintenance-docs.mjs --write` 生成；改声明或 registry 后更新生成区并运行不带 `--write` 的检查。该检查属于维护一致性检查，可按输入路径在 PR 中显示结果，不作为 APK 功能与数据安全门禁的替代。
+
+**Release 快照契约**：`.github/workflows/release.yml` 始终先构建本次运行的 arm64/x86_64 快照，release job 依赖 snapshot job 成功，再下载同一 run 的快照与 lock provenance。已移除无快照来源的 `skip_snapshot_rebuild` 调试输入；失败后可用 GitHub Actions 的重跑失败 job 复用同一 run 中保留的 artifact，artifact 过期则重新构建本次运行。不得用另一 commit 的快照填充发布输入。
+
+**构建/发布插件复用**：本仓 `pr-gate.yml` 的 static 不再安装或构建插件，也不运行协议、插件测试、output schema 或 wire 预算。常规 `build-apk.yml` 与来源链仍从 `scripts/plugin-dirs.json` 按顺序选择带 build script 的包，各准备并构建一次；`@deepseek-ai/dsh-tools` 是 manage 的固定 devDependency，不再额外解析安装。来源审计和常规 build 互斥，`abi` 输入决定常规矩阵。Release job 只准备依赖，`build-apk-013.ps1` 统一构建，后续 `npm pack` 复用同一批 `lib/`，不再次安装或构建。`check-tool-output-schema.mjs` 与 `check-plugin-tests.mjs` 的登记接管方指向已有的 `local-chain` 真实执行点，不新增 required PR job，构建/发布清单不变。
+
+**模型目录跨 job 交接（已随插件退役失效）**：该交接曾为已退役的能力发现插件生成 `lib/catalog-snapshot.json`（快照 job 的生成物不随 artifact 上传，Release job 从 arm64 快照提取 pi-ai metadata 与 `dist/providers/data` 再跑 `gen-model-catalog.mjs` 后注入）。插件 0.14.8 退役后，release.yml 的该步骤与 build-snapshot-013.mjs 的生成块均已删除，`scripts/gen-model-catalog.mjs` 不再被任何入口调用；本段保留为历史说明，重新引入能力目录产物前必须先过 `scripts/check-retired-plugins.mjs`。目录的 `engineRootHint` 使用快照内相对路径，避免将 runner 的本地绝对路径写进发布内容；本地正式构建仍由快照生成器生成同源目录。
+
+**出厂 Web 种子**：解压共用的 `base-dsh.tar.xz` 后、注入前，`scripts/lib/profile-seed.mjs` 按 `scripts/snapshot-config/slim.json` 的 `retiredWebSeed` 核对整包 SHA-256，只清理审定的退役附件依赖、独立 diff 插件的软链、对应 pnpm 实体和两份索引里的关联条目。换基座须重新核对；不改 LFS 输入、不扫描或删除设备上的用户插件。回归用 `node --test scripts/snapshot-storage.test.mjs`，最终仍由 `scripts/ci-verify-snapshot.py` 拒绝携带该独立插件的快照。
+
+**最终签名与资产身份**：上传前同一 `check-apk-signatures.mjs --keystore keystore/debug.keystore` 同时检查 v1/v2/v3 与固定证书身份；Windows 通过 SDK 的 `apksigner.jar` 传独立参数，避免 shell 解释 APK 路径。来源链保留构建前证书预检，最终 gate 再验证实际 APK；publish 下载并核对 MANIFEST 后提升原字节。真实 CI runner 验收状态以重构台账为准。
+
+**冷启动预算读数**：`scripts/check-boot-budget.mjs --self-test` 是门禁自身的廉价回归；设备门禁 `--require-real` 必须消费安装包启动后采集的日志。**`--require` 与 `--require-real` 是两件事**：聚合器的 `--require` 只表示「本次取得到的判据不许以 SKIP 结案」，不要求设备产物在场（无产物时记 `SKIP(#1)(real-data)` 并退自证，绝不冒充绿，也不中止整链）；`--require-real` 才是设备验收档，无产物即 exit 1。两者曾被混用（issue #1568：`--require` 被当成 `--require-real`），后果是清洁检出上发布链到第 31/37 条门禁即中止、其后 6 条一条不跑。`check-gate-skips.mjs` 对该门禁登记了严格档显式豁免（理由与到期条件见其 `SKIP_LINE_EXEMPT`）。C1 比较的是壳侧首次成功 HTTP 探测观测时刻与 TCP LISTEN 探测观测时刻，两者来自不同轮询（HTTP 启动轮询约 1s；TCP 探测每 500ms），差值包含探针采样量化和调度延迟；C1 超限不能单独归因于同步 compose，需与 C2 和 P1 phase 对读，4000ms 门槛仍按原值判定。event-loop 可能先输出 `loopP99Ms=-1 loopSamples=0`，再在 debounce 收口后输出最终采样；C4 必须从最后一条完整 `[perf] TOTAL` 成对读取两字段，不能把早期哨兵当最终结果。末条哨兵判 FAIL，末条有效样本则按样本数和预算判定。若补丁源改变，先从当前源码重建对应 ABI 快照，再构建/安装并重新采集日志；旧设备日志只能描述产生它的旧安装包，不能证明新快照行为。详见坑 251。
+
+**C4 换尺（2026-10-06）**：C4 的 `loopP99Ms` 原先取自 `perf_hooks` 的 event-loop-delay monitor，而它对「与 `enable()` 同 tick 内开始的同步块」**结构性失明**（设备上一段 2.0s 启动阻塞被读成 11ms；本机 95/500/1500/2000ms 各档一律读成约 11ms）。现改为 P1 **自建、arming 时锚定墙钟基线**的采样器，换尺前后读数不可比。权威预算及样本见 `scripts/check-boot-budget.mjs`：先前单机 n=8 的 3400ms 已被两台 MuMu x86_64、分别串行采样 n=24 的 **7200ms** 取代；完整样本最大值 6260.6ms，单机小样本遗漏了尾部。该阈值是回归哨兵；C1/C4 超限须与 P1 phase、C2 及设备调度共同排查，不能通过只重复成功结果抹去失败。阈值来自模拟器，**真机 arm64 未测**，发布前须补同口径采样。
 
 **本地发布链（`build-release.ps1`）的 gradle 调用必须与开发链同口径（0.14.2-fx-2 修）**：发布链原用**系统 gradle**
 + `--offline --rerun-tasks`，而开发链（`build-apk-013.ps1`）用项目 wrapper 且不带 `--offline` —— 系统 gradle 的依赖缓存里
 没有本工程的 AndroidX 产物，离线档下 arm64-v8a/x86_64 组装**必失败**（`No cached version of androidx.webkit:webkit:1.12.1
 available for offline mode`，22s 即 break），且该行把 gradle 输出重定向进 `$null`，日志里只剩一句 `APK build failed (…)`。
-现统一为 `.\gradlew.bat :app:assembleDebug --no-daemon -PversionNameSuffix="$Version"`。**改任何一条链的调用前先问：另一条链是不是这条命令**（详档见坑 194）。
+现统一走项目 wrapper。`build-release.ps1 -Version 0.14.5` 的参数是最终版本名，因此传给 Gradle 的 `versionNameSuffix` 为空；测试构建可显式用 `-VersionSuffix "-preview"`（最终目录/包名为 `0.14.5-preview`），或传完整标签 `-Version "0.14.5-preview"`。脚本基于 Gradle 中的 `0.14.5` 派生后缀，拒绝不匹配的完整版本，避免把 `0.14.5` 再拼到自身后面；派生逻辑由 `scripts/resolve-version-suffix.mjs` 与 Node 回归用例覆盖。该链**不直接调 Gradle**：它把快照与后缀交给共享终端引擎 `build-apk-engine.mjs assemble`，由引擎按 `buildType`（缺省 `release`）派生出 `:app:assembleRelease --no-daemon -PversionNameSuffix=$VersionSuffix` 与产物路径 `app/build/outputs/apk/release/app-release.apk`。**改任何一条链的调用前先问：另一条链是不是这条命令**——但先确认两条链**本来就该同口径**：出包链与开发迭代链在构建变体上是**刻意不同**的（见下段），别把分工当漏改。
 
-**云端构建（0.13.0 起，宿主=本仓库，自包含）**：`.github/workflows/build-apk.yml`（`workflow_dispatch` 手动，matrix arm64/x86_64）托管整套构建链并只操作本仓库——快照从源重建（`base/` 底座归档为输入，Git LFS）、6 个缺 lib/ 的插件 npm 构建、注入/门禁/gradle 全部云端完成，仅 `upload-artifact` 供本地下载 debug，不出 Release；**不依赖协调库**（私库，GITHUB_TOKEN 无法签出）。`build-apk.mjs` 以 `DSH_APK_DIR=$GITHUB_WORKSPACE` 指向本仓库（gradle 在此）。本地仍在协调库根跑 `pwsh scripts\build-apk-013.ps1`（`scripts/` 前缀）。
+**构建链自身的三条行为判据（2026-11-05，issue #1613 / #1614 / #1616）**：这六条缺陷的共同形态是「该判红的地方永远绿」，故判据必须是**行为判据**而不是源码切片，且各自带一条「改回旧写法必须恢复缺陷行为」的反证。
 
-**来源审计构建（ARM64）**：手动运行 .github/workflows/build-apk-source.yml；也可通过 .github/workflows/build-apk.yml 的 source_audit=true 输入调用同一可复用流程，普通 LFS 构建 job 会跳过。流程不启用 Git LFS，也不读取旧 base 快照；固定 Harness commit 477b4f420553e8a52c2fbccc464d7561b239c443（0.1.7-rc.2）源码构建 DSH CLI、Web UI 与第一方包。0.1.7-rc.2 把 Electron 桌面端的 bundle 追加进了根清单的 `build:lib:host`；来源链产出的是 Android APK，`@deepseek-ai/dsh-desktop` 是 private 包、不在引擎 overlay 里、也不在 `apps/cli` 的生产部署闭包内，而紧随其后的 `--recursive run bundle` 本来就会把每个工作区包打一遍——因此构建期临时摘掉该子句并还原根清单（摘除前后哈希与两句原值写入 `harness-build-script-exclusion.json`，原始清单随 artifact 附出），使打包出的清单与上游发布完全一致。当前 overlay 仍固定五个较早版本的 Cordis 包，构建会从上游 commits 7bedce822f2c6b076df167dff46eecf81bbd5de4、183f08e9c6dde7e36cd2318eaee70b0da08fb35e 提取对应源码，并记录源码树、文件哈希与包清单，防止用新版本代码冒充旧 pin。部署前临时扩充 CLI 的生产依赖闭包，部署后恢复上游清单与锁文件并附哈希。壳插件 host-web-compat 的成品 `lib/index.js` 对照固定上游提交逐字节核验；其 `package.json` 因被挂进 APK 引擎树而跟随 overlay 的 Cordis pin，故比对口径是「等于该提交清单，唯一允许差异为 Cordis 依赖且必须等于 overlay pin」，两份哈希与差异原因记入 `host-web-compat-pin.json`（镜像领先于公开组件仓时，逐字节断言本身已不可能成立——这是 0.14.2 追版后的实测形态）。干净 Termux bootstrap 由固定 SHA-256 校验，仓库 InRelease 由 bootstrap 内官方密钥验签，包哈希取自已签名索引；为补齐旧快照带入但干净构建缺失的运行依赖，此变体另固定 partial-json@0.1.7 并记入策略报告。node-pty@1.2.0-beta.15 从锁定 npm 源码使用已验签 Termux Node 头文件及 Google NDK r30 编译 ARM64 绑定，并核验 ELF、Node-API 与系统库依赖；Koffi Android 绑定、Sharp WASM、Canvas Android 包和 Android/Gradle 依赖等可信上游二进制输入均单独披露并附哈希，不声称由本地源码编译。来源 tarball、源码提交、包版本、锁文件及依赖闭包检查报告随 artifact 上传。该流程只生成 ARM64 debug APK，签名用仓库内置的固定 debug keystore（`keystore/debug.keystore`，与本地链、正常 CI 链同一把 ⇒ 产物可覆盖安装、签名可复现），并在产出侧用 apksigner 断言 APK 的签名证书等于该 keystore 的固定指纹——判据只做「归一化后指纹子串出现在输出里」，不锚定任何行标签（新版 apksigner 把 `Signer #1 certificate …` 改成了 `V3.0 Signer: certificate …`，锚定式解析会取空并静默判死，坑 203）；apksigner 在构建前解析并**自证**（签一个探针包再读回指纹），工具或 keystore 的问题 2 分钟内暴露。与正式产物的区别在 `-source` 版本后缀与 artifact 名，不在签名（坑 202）；本机直接编译入口为 node scripts/source-build/build-node-pty-android.mjs --direct <node-pty包> <node-addon-api包> <Termux Node头文件> <NDK r30> <报告路径>。
+- `.github/workflows/build-apk.yml` 的 `suffix` 走 `env:`（不是内插进 `run:`）：双引号不阻止命令替换，`suffix=$(curl …|sh)` 会以 job 身份执行；`$VAR` 形态又会被 shell 先展开。判据 `scripts/workflow-input-injection.test.mjs` 从真实 workflow 抽出该步骤，用敌意 suffix 真跑（node 换成记录实参的桩），要求 payload 不出现且实参逐字节等于输入。
+- `build-release.ps1` 的宿主注入**先收退出码再判**（旧写法 `python … | Select-Object -Last 3` 丢弃退出码，只剩 `Test-Path`，半写 `.new` 会被 `Move-Item` 覆盖输入），并补 `tar -tf` 成员数对账（退出码 0 也可能是截断产物）。判据 `scripts/build-release-inject-guard.test.mjs` 从真实脚本抽出注入段真跑四种状态；两条判据各有「只有它能看见」的反证（退出码非 0 但产物完整 / 退出码 0 但产物截断）。
+- `build-apk-013.ps1` 的快照导出段先判 `$producedAbis`（旧实现只看 `Test-Path $apkOut`，而 `$rejectedAbis` 的 exit 1 在导出段**之后**，被拒 ABI 的 `snapshot-<abi>.tar.xz` 会留在发布目录里）。判据 `scripts/snapshot-export-produced-guard.test.mjs` 用临时 out/ 与桩驱动「被拒 / 零产出 / 已产出」三态，并带一条「去掉守卫必须恢复落盘」的反证。
+
+这三份行为测试仍可按上列脚本单独运行，但已不再是 `pr-gate.yml` 的「构建链行为判据」固定步骤，也未转移到另一个 required PR job；pwsh / bash / python 缺席的布局仍由各用例显式 skip 并打印原因（不静默当通过）。
+
+**构建变体：出包走 release，开发迭代走 debug（0.14.11，issue #1118）**：三条正式链（本地 `build-apk-013.ps1`、云端 `build-apk.mjs`、发布 `build-release.ps1`）都经 `build-apk-engine.mjs` 的 `assembleApk()`，其 `buildType` **缺省 `release`**，因此 Gradle 任务是 `:app:assembleRelease`、产物是 `app/build/outputs/apk/release/app-release.apk`。**同一参数单点派生三样东西**——Gradle 任务、清理陈旧产物的目录、取产物的目录——所以三处不会各自漂移（此前是三个写死 `release` 的字面量，改变体要改三处，漏一处只表现为「清 A 目录却从 B 目录取」的假绿）。可选 `debug` 保留给受控负控与将来 `official` 之类的变体，命令行开关是 `--build-type`；未知值在 Gradle 之前就抛错。开发迭代脚本 `scripts/build-apk-dev-fast.mjs` **刻意**留在 `:app:assembleDebug`（它的产物就是 `application-debuggable`，会被 `check-apk-form.mjs` 判红，故禁作发布资产）——这是分工，不是漏改，脚本头注释已写明。为什么必须切：debug 与 release 在 `app/build.gradle.kts` 里**共用** `signingConfigs.repoDebug`，签名门禁对变体完全无感，0.14.9 的发布产物因此是「签名全绿但 debuggable」的 debug 变体；形态判据现由 `check-apk-form.mjs` 在最终产物关口把守（两条构建链都跑），而受控负控保证「构建类型被改回 debug」时它真的会红。
+
+**云端调试包（dev）两条链：`.github/workflows/build-apk-debug-arm64.yml` / `build-apk-debug-x86_64.yml`（0.15.0）**：手动触发（`workflow_dispatch`），只产可直接装机的调试包，不进 Release（除非显式勾 `publish`）。版本号两条事实由 `scripts/build-apk-debug.mjs` 单点决定：`versionName = <当前树 gradle 的 versionName 基线>-<随机 8 位 [A-Za-z0-9]>-dev`（例 `0.15.0-x7K2mQ9z-dev`，随机段走 `crypto.randomInt`），`versionCode = 已发布 release 绑定的 versionCode + 1`（绑定值 = 该 release tag 那份 `app/build.gradle.kts` 的 `versionCode` 默认值；v0.14.11 绑 70 ⇒ 调试包 71）。**解析不到绑定值即硬失败**，绝不回落到当前树的默认值：静默回落会让调试包的号等于下一个正式版，装机表现为 `INSTALL_FAILED_VERSION_DOWNGRADE` 或反向覆盖，而日志全绿。Gradle 任务 `:app:assembleDebug`，`application-debuggable` 是**期望值**（`check-apk-form.mjs` 的判据在这里被反向断言：badging 必须含该行，且 versionName/versionCode/包名逐字相符；拿不到 badging 一律判红）。
+
+- **为什么另起两条 workflow 而不给 `build-apk.yml` 加开关**：发布链的产物形态门禁要求「不得含 `application-debuggable`」，与调试包要的东西方向相反；塞进同一个 workflow 的同一组 `if` 里，最可能的结局是某次改动把发布链的形态门禁绕过去（0.14.9 的事故形态）。分成两条后发布链判据一行不用动。
+- **共享实现（不复制）**：快照构建 `build-snapshot-013.mjs`、插件注入与注入后门禁 `build-apk.mjs --emit-snapshot`（`--emit-snapshot` 在「注入后门禁全部通过」与 Gradle 之间交出快照，故两条链的插件树是同一份装配路径）、终端组装 `build-apk-engine.mjs` 的 `assembleApk()`、签名门禁 `check-apk-signatures.mjs`。调试链自己只负责「变体 + 版本号 + 产物名」这三件发布链刻意不做的事。
+- **ABI 不变量**：`elf-check.mjs` 判快照内 `usr/bin/node` 的 `e_machine` 与 `--abi` 一致；`-PnativeControlAbis` 由同一个 `--abi` 单点派生（arm64 → `arm64-v8a`），workflow yaml 不写第二份 ABI 表。rustc/NDK/rust target 版本一律经 `node scripts/build-apk-debug.mjs --abi <abi> --print-facts` 从 `native/phone-control-core/build-config.json` 读出（抄一份进 yaml 会表现为「runner 装了没人用的 target，真正要的那个缺席」）。
+- 调试包默认从当前源码构建快照（`snapshot_source=tree`）。显式选择 `release` 时仍须核验归档中的实际基线及 ABI。旧包不满足当前契约时须重新构建。
+- **产物名**：`dsh-mobile-apk-v<versionName>-<abi>.apk`（例 `dsh-mobile-apk-v0.15.0-x7K2mQ9z-dev-arm64.apk`）。多出 `-<段>-dev` 一段，而 `UpdateChecker.assetNameCandidates` 产出的是 `dsh-mobile-apk-v<tag>-<abi>.apk` ⇒ 应用内更新**不会**把调试包当成正式版推给任何设备。
+- **证据**：`node --test scripts/build-apk-debug.test.mjs`（25 例：随机段长度/字符集、versionCode +1 与「解析不到即抛」、versionName 组装与发布链同一套 `resolve-version-suffix`、产物名、ABI 交叉断言、产物形态正反控、MANIFEST 解析正反控、GITHUB_OUTPUT 形态）。云端实测两条 release 档全绿：arm64 `debug-apk-arm64-0.15.0-FNgFvi7K-dev`（168,971,063 B）、x86_64 `debug-apk-x86_64-0.15.0-3IQYBuUQ-dev`（165,518,639 B），均打印 `PASS 产物是 debuggable 变体，versionName=0.15.0-<8位>-dev versionCode=71`。本链**未做设备验证**（只产包不装设备）。
+
+**快照构建入口已收敛为单一链（0.14.5，删除已死的并行 workflow）**：apk 仓原有的 `.github/workflows/build-snapshot.yml`
+已删除，连同只服务它的 `docs/ci-snapshot-build.md` 与 `scripts/upload-snapshot-input.mjs`。四路证据：
+① 它的输入是 draft release tag `snapshot-input` 的资产，由 `upload-snapshot-input.mjs` 上传，而**全仓没有任何 workflow 调用该上传脚本**（输入源在 CI 里无人维护）；
+② 它的触发 `push: branches: ['release/*']` 指向 v0.12.4/v0.12.5 时代的分支——`release.yml` 只建 draft Release，**此后不再创建 `release/*` 分支**，该触发已死；
+③ 功能被 `build-apk.yml` 覆盖且后者更完整——它只走 `inject-snapshot.py` 的**三包注入**，不做引擎 overlay / 引擎补丁 / 语法降级（EXECUTION-MAP 曾自记「仍带坑 63 语义」）；
+④ 它**绕过**共享终端组装引擎 `build-apk-engine.mjs`，直接调 Gradle（当时的变体是 `:app:assembleDebug`；现出包链已由共用引擎统一为 `:app:assembleRelease`，见上段）。
+⇒ 属 §14「测试和 Release 使用不同构建逻辑」「重复而没有新增信息的过度防御」。现在快照构建只有两条活链：
+`build-apk.yml`（自包含，源重建）与 `release.yml`（发布，Build Once → 同 artifact 提升）。
+**将来若需要快照专用产物，走这两条，不要再新建第三条。**
+**LFS 底座按需拉取**：`build-apk.yml` 与 `release.yml` 的快照 job 使用 `lfs: false`，缓存未命中时只拉当前 ABI 的 `base-usr` 和共用 `base-dsh`；缓存键取当前 pointer 文件哈希。Release 的 APK job 消费上游 job 的 snapshot artifact，不拉底座。`require-lfs-materialized.mjs` 拒绝用 pointer 文本冒充归档。
+旧版文档把 `lfs: true` 说成 `git lfs fetch --all` 并据历史对象估算下载量，此结论已于 2026-10-07 撤回：checkout v4 实际执行 `git lfs fetch origin <ref>`，普通 Git 的 `fetch-depth: 0` 不证明历史 LFS 全量下载。依据：[官方 command manager](https://github.com/actions/checkout/blob/v4/src/git-command-manager.ts#L352-L357)、[官方调用点](https://github.com/actions/checkout/blob/v4/src/git-source-provider.ts#L186-L193)。当前优化减少无用 ABI 与重复 job 的下载；实际流量收益应以 runner 日志核实。
+**云端构建（0.13.0 起，宿主=本仓库，自包含）**：`.github/workflows/build-apk.yml`（`workflow_dispatch` 手动，matrix arm64/x86_64）托管整套构建链并只操作本仓库——快照从源重建（`base/` 底座归档为输入，Git LFS）、按统一清单准备并构建插件、注入/门禁/gradle 全部云端完成，仅 `upload-artifact` 供本地下载 debug，不出 Release；**不依赖协调库**（私库，GITHUB_TOKEN 无法签出）。`build-apk.mjs` 以 `DSH_APK_DIR=$GITHUB_WORKSPACE` 指向本仓库（gradle 在此）。本地从壳仓根目录执行 `pwsh scripts\build-apk-013.ps1`（`scripts/` 前缀）。
+
+**CI 权限与正式发布**：构建/PR workflow 的 `GITHUB_TOKEN` 明确只读，checkout 禁止持久化凭据；`release.yml` 的快照构建、APK 构建、测试和签名核验均在只读 job 完成并上传 `release-v<version>` artifact。独立 `publish` job 只下载同一 artifact 并创建 draft Release / 上传资产，写权限仅授予该 job。发布阶段不重新构建或重签资产。来源构建 workflow 的源码 Node 测试仍使用 `node --test scripts/source-build/*.test.mjs`，新增测试自动进入该测试集；本仓 PR static 不再运行来源链回归。
+
+**APK 三方案签名核验**：最终 APK 必须通过 `scripts/check-apk-signatures.mjs`，并断言 JAR/v1、APK v2、APK v3 均为 true，且签名证书指纹匹配**独立锚** `scripts/fixtures/apk-expected-cert.sha256`（期望证书的唯一真源，与 keystore 解耦；脚本内另存同一摘要作不变量常量，二者不一致即判红并点名「期望证书锚被改动」）。实际 APK 验证必须传 `--keystore`，但它只参与**交叉核对**（keystore 与锚不一致同样判红），不再产生期望值；锚缺失或格式非法一律判红，不得退化成「无期望值」而放行。**keystore 的 alias 与口令没有任何内置默认值**（issue #1031 后半）：检查器要求显式 `--keystore-alias`/`--keystore-pass` 或环境变量 `DSH_APK_KEYSTORE_ALIAS`/`DSH_APK_KEYSTORE_PASS`，两者都缺席即判红并点名缺哪一项、用哪个开关补。此前的 `|| 'androiddebugkey'`/`|| 'android'` 只对仓库自带 debug keystore 成立，换成任何一把真实发布钥都会让合法签名假红（实测 exit 1，补上环境变量才 exit 0）。仓库那份 debug keystore 的公开凭据（`androiddebugkey`/`android`，与 `app/build.gradle.kts` 的 `signingConfigs.repoDebug` 同源）集中在 `build-apk-engine.mjs` 的 `REPO_DEBUG_KEYSTORE_CREDENTIALS`，由它显式传给检查器——配对关系写在一处可读见，不是散落的猜测；换钥调用方用 CLI 参数或环境变量覆盖，不必改代码。`build-apk-source.yml` 的 `expected_signing_certificate` 经 `--print-expected-cert` 读同一份夹具，消除第二份真源。共享 `build-apk-engine.mjs verify` 默认传仓库固定的 `keystore/debug.keystore`，本地、portable 与发布终端链因此共用同一身份判据；直接调用检查器的 workflow 显式传入该路径。核验命令显式传 `apksigner verify --min-sdk-version 18`：APK 的 `minSdk=26`，而默认核验会按 26 判断老系统兼容性，可能把只供旧系统使用的 v1 SHA-256 签名报告为 false；API 18 起支持此 v1 摘要算法。此参数只选择核验兼容性下限，不改 APK 内容或签名。仍要求 apksigner 返回码为 0，并保留原始输出、scheme 判定与退出码。
+
+**APK 根目录传递约定**：云端 workflow 与本地来源链都显式传 `DSH_APK_DIR`；`check-runtime-assets.mjs` 必须优先使用该绝对根目录，默认根为本仓。`--require` 仍严格要求该根下 `app/src/main/assets/patched`、快照和 registry 在场；缺件不得 SKIP 或自动生成。 `build-apk-013.ps1` 同样保留前置布局自检测得到的 `$apkDir`，不得在版本解析后重新硬编码 `Root\dsh-mobile-apk`。 发布链临时文件也不得假设 `$env:TEMP` 在所有 PowerShell runner 上存在；跨平台脚本使用 `[IO.Path]::GetTempPath()`。
+
+**来源审计构建（ARM64）** 使用同一官方 `dsh-v0.4.0-rc.1`，提交 `a27af8b2726eccfcbdbffc1c79b5100248bb81bc`。来源流程以 `scripts/source-build/check-build-pin.mjs` 校验 pnpm 11.28.5、Node 范围 `^24.22.3 || >=26.13.1` 和 pnpm 锁的 SHA-256。上游原始锁为 `88b40220178458517c960c51cecaa731983d906430e1f2ea82c61036cf7425e0`。来源构建从已验证的 Termux 材料、固定上游源码和登记的外部输入装配，独立保存来源记录。随包 Node 与宿主工具分别核验。
+
+**同工作区复跑**：两处源码 clone 可复用，但固定 commit 的 fetch/detach/assert 仍执行；bootstrap 与 NDK 只在固定哈希命中时复用，损坏/半包重下，解包前校验不省略。Harness 阶段从本次 `GITHUB_SHA` 恢复权威 overlay，先复位专用源码 checkout（保留 ignored 依赖），deploy 只清理验证过的专用目标。`source-chain-rerun.test.mjs` 使用本 workflow 的实际守卫和本地假输入覆盖 cache-hit/miss、下载中断、坏字节拒绝解包、依赖保留与清理边界；CI 与本地预检均调用。来源链两次完整运行的证据不得由局部守卫测试代替。
 
 **派发前必须本地预检**：`node scripts/source-build/preflight-source-chain.mjs`。远程 `build-apk-source` 一次 60-90 分钟，而近期判红的几类问题（市场补丁锚点失配、期望补丁集过期、与上游脱钩）**都能在本地提前复现**。预检覆盖五面：① 是否落后 `upstream/main`（合并会换掉链的输入，坑 204/204 都出在合并之后）② 登记表补丁对仓库镜像自洽（`apply-patches --check`）③ 市场插件链按 workflow 里钉的 URL+sha256 取发布产物、解包、打补丁，再与 `vendor/dshmarketplace-plugin/` 逐字节比对 ④ 来源链单测 ⑤ `check-code-map`。版本与哈希都从 workflow 读，不在脚本里重复钉。`--no-network` 可跳过取件与 `git fetch`（此时发布产物必须已在 `.deploy-tmp/component-sources/` 缓存里）。
 
 来源流程的 marketplace 用**固定 npm 发布产物**：`curl` 拉 `dshmarketplace-plugin-0.1.7.tgz` → `sha256sum --check` 对照钉在 workflow 里的哈希 → 解包进 `vendor/dshmarketplace-plugin`（**不再从其 `src/` 重建**，也不参与插件源码构建循环）。理由：仓库镜像与全部 market-* 补丁都按发布字节定义（`vendor/dshmarketplace-plugin/PATCHES.md`），重建会用不同工具链产出不同字节并把补丁锚空（0.1.5 时代就是这样，见坑 205；此前靠适配器里一段源码构建专用改写兜着，已随 0.1.7 退役）。随后运行 `node scripts/source-build/apply-source-marketplace-patches.mjs vendor --apply`：这一步**不修改共享补丁器**，适配器只把生成副本的 `HERE` 指回 `scripts/patches`，然后按原参数执行；共享 runner、生成 runner、registry、适配器自身及补丁后产物的哈希写入 `marketplace-patch-adapter.json`。锚点整体失配不需要适配器兜底——共享执行器对「check 为假且 apply 零改动」本就判红并拒报 ALL OK。已登记的移动端补丁（包括 `/api/dshmarketplace/*` 鉴权）先施加到解包产物，随后 API 路由门禁才能检查最终注入文件。artifact 的 `marketplace-source-provenance.json` 记录发布 tarball URL 与哈希、包版本、补丁 registry/实现哈希及补丁后 lib 哈希。
 
-Harness 先按固定当前提交完成全仓构建，再由 `prepare-harness-vendor-overrides.py` 从固定旧提交提取五个 Cordis 包源码，只移动并替换包根目录下的源码条目，原位保留 `node_modules` 及其 pnpm 工作区链接，然后单独编译和打包这五个旧版包（坑 195）。任一包替换失败时按逆序还原已移动的源码条目。不能对安装后的整个包目录用 `shutil.copytree(..., symlinks=False)` 备份：工作区链接可能形成环，复制会递归进入依赖图（坑 185）。旧版清单的依赖声明与当前上游锁文件不同，`reconcile-harness-vendor-lock.mjs` 在构建期按 `pnpm-workspace.yaml` 的本地链接覆盖计算有效声明，只对这五个 importer 对齐并删除旧版清单已无的条目，保留全部锁定解析与 integrity；原锁文件、差异和双份哈希随 artifact 附出（坑 194）。PR 与来源构建入口均先运行两者的反证用例。
+第一方 CLI、Web 与部署依赖按上述提交构建。保持上游 checkout 只读，所有构建期适配在独立暂存目录中完成。Cordis 采用目标版本的官方依赖。来源报告记录原始与处理后的锁、供应商包和桌面组件排除范围。
 
-来源构建还会从本仓九个带 `package-lock.json` 的插件/组件目录执行 `npm ci`。`check-package-lock-roots.mjs` 在 PR 与来源构建的早期步骤核对各目录 `package.json` 与锁文件根声明中的名称、版本及四类依赖，发现镜像后的旧声明就立即报错，避免完成 Harness 和 Termux 构建后才在插件安装阶段失败（坑 196）。锁文件更新后还应对受影响目录运行 `npm ci --dry-run --ignore-scripts --no-audit --no-fund`，因为根声明一致不能证明整份依赖图有效。
+来源构建还会从本仓九个带 `package-lock.json` 的插件/组件目录执行 `npm ci`。`check-package-lock-roots.mjs` 在来源构建的早期步骤核对各目录 `package.json` 与锁文件根声明中的名称、版本及四类依赖，发现镜像后的旧声明就立即报错，避免完成 Harness 和 Termux 构建后才在插件安装阶段失败（坑 196）。锁文件更新后还应对受影响目录运行 `npm ci --dry-run --ignore-scripts --no-audit --no-fund`，因为根声明一致不能证明整份依赖图有效。
 
-`check-android-native-runtime-packages.mjs` 对部署树中的 `.node` / `.node.wasm` 逐文件计数、取哈希，并只接受已审计包族。固定 Harness 当前依赖图还带入 trycua、ubjs、sherpa-onnx 与 node-addon-require-builtin 的 Linux GNU 原生文件；它们作为跨平台部署的外平台 payload 记录，不视为 Android 绑定。新增版本、不同架构路径或未知包族继续拒绝；匹配用例在 PR 与来源构建入口运行（坑 197）。
+**锁条目不得越出包目录（0.15.0 实锤）**：`check-package-lock-roots.mjs` 另有一条判据——锁的 `packages` 键**不可能**以 `../` 开头，唯二合法的是 `file:`/`link:` 依赖（npm 把它们写成相对条目，如 `plugins/dsh-android-linux-env` 的 `../dsh-android-bridge`）。`15ac3f86` 把 `dsh-shell-termux/package-lock.json` 的 55 条键全写成 `../../apk/dsh-shell-termux/node_modules/...`、顶层 `version` 写成 `file:../../apk/dsh-shell-termux`，原因是在**协调仓**里跑了 npm 而 `apk/dsh-shell-termux` 在那边是指向本仓的符号链接。后果不是「不够快」而是**一个包都装不上**：在本包目录 `npm ci` 直接 `EUSAGE / Missing: @deepseek-ai/cordis@4.1.0 from lock file`。而当时的门禁只查根声明（`packages[""]`），顶层 `version` 是好的 `0.2.0`，于是全绿——直到云端 `build-apk.yml` 在插件安装步撞上 `install-project-dependencies.mjs` 的 lock 重写判据（issue #1615）才暴露，报的还是「提交的 lock 不完整（缺 resolved/integrity）」，与真因（目录布局错）相距很远。故判据补两条：顶层 `name`/`version` 与 `package.json` 一致 + 越界条目必须是 `file:`/`link:` 依赖，且报错里直接给出「在本包目录重跑 `npm install --package-lock-only --ignore-scripts`」的修法。
 
-快照构建器会对已注入的 `dsh-app-boot` 产物运行 `scripts/tests/boot-pending.test.mjs`。固定 Harness 0.1.7-rc.2 的启动审计入口是 `auditStartupEntries`：全局必需 id 的 pending/failed 致命，可选第三方条目只产告警；旧测试调用的 `assertEntriesActivated` 已不导出。测试现直接驱动当前导出，并覆盖必需与可选条目交叉状态（坑 198）。构建器里的历史标签 `boot-pending-G1` 仍指向这个测试文件。
+`check-android-native-runtime-packages.mjs` 对部署树中的 `.node` / `.node.wasm` 逐文件计数、取哈希，并只接受已审计包族。固定 Harness 当前依赖图还带入 trycua、ubjs、sherpa-onnx 与 node-addon-require-builtin 的 Linux GNU 原生文件；它们作为跨平台部署的外平台 payload 记录，不视为 Android 绑定。新增版本、不同架构路径或未知包族继续拒绝；匹配用例仍在来源构建入口运行，不再作为本仓 PR static 步骤（坑 197）。
 
-`check-dsh-source-snapshot.mjs` 的内置预设载体断言与权威门禁 `check-engine-overlay.mjs` 的 CARRIERS 同源，清单在 `scripts/source-build/preset-carriers.mjs`：载体是 `agent-preset/skills/` 与 `web-app/presets/`（0.1.7 把 `dsh-agent-presets` 拆成 agent-preset + agent-preset-registry 后的新形态），判据是目录在场且递归文件数 ≥ 1。`preset-carriers.test.mjs` 读权威源文本双向比对两侧载体集合——权威源重锚而本侧没跟上的话，判红落在秒级的 PR 门禁上，而不是四十分钟后的云端构建（坑 200）。
+快照构建器沿用boot-pending标签调用当前dsh-app-boot的auditStartupEntries回归，required pending/failed致命、optional第三方告警；该构建内置检查不是本轮外部验收。当前验收证据见协调仓重构台账；该内置检查不替代设备三层验收。
+
+`check-dsh-source-snapshot.mjs` 的内置预设载体断言与权威门禁 `check-engine-overlay.mjs` 的 CARRIERS 同源，清单在 `scripts/source-build/preset-carriers.mjs`：载体是 `agent-preset/skills/` 与 `web-app/presets/`（0.1.7 把 `dsh-agent-presets` 拆成 agent-preset + agent-preset-registry 后的新形态），判据是目录在场且递归文件数 ≥ 1。`preset-carriers.test.mjs` 读权威源文本双向比对两侧载体集合——权威源重锚而本侧没跟上的话，可先单独运行这份回归尽早判红；本仓 PR static 不再自动运行它，来源构建入口仍保留该测试集（坑 200）。
 
 来源链在构建期会把 `@deepseek-ai/*` 从 `scripts/snapshot-config/engine-overlay.json` 摘除（否则快照构建器会按登记表回拉上游发布版 tarball，整目录覆盖已注入的源码产物），摘除清单记进 `source-build-policy.json`；APK 步骤先由 `scripts/source-build/restore-overlay-pins.mjs` 把这份清单并回去，再跑门禁集——`check-contract.mjs` 第 7 节正是按它定运行时版本、并判 profile 里引擎包 insert 行是否与运行时同版（该门禁在拿不到 semver 时 SKIP，旧链因此从未真判过）。还原记录进策略 provenance，退出 trap 覆盖回原文件（坑 201）。
 
 **设备验证链路**（真机 arm64 vivo V2425A；模拟器 MuMu x86_64 竖屏 `127.0.0.1:16416`、横屏 `127.0.0.1:16384`——横屏实例勿改回竖屏）：
 - 安装：`adb -s <serial> install -r -t out\v<版本>\...apk`（同签名 debug.keystore；**指纹变更触发 refreshSnapshot 全量重解压（真机 ≈2-4 分钟、模拟器实测 ~8 分钟，勿在解压中杀进程——中途杀进程看门狗会拿半解压运行时拉引擎，见坑 37）**）。
-- 引擎探活：`adb -s <serial> forward tcp:23080 tcp:3080` → `http://127.0.0.1:23080/`。
+- 引擎探活：`adb -s <serial> forward tcp:23080 tcp:<port>` → `http://127.0.0.1:23080/`；`<port>` 取 `run-as com.dsharnessmobile.shell cat files/.engine-endpoint.json`（默认 4145，端口被占时会回退，**不要写死 3080**）。
 - WebView 调试：`adb shell "cat /proc/net/unix | grep webview_devtools"` → `forward tcp:29225 localabstract:webview_devtools_remote_<pid>`（**每次重启 pid 变**）→ CDP ws 连接后 Runtime.evaluate 驱动（例子脚本见 `.deploy-tmp/cdp-*.mjs`；断言注意 input placeholder 不在 innerText 里）。
 - 远程 RPC（测试面）：POST `/api/<method>`，body 必须全信封 `{"type":"client-request","rpcId":"r1","method":"session.list","payload":{}}`；`session.prompt` 拒绝 live 会话（被 UI 打开的）——直接 API 测代理需先用 session.create 建全新会话。
 - **构建前核对 ABI（见坑 18）**：无真机环境用模拟器（MuMu x86_64 竖屏 `127.0.0.1:16416` / 横屏 `127.0.0.1:16384`），有真机则安装 ABI 匹配的 APK——debug 包默认带 x86_64 快照，覆盖装到 arm64 真机会引擎崩溃。
 
+### Android x86-64 guest glibc source
+
+Use Linux with `gpgv`, `dpkg-source`, and `patch` to prepare Debian glibc `2.41-12+deb13u4` for the Android x86-64 Bionilux guest. Supply the `.dsc`, the original source archive, and the Debian patch archive together. The source preparer checks the pinned digests and Debian developer signature before extracting them and applying the compatibility profile.
+
+```sh
+python3 scripts/source-build/bionilux/prepare-glibc-source.py inputs keyrings/debian-keyring.gpg out/guest-glibc
+```
+
+Build glibc from the resulting source tree. The profile selects available Linux calls for descriptor duplication and filesystem operations, retains kernel permission decisions, and uses glibc's existing thread fallbacks. The guest launcher sets `GLIBC_TUNABLES=glibc.pthread.rseq=0` before starting glibc. Keep the loader, guest libc, and static `ldconfig` source provenance together.
+
+For local verification with an x86-64 snapshot, pass the native build output to the debug assembler. The directory supplies `libbionilux-loader.so`, `libbionilux-ldconfig.so`, and their `SHA256SUMS` records. The assembler checks the input hashes and ELF architecture, then checks both embedded executables and the snapshot fingerprint before copying the APK.
+
+```sh
+node dsh-mobile-apk/scripts/build-apk-dev-fast.mjs --abi x86_64 --bionilux-native-dir out/guest-native
+```
+
+Prepare the Android x86-64 Linux guest's Node.js 24.22.0 source using the upstream archive, checksum list, detached signature, and trusted release keyring. The profile uses libuv's existing Android I/O implementation. In an x86-64 Debian trixie build environment with the C++ toolchain, Python 3 and Ninja, run `./configure --ninja --dest-os=linux --dest-cpu=x64 --without-npm` followed by `ninja -C out/Release node`. The Node executable and npm distribution are independent inputs to the runtime asset.
+
+```sh
+python3 scripts/source-build/bionilux/prepare-node-source.py inputs keyrings/node-release.gpg out/guest-node
+```
+
+`assemble-debug-workspace-assets.py` uses Python 3.11 or later, GNU `patch` and `mv` on Linux. It verifies the pinned Bionilux v0.10.7 manifest and x86-64 assets, then packages the lightweight rootfs, compatible libc, and guest Node with the Android adapters. The output directory is new and contains a local debug-fixture manifest for both Debian runtime IDs. The lightweight entry advertises the one-use rootfs handoff. On a debug host its manager records phase timings in `linux-environment/runtime/debug-install-profile.json`. The assets use the official AVD's debug-only loopback fixture transport. Keep binaries and fixture archives outside Git.
+
+```sh
+python3 scripts/source-build/bionilux/assemble-debug-workspace-assets.py \
+  inputs/bionilux-v0.10.7 out/workspace-rootfs.tar.xz out/guest-native/libc.so.6 \
+  out/guest-node/out/Release/node out/android-linux-fixture
+```
+
+For differential updates, build the optional planner with `cargo build --locked --release --manifest-path scripts/source-build/bionilux/rootfs-blocks/Cargo.toml` and pass its executable to the assembler with `--rootfs-block-planner`. It partitions the original tar with FastCDC (1 MiB minimum, 4 MiB target, 8 MiB maximum) and writes independent CRC64 XZ blocks. The assembler decodes the result and checks the original tar digest before publishing the fixture. Omitting the planner preserves the pinned solid archive.
+
+With the planner enabled, `--compact-rootfs-blocks` groups nearby chunks using a content-based cut and a 16 MiB cap. It applies the x86 instruction filter and an 8 MiB LZMA2 dictionary. This reduces the full x86-64 download while increasing some differential transfers.
+
+`--tar-aligned-rootfs-blocks` selects XZ boundaries from the verified tar itself. It separates installation namespaces and end padding, splits long runs at member names, and caps blocks at 16 MiB. The decoded tar bytes remain identical. This option works without an external planner.
+
+For a smaller x86-64 guest Node asset, pass `--split-node-debug` with GNU binutils installed. The assembler verifies the pinned executable, preserves its build ID and adds a GNU debug link. Archive `symbols/node.debug` alongside the build for offline symbolization. Only the runtime executable belongs in the guest package.
+
+For an experimental Bionilux launcher build, run `python3 scripts/source-build/bionilux/prepare-launcher-source.py <bionilux-checkout> <goblin-0.10.7.crate> <new-source-dir>`. The profile extracts the pinned Bionilux revision and verifies Goblin against its Cargo lockfile. Large ordinary ELF symbol-name tables are UTF-8 validated together and read on demand. Dynamic string tables keep their usual index. Build from the prepared directory with `cargo build --locked --release --target x86_64-linux-android` and the Android NDK linker.
+
+Gradle packages the Linux rootfs verifier under the Android native library directory as `libdsh_rootfs_verify.so`. The builder's `--component linux-rootfs` mode verifies the pinned Rust/NDK toolchain, ELF architecture, page alignment and source-input manifest for each ABI before staging this executable.
+
+### Harness 上游候选巡检
+
+`巡检 Harness 上游候选` 每周、巡检或基线文件变更的 PR，以及手动触发时，将官方默认分支与
+`scripts/contract.json` 固定的提交做树级比较。它使用临时裸仓，不检出或执行上游代码。
+手动触发可指定完整的候选提交 SHA。
+报告记录采集时间、两边提交与版本、按 NPM 包名归类的增删移动、依赖与导出等字段变化，
+并标记 WebUI、插件加载和构建等风险面。附件含 JSON 报告与完整 Git 差异，保留 30 天。
+
+本地复核：`node scripts/source-build/audit-harness-upstream.mjs --repo <包含两边提交的Git仓> --candidate <完整提交SHA>`。
+加 `--require-pinned` 时，任何不同的候选 SHA 都返回 2；输入或基线校验错误返回 1。
+`already-pinned` 只表示提交相同。`requires-validation` 也适用于根版本号未变化的提交。
+风险标签用于确定验证范围；未命中标签的变更仍完整列入差异，不能据此判定兼容。
+巡检不改合同、不升级基线、不部署。采用新提交仍须走单独 PR，并提交构建、功能和兼容性证据。
+
 ## 3. 环境无关的开发/维护流程（新人先读此节再动手）
 
-> 本节与协调仓库根 `AGENTS.md` §2-4 对齐，但以壳子仓库为落点；**下列命令均在协调仓库根执行（除非注明「壳内」）**，shell 引用路径用 `scripts/` 前缀。
+> 本节命令从 APK 仓库根目录执行。插件目录、脚本与 Android 工程属于同一检出。
 
 ### 3.1 环境矩阵（先对号入座）
 
@@ -96,19 +212,26 @@ Harness 先按固定当前提交完成全仓构建，再由 `prepare-harness-ven
 
 ### 3.2 新环境起步流程（克隆 → 首包 → 装机验证）
 
-1. **取代码**：clone 协调仓库（主分支 `main`）；壳子仓库 `dsh-mobile-apk/` 是**独立 git**（主分支亦 `main`），按需 clone/关联；上游 `dsh/` 只读。
+The snapshot builder resolves the Termux dependency closure in breadth-first order. If the same package appears in several index stanzas, the last one wins, matching the signed repository preparation step. Up to four downloads run at once, starting with the mirror that supplied the index. The source build uses only its configured local repository of preverified packages.
+
+Both cached and downloaded packages must match the index size and SHA-256. If every configured mirror fails to supply a package and at least one returns HTTP 404 or 410, the builder drains all active downloads and requests a fresh index once, preferring another configured mirror. It recomputes the entire closure and verifies the cache again. A concurrent integrity or other substantive failure prevents this refresh. A malformed index, missing required package or invalid response body stops the build.
+
+Extraction starts only after the full set verifies, in the original breadth-first order. After successful extraction, `dpkg/status`, `status-old` and `available` describe only that final set. Run `node --test scripts/termux-packages.test.mjs` to check the cache, mirror selection, refresh and error paths.
+
+1. **取代码**：检出 `kelai141/dsh-mobile-apk`，准备 Git LFS 基座与只读上游，按 `scripts/contract.json` 固定版本与提交。
 2. **构建快照**（仅 Windows 需 WSL）：`node scripts\build-snapshot-013.mjs <arm64|x86_64>`——Termux 源装配 + TARGETS 预装 + pnpm + 权威 cordis patch 覆盖 + 瘦身 + 归档（产物 snapshot.tar.xz + snapshot.sha256）。
+   第 8 步先撤回旧产物和指纹。压缩完成后，对 `snapshot.tar.xz.part` 一次流式解码，核对不少于 4 个标准许可文本、零条旧 Termux 前缀软链、唯一且非空的 `usr/.dsh-shebang-scripts.txt`，并读完 XZ 尾部。随后独立运行 `check-perf-instrumentation.mjs --require` 复核出厂配置。全部通过后流式计算 SHA-256，依次将归档与指纹改为正式文件名。失败时先查日志中的 `tar=`、`xz=` 和原始诊断。
 3. **一键打包**：`pwsh -File scripts\build-apk-013.ps1 -Suffix ""` → `out\v<版本>\dsh-mobile-apk-v<ver>-<abi>.apk`；门禁失败会中断并提示（清单见第 2 节）。
 4. **ABI 核对（坑 18）**：`aapt dump badging <apk>` 看 native-code，或解快照 tar 读 `usr/bin/node` 的 ELF e_machine（**62=x86_64，183=arm64**）——与目标设备一致再装。
 5. **装机**：真机 `adb -s <serial> install -r -t out\v<版本>\...apk`（同签名 debug.keystore，坑 10）；模拟器 `adb -s 127.0.0.1:16416 install -r -t ...-x86_64.apk`。**首装/指纹变 → refreshSnapshot 全量重解压（真机 ≈2-4 分钟、模拟器 ~8 分钟），勿杀进程（坑 37）**。
-6. **验证**：`adb -s <serial> forward tcp:23080 tcp:3080` → `http://127.0.0.1:23080/`；WebView CDP 与 RPC 信封写法见第 2 节。
+6. **验证**：`adb -s <serial> forward tcp:23080 tcp:<port>`（端口从 `files/.engine-endpoint.json` 读，默认 4145）→ `http://127.0.0.1:23080/`；WebView CDP 与 RPC 信封写法见第 2 节。
 7. **插件依赖（门禁真检的前提，2026-09-22 补）**：聚合门禁会**真加载**插件构建产物（`check-tool-output-schema` 动态 import 每个插件入口、`check-protocol-v2` 跑 manage 的 lib 产物），故这些目录本机必须有 `node_modules`：
    - `plugins/dsh-android-*/`（`manage` 的 `@deepseek-ai/dsh-tools` 同时是引擎校验器来源，缺席时该门禁整体 SKIP）；
-   - `dsh-shell-termux/`（`plugins/dsh-android-linux-env/lib/index.js` → `@dsh-android/dsh-shell-termux` → 四个 peer 依赖 `@deepseek-ai/dsh-bash-local` / `dsh-shell` / `dsh-subprocess` / `dsh-sandbox` @ `0.1.5-rc.1`。**这一个目录没装，聚合链会在第 6 条门禁处中止，后面 20 多条一条都不跑**）。
+   - `dsh-shell-termux/`（`plugins/dsh-android-linux-env/lib/index.js` → `@dsh-android/dsh-shell-termux` → 四个 peer 依赖 `@deepseek-ai/dsh-bash-local` / `dsh-shell` / `dsh-subprocess` / `dsh-sandbox`，具体版本以本包 `package.json` 为准。**这一个目录没装，聚合链会在第 6 条门禁处中止，后面 20 多条一条都不跑**）。
    装法（registry 已配 `registry.npmmirror.com`，各目录 `npm install` 即可）：
 
    ```powershell
-   # 协调仓根与 dsh-mobile-apk/ 两棵树各自独立，都要装
+   # 在本仓各插件目录安装构建依赖
    Get-ChildItem plugins -Directory | ForEach-Object { Push-Location $_.FullName; npm install; Pop-Location }
    Push-Location dsh-shell-termux; npm install; Pop-Location
    ```
@@ -119,13 +242,13 @@ Harness 先按固定当前提交完成全仓构建，再由 `prepare-harness-ven
 
 | 改动面 | 落点 | 约束 |
 |---|---|---|
-| 壳层（桥/服务/看门狗/快照/权限） | 壳内 `app/src/main/java/com/dsharnessmobile/shell/` | 提交在壳子仓库独立 git |
+| 壳层（桥/服务/看门狗/快照/权限） | 壳内 `app/src/main/java/com/dsharnessmobile/shell/` | 提交本仓 PR |
 | 快照内容 / assets | 壳内 `app/src/main/assets/` | `snapshot.tar.xz` + `snapshot.sha256` **必须成对换**（坑 18） |
-| 构建链 / 门禁 | 协调根 `scripts/` | 改后跑完整门禁；命令变更须同步本文档 |
-| 安卓能力插件 | 协调根 `plugins/dsh-android-*` | `npm run build` 通过；重装配须「权威 patch 覆盖 + 冷启动」（坑 19） |
-| UI 注入层 | 协调根 `dsh-client-ui-responsive/` | `npm test && npm run build` |
+| 构建链 / 门禁 | 本仓 `scripts/` | 改后跑完整门禁；命令变更须同步本文档 |
+| 安卓能力插件 | 本仓 `plugins/dsh-android-*` | `npm run build` 通过；重装配须「权威 patch 覆盖 + 冷启动」（坑 19） |
+| UI 注入层 | 本仓 `dsh-client-ui-responsive/` | `npm test && npm run build` |
 | 执行器 / 页面兼容 | `dsh-shell-termux/`、`dsh-host-web-compat/` | 装配进快照 |
-| 上游引擎 | 协调根 `dsh/` | **禁改**（只读参考）；一律以补丁/插件/壳侧适配（vendor/ + PATCHES.md） |
+| 上游引擎 | `scripts/contract.json` 中的只读上游 | **禁改**（只读参考）；一律以补丁/插件/壳侧适配（vendor/ + PATCHES.md） |
 
 **每次改动关闭前必做三件事**：
 1. **文档同步**：本文件描述失真处当场更新 + 文末「更新记录表」登记（时间/版本/内容/更新者）。
@@ -142,4 +265,279 @@ Harness 先按固定当前提交完成全仓构建，再由 `prepare-harness-ven
 | run-as 限制 | run-as 裸环境无 termux-exec 钩子 → `not executable: 64-bit ELF` / `CANNOT LINK` 是**假错误**；验证快照内二进制须带全套引擎 env（`LD_PRELOAD` + `TERMUX_EXEC__*` + `LD_LIBRARY_PATH` + `OPENSSL_CONF`） | 坑 22 |
 | PowerShell 转义 | 双引号内 `$var` 本地展开（引号地狱）；二进制经 `adb exec-out`/push 传输 | 坑 8 |
 | ABI 匹配 | debug 包默认 x86_64 快照，装 arm64 真机必崩；构建/安装前核对（3.2 步 4） | 坑 18 |
-| 工作树行尾噪声 | `git status` 的 ` M` 与 `check-patch-mirror` 的「仅行尾差异」WARN 常来自 autocrlf（一侧检出为 CRLF），**不是**内容漂移。先逐字节复核（`cmp a b` / `git diff --ignore-cr-at-eol`）再决定要不要动文件，别按噪声改内容 | 铁律 5/6 |
+| 工作树行尾噪声 | 先核对 `git diff --ignore-space-at-eol` 和 `.gitattributes`；不要改动有摘要约束的原始资产。 |
+
+### 3.5 Windows + WSL 本地全链前置（2026-10-31 实测补齐）
+
+> **一句话**：`build-apk-013.ps1` 在净检出上**跑不到底**。下面是一次从零开始的独立 worktree 上实测到的**五轮阻塞点**，以及让链往前走的**五条前置**。照这份清单准备，可以少烧 5 轮 × 1-6 分钟。
+
+#### 五轮阻塞点（净检出 → 逐轮修复后）
+
+| 轮 | 耗时 | 阻塞点 | 属于 |
+|---|---|---|---|
+| 1 | 29s | `dsh-shell-termux` 的 `tsc` 报 15 个 `TS2307 Cannot find module` | 缺 10 个包的 `node_modules` |
+| 2 | 103s | `check-dead-tokens`：上游令牌定义面不在场 | 缺 `.deploy-tmp/deepseek-harness` |
+| 3 | 105s | 上游树 `package.json` 是 `0.2.1-rc.2`，契约要求 `0.2.1-rc.3` | 复制错了源树 |
+| 4 | 162s | 上游树 `describe` 读到 `v0.14.9-520-g5df44cdc`（套壳仓的 tag） | 复制时排除了 `.git` |
+| 5 | **386s** | `check-gate-skips` 3 项 FAIL | 见下方「已知门禁倒挂」，**不是环境没配好** |
+
+轮 5 已进入静态门禁尾段，未到注入/assemble，故**没有产物**。
+
+#### 五条前置（按顺序做，每条都可复用）
+
+**① 基座目录布局**
+`build-snapshot-013.mjs` 要求 `.deploy-tmp/{arm64,x64}-base/base-usr.tar.xz`，而仓里给的是 `base/base-usr-<abi>.tar.xz`：
+```powershell
+foreach ($p in @(@('x86_64','x64-base','base-usr-x86_64.tar.xz'), @('arm64','arm64-base','base-usr-arm64.tar.xz'))) {
+  $d = ".deploy-tmp\$($p[1])"; New-Item -ItemType Directory -Force -Path $d | Out-Null
+  Copy-Item "base\$($p[2])" "$d\base-usr.tar.xz" -Force
+  Copy-Item "base\base-dsh.tar.xz" "$d\base-dsh.tar.xz" -Force
+}
+```
+
+**② `typescript@5.9.3`（不是 7.x）+ `esbuild`**
+`check-browser-syntax-floor` 判据 1 要**真实 TS 解析器**，缺席即 `exit 2`（拒绝文本判据替代）。
+代码从 `<dir>/lib/typescript.js` 加载——**`typescript@7.x` 没有这个文件**，装了也解析不到。必须 5.x：
+```powershell
+npm install --no-save --no-package-lock typescript@5 esbuild
+node -e "console.log(typeof require('./node_modules/typescript/lib/typescript.js').createSourceFile)"
+```
+
+**PDF 预览的第二层脚本。** `@deepseek-ai/dsh-client-ui-sidebar-documentpreview/lib/client.pdf.js`
+内嵌了 PDF.js 6.3.289 的模块 Worker 源码字符串。外层 JS 通过语法检查，不代表这个字符串能在
+WebView 里解析，页面本身的兼容脚本也不会进入 Worker。`scripts/lib/pdf-worker-compat.mjs` 仅在
+该分片工厂内兼容 Map，并在打包期单独处理 Worker；不改页面全局原型，不切换到主线程解析。
+原始和输出 Worker 均核对 SHA-256。更换 PDF.js 或构建器时，先对照实际包审查两处字体缓冲区、
+Iterator 原型和所需内建方法，勿直接刷新摘要。两处字体缓冲区均是函数私有：旧环境按实际长度
+返回，等长不复制，较短时只复制已写前缀，原缓冲区随后可回收；不在其他场合模拟转移语义。
+
+复验：`node --test scripts/pdf-worker-compat.test.mjs`、语法下限自测及两版实际快照的
+`--scan`。在隔离工作区放入带唯一英文标记的 PDF，经右侧「工作区文件」点击预览。分别核对
+文字层能找到标记、画布实际有正文像素、关闭重开正常；只检查 Worker ready 或 canvas 尺寸会
+放过“纸张可见、字没画出来”的失败。桌面 Chromium 对照不能替代 Android 包侧验收。
+
+**③ 10 个包各自 `npm ci`**
+`scripts/plugin-dirs.json` 里的 `dirs` 逐个装（`dsh-host-web-compat` 无 lock，跳过）：
+```powershell
+$dirs = (Get-Content scripts\plugin-dirs.json -Raw | ConvertFrom-Json).dirs
+foreach ($d in $dirs) {
+  if (-not (Test-Path (Join-Path $d 'package-lock.json'))) { continue }
+  Push-Location $d; npm ci --no-audit --no-fund; Pop-Location
+}
+```
+注意：第 138-149 行（3.2 步 7）写的是 `npm install`；有 lock 的包用 `npm ci` 更稳（不会改写 lock）。
+
+**④ 上游引擎是独立输入**
+以 `scripts/contract.json` 中的 `upstream.tag`、`upstream.commit` 和 `upstream.adaptationSourceRepo` 为准。源码适配须保留上游的 Git 元数据以核对版本；不要复制旧协调仓的工作树。
+
+**⑤ 校验当前检出对应的已注入快照**
+
+优先从本次检出的代码重新构建。复用归档时，用同一产物清单校验 APK、快照、指纹和 `plugin-hard-manifest.json`，并核对目标 ABI 和实际引擎。已发布的历史归档可能仍对应上一代引擎。只比较文件名或大小无法确认可复用。
+
+```powershell
+python3 scripts/source-build/check-snapshot-pin.py --abi x86_64 --snapshot app/src/main/assets/snapshot.tar.xz
+node scripts/check-snapshot-packages.mjs --snapshot app/src/main/assets/snapshot.tar.xz
+```
+
+ARM64 使用 `--abi arm64`。验收记录中应区分重建与复用，并保留基线、来源提交、归档摘要和包检查结果。门禁出现 SKIP 时用 `node scripts/check-gate-skips.mjs` 核对当前遗漏，先排除缺依赖、缺上游 checkout 及缺构建产物。
+
+#### 跨平台完整性说明
+
+`build-snapshot-013.mjs` 的 `termux-elf-cleaner` 步骤在 WSL/Linux 上**必然失败**（它是 Android ELF，interpreter `/system/bin/linker64`，宿主无此文件 → status 127，且该调用无跳过开关）。详见 issue #1147。故 Windows 上**本地重建快照**目前不可达，只能用已发布快照（本节的路径 ⑤）。
+
+## 更新记录表
+
+| 日期 | 版本 | 内容 | 更新者 |
+|---|---|---|---|
+| 2026-10-26 | 未发版 | manifest hardening 门禁按实际 FileProvider paths resource 识别宽映射，并锁定 URI 创建源码位置与引用数。 | Codex |
+| 2026-10-05 | 0.14.5 | 标明当前重构真值入口和 APK 版本码；记录三签门禁与 release 版本后缀解析规则。 | Codex |
+| 2026-10-05 | 0.14.5 | 补充冷启动预算日志的来源要求与 `loopP99Ms=-1` 哨兵判定；详见坑 251。 | Codex |
+
+
+### engine 补丁变更后的快照重建（2026-10-06）
+
+`build-apk.mjs --snapshot <tar>` 复用输入快照，后续插件注入不重新应用 engine 补丁。修改 engine 补丁后必须先运行 `build-snapshot-013.mjs <abi>`，再构建 APK。`check-perf-instrumentation.mjs --require --snapshot <tar> --abi <abi>` 现在读取归档实际 P1 模块并拒绝缺 phase 的旧版本。版本号、文件时间及 APK/设备快照指纹一致只能证明所用产物一致，不能证明它包含当前补丁。装机后仍需核对实际 phase 日志并重新执行真实冷启动门禁。
+
+## Android SDK 许可资产
+
+`third-party-licenses.json` 除 dpkg 矩阵还登记 Shizuku api/provider/aidl/shared 13.1.5（官方固定版本 POM 的 MIT 许可）。`check-third-party.mjs` 校验实际 Gradle 版本与固定 MIT 文本 SHA256；本地和 portable 构建门禁从实际快照生成 notices，再将 `LICENSES/*.txt` 和 notices 复制到 `assets/licenses/`。缺文本、改文本、未登记版本或无法核实依赖必须拒打包；可在本地运行 `check-third-party.test.mjs`；本仓 PR static 不再固定运行该回归。最终包另需检查两个 ABI 的实际 assets，源码门禁不替代它。
+
+### WSL 调 Windows PowerShell 的可执行扩展名
+
+本轮隔离开发链发现：WSL 派生的 PowerShell 可能继承只有 `.CPL` 的 PATHEXT，导致 node.exe 已在 PATH、`Get-Command node` 仍失败。先读取环境并保留日志；仅在该构建子进程中补上 `.COM;.EXE;.BAT;.CMD`，同时加入 Windows System32、Node 与 JDK 路径。不要修改用户全局环境或把此问题当成缺少 Node 依赖。
+
+Telemetry import failures caused by inherited dependency versions: see docs/contrib/MCMR-JIM/2026-10-27-telemetry-runtime-closure.md for the consumer-local closure contract and archive-gate evidence. A package being present is insufficient when the consumer declares a different exact version.
+
+## phone-control Rust 原生库
+
+`node scripts/build-phone-control-native.mjs` 按 `native/phone-control-core/build-config.json`（rustc 1.99.0、NDK 27.0.12077973、API 26、16 KiB 页）编译 crate，输出 `app/build/generated/phone-control-jni/<abi>/libdsh_phone_control_core.so` 与 manifest。参数：`--abis arm64-v8a,x86_64`、`--out <dir>`、`--ndk <path>`、`--verify`（只校验）、`--self-test`。`--verify --jni-out <独立目录>` 校验 ELF、manifest 和当前输入哈希后，只复制选中 ABI 的 `.so`，拒绝 JNI 目录内的多余文件。单测 `node --test scripts/build-phone-control-native.test.mjs` 不触发 Android 构建。
+
+Gradle 的 `buildPhoneControlNative` 增量构建默认双 ABI，开发可用 `-PnativeControlAbis=x86_64`；空值、未知或重复 ABI 拒绝。所有 `merge*JniLibFolders` / `merge*NativeLibs` 依赖 `verifyPhoneControlNative`，后者即使构建命中缓存也每次执行校验。main JNI 源集只读取 `app/build/generated/phone-control-jni-libs/<ABI集合>/`，manifest 不进入 AGP；切换单 ABI 不会携带旧架构。输入包含 crate 文件、Cargo.lock、build-config 与构建脚本，排除 target 缓存。不挂 preBuild 或 Kotlin/JVM 单测任务。
+
+Windows 优先用 rustc 1.99.0 的 GNU host toolchain（默认 MSVC 常缺 `link.exe`），脚本只选版本匹配且已安装的工具链，不会自动下载编译器。NDK 默认取 `ANDROID_HOME`/`ANDROID_SDK_ROOT` 下的固定版本；两者不一致时直接报错，请对齐或用 `--ndk` 指明。缺 Android std 时脚本给出 `rustup target add` 命令，也可显式 `--install-targets`。Cargo 缓存放在 `native/phone-control-core/target-android`，与宿主产物隔离；任何非 64 位小端 ET_DYN、machine 不符或未按 16 KiB 对齐的 `.so` 都会被拒复制。
+
+本机 GNU host toolchain 已通过 `rustup run stable-x86_64-pc-windows-gnu cargo test --locked --offline --manifest-path native/phone-control-core/Cargo.toml`（94 项）；GNU 宿主链接可用。Android 交叉编译和 Gradle 任务图验证由主线程在 Cargo 稳定后批量执行。
+
+## WebView 浏览器脚本目标
+
+`scripts/lib/browser-syntax-target.mjs` 同时供响应式入口及延迟分片、Android 桥接的浏览器包、语法下限门禁使用。
+Node 侧编译目标与此无关。注入前上游目录通过不等于 APK 内的脚本可解析：本仓构建的插件随后才加入。
+请对注入后的快照执行 `node scripts/check-browser-syntax-floor.mjs --scan <快照路径>`，
+核对 web 和 headless 两套副本，并用目标内核验证入口及 `client.linux-environment.js` 都能注册。
+单看 TypeScript 或确认静态块已经消失，会漏掉旧内核无法解析的逻辑赋值。
+
+## 多文件运行时资产校验
+
+`check-runtime-assets.mjs` 从同一快照一次提取主文件、registry声明的配套文件和所属包清单。正文检查仍以候选asset为主文件，不允许用快照副本覆盖候选。多文件补丁缺配套、身份不符或任一正文漂移均拒绝；`--self-test` 包含真实CLI正控和负控。启动旧资产覆盖现象及本轮证据见 `docs/contrib/kelai141/2026-11-01-image-preview-and-manual-reclaim.md`。
+
+## 开发快照与 overlay 的一致性
+
+`check-snapshot-packages.mjs` 校验 `app/src/main/assets/snapshot.tar.xz` 是否仍与 `scripts/snapshot-config/engine-overlay.json` 的引擎包清单、以及 `scripts/plugin-dirs.json` 登记的 `@dsh-android` 插件一致。
+
+- 为什么需要：dev-fast 构建复用仓内快照、不重建不注入；资产一旦落后，设备上表现为「引擎起得来但服务永远 pending」——缺 `@deepseek-ai/dsh-fs-patch` 时 `fs-sandbox` 导入失败，`sessionController` 随之不可用，新建会话直接 `service-unavailable`，而打包阶段毫无提示。
+- 用法：`node scripts/check-snapshot-packages.mjs`（默认查仓内资产）；`--snapshot <tar>` 查指定快照；`--json` 机器可读；`--self-test` 判别力自检（缺包与缺插件都必须判红）。退出码 0 通过 / 1 有缺失 / 2 前置缺失。
+- `build-apk-debug.mjs` 对已注入的快照执行包清单检查，复用发布归档同样检查，完成组装后对 APK 运行 `check-snapshot-pin.py`。
+- `build-apk-dev-fast.mjs` 复用已有资产，打包前核验包清单、硬清单、Node 和目标 ABI。验证失败时重新生成当前输入对应的整组资产，不混用另一构建的指纹或插件清单。
+
+**快照指纹门禁**：干净工作树缺少归档时，默认档打印具名 SKIP 和计数，严格档返回失败。有归档且三份指纹一致时，打印通过和 SKIP=0。覆盖了两档输出后，SKIP 审计不再为本门禁保留缺口登记。
+
+Gradle 组装后，`build-apk-engine.mjs` 调用 `check-snapshot-fingerprint.mjs --apk` 流式读取 APK 内的快照。ZIP 的 CRC、快照字节的 SHA-256、内嵌指纹和 Hard 插件清单必须与本次构建输入一致。校验失败时终止交付。
+
+#1947：资产树和最终 APK 均由 scripts/verify-factory-bundles.py 流式读取快照，只暂存清单候选包和 Web profile，不落地整份解压 tar。运行时拒绝缺失或为空的 factoryBundles，故生成器虽能记录已知空集，交付门禁也不能放行。核对嵌套 dsh.profile.bundles 的完整集合，拒绝重复项和冲突的旧键。先查安装目录，仅缺 package.json 时查 profile；拒绝链接路径，按声明顺序对路径和补丁内容做 DSHBNDL1 摘要并对账名称、版本及 patchSha256。
+
+### Offline Debian workspace candidate
+
+Run `node scripts/build-linux-workspace-rootfs.mjs <trusted-seed.tar.xz> <seed-sha256> <output.tar.xz>` with Node.js and a local Linux Docker engine. The seed is a trusted, flattened Debian trixie amd64 filesystem export containing Bash, Git, OpenSSH, CA certificates, APT, tar, and xz and the Debian deb822 source file. Pin its digest in the build inputs; the builder does not provision the initial seed from a mutable repository. Keep seed and output archives outside Git. Docker retains the imported untagged image and the command reports its ID.
+
+The builder verifies the seed before importing, runs without network access, and keeps the APT database and signed HTTPS sources. It excludes host-generated networking files and serializes hardlinks as regular files without dereferencing symlinks; the Android asset extractor rejects hardlink entries. The output is a rootfs asset only, not an APK or a runtime release. Node and the Bionilux backend are independent assets. Android activation must be verified separately before adoption.
+
+## Android / Termux 上的构建入口（#1962）
+
+正式自建仍建议使用 Linux 或仓库 CI。Android 是目标平台，不能假定它具备完整的构建工具链。在 Termux 里排查脚本时，先把检出放在应用自己的可执行目录（优先用纯 ASCII 路径），不要从共享存储启动。若 Node 在加载脚本前就报路径解析错误，仓库内的脚本无法拦截。
+
+```sh
+export NODE_BIN="$(command -v node)"
+node scripts/build-apk-debug.mjs --self-test
+node scripts/build-apk.mjs --abi arm64 --dry-run
+npm ci --prefix plugins/dsh-android-bridge --include=dev --include=optional
+node scripts/check-browser-syntax-floor.mjs --self-test
+```
+
+复用本地快照的开发入口 `node scripts/build-apk-dev-fast.mjs` 仍要求提供有效快照，且不生成发布包。开发快打包、独立组装/验包入口 `build-apk-engine.mjs` 和快照重建入口 `build-snapshot-013.mjs` 都复用相同的 Node 路径修正。此修正不提供 Android 上缺失的 Bash、JDK、Gradle 或 SDK 构建工具，完整快照和 APK 构建仍未在 Termux 验证。
+
+仅当 Node 把 Android 的 linker 当作自身路径时，构建入口才在本次进程树中修正 Node 路径，优先用显式的 NODE_BIN（须为可执行绝对路径），否则查 argv0 和 PATH。不要把 NODE_BIN 指向 linker。调试自检会真正运行隔离测试，dry-run 只核对编排参数。上面的 npm 命令用于准备语法门禁所需的 TypeScript 和 esbuild，不能替代其他插件的依赖安装。依赖缺失、平台不兼容仍会阻止构建。
+
+浏览器语法门禁也复用上述 Node 路径修正。快照组装时的降级、目录和 tar 检查使用同一清单：前端 dist、`lib/client.js` 入口及 `lib/client.<name>.js` 浏览器分片（如终端、PDF）。按 DSH 的分片路由排除 `client.node.js` 和 `client.node.*`，不改写 Node 专用代码。Android 没有自动下载 esbuild 的平台映射，先用锁文件准备依赖；已有本平台安装时，可加 `--esbuild <路径>/node_modules/esbuild/lib/main.js`。显式路径相对于当前工作目录，也可使用绝对路径；自检的子进程沿用同一安装。版本须与脚本锁定值一致，平台探针必须在 30 秒内成功完成一次真实转换。依赖准备通过不等于整条 Android 构建链已验证。
+
+WebView 83：快照与注入的最终 JS 以 `chrome83` 降级，保留原生可选链，去掉旧内核不能解析的逻辑赋值。Cordis 日志在没有 `WeakRef` 时只省略关联，不保留强引用。`dsh-host-web-compat` 单独兼容启动 HTML 的内联脚本和所缺浏览器 API；分段复用该内核的 ICU 接口。门禁通过不能代替用实际 WebView 冷启动、输入并打开终端和 PDF。
+
+旧内核验收要同时核对真实 UA、主文档入口错误与界面。低于 Chromium 83 时仅凭版本号不会阻止启动。可用 Chromium 74 验证首页脚本解析失败且持续空白时出现中英文 WebView 更新提示，兼容设备仍应直接进入工作台。仅有 HTTP 成功或 `dsh-boot-ready` 不算工作台可用。现有 `syntax_floor_ok` 的 94 是历史诊断阈值。兼容性验收见 [AVD 冷启动检查](candidate-avd.md)。
+
+`scripts/lib/browser-runtime-compat.mjs` 在降级副本中兼容 聊天锚点的隐藏祖先过滤、右栏的动画查询及订阅徽标的旧定位 hook。只改对应的调用点，不改 vendor 原件和全局 DOM 原型。升级时核对上游实际包和注入后的 `lib/client.js`，运行 `node --test scripts/browser-runtime-compat.test.mjs`，旧、新内核均需复查菜单、聊天上翻、徽标及右栏。
+
+在 Android 上，若 Node 已能加载脚本，入口会检查工作目录与脚本路径，发现非 ASCII 字符时提示迁移。路径解析正常时可继续执行。Node 在入口加载前报错时，请直接把仓库放在 `$HOME/dsh-mobile-apk` 等纯 ASCII 目录。
+
+Android 上的 APK 发布、调试、开发快打包和独立组装、验包入口会向标准错误输出直接启动的构建子进程名称和总时限，默认每次 2 小时。可用 `DSH_APK_STAGE_TIMEOUT_MS` 设置 1 到 2147483647 之间的整数毫秒，超时终止该子进程并报错。显式时限优先，注入使用下述独立设置，设备探测仍用原有 5 秒。Windows 和普通 Linux 宿主不采用该默认时限。
+
+单次注入以非缓冲模式输出进度，默认总时限 30 分钟，超时按失败处理，不继续组装 APK。可用 DSH_APK_INJECT_TIMEOUT_MS 调整此步骤的总时限（正整数毫秒，最大 2147483647）；不影响其他步骤。
+
+## 执行地图失败时定位源码与地图（#1960）
+
+在 APK 仓运行 `node scripts/check-code-map.mjs --json > code-map.json`。通过返回 0，发现问题仍返回 1；默认日志展开完整清单。GitHub Actions 失败时在步骤摘要列出总数、锚点问题数和前十处位置。
+
+JSON 的 `rawCount` 是合并别名前的失败数。`issues` 里 `path`、`line` 指向源码，`docLines` 是需核对的地图行号；`expected` 是前缀、基线候选或符号哈希，`actual` 是实际行内容数组，无对应值时用 null。按 `suggestedFix` 核对后再修改，不要把现有源码直接刷成基线。只有解析到同一文件且判据、结果相同的锚点才合并展示；不改变任何原始判据。
+
+### Android Node 24.24.0 候选（非发布）
+
+`build-apk.yml` 的 `node_candidate` 默认关闭。仅在手动构建中选择 `abi=both`、`node_candidate=true`、`source_audit=false`、`suffix=-node24-test`。保留当前生产 DSH、原始 LFS、原门禁和发布工作流；不改宿主 Node 或 Bionilux。候选 APK 与来源报告分别以 `node-candidate-apk-` 和 `node-candidate-proof-` 开头。两份报告和两个 APK 缺一不可；拿到单个文件不等于验收通过。
+
+原始 24.18.0 的基座只有 ICU 78。24.24.0 需要 ICU 79，且老 libc++ 缺少 `__hash_memory`。候选脚本保留 78 和原有通用链接，另放 79 的 data、uc、i18n 三个 SONAME，并换用 libc++ 30。两个架构只共用已钉 SHA-256 的 Termux bootstrap 所带公钥；索引、deb 和 ELF 分架构校验。脚本通过 InRelease 签名核对索引，再检查 [输入锁](../../scripts/source-build/android-node-candidate.json) 的包版本、架构、包及七个运行文件的摘要。按包名、架构和完整包版本唯一定位。nodejs-lts 24.24.0-1 对应运行时 24.24.0。仅添加 OpenSSL 4 的 libcrypto.so.4 与 libssl.so.4，保留原有 OpenSSL 3 与通用链接。缺失、重复或相同版本重打均中止；不得直接重填摘要放行。
+
+在 Linux（Python 3.11+、GnuPG、dpkg-deb、readelf）上可复测：
+
+```bash
+git lfs pull --include="base/base-usr-arm64.tar.xz,base/base-usr-x86_64.tar.xz"
+mkdir -p .deploy-tmp/node-test
+python3 scripts/source-build/test_android_node_candidate.py
+for abi in arm64 x86_64; do
+  python3 scripts/source-build/android_node_candidate.py "$abi" ".deploy-tmp/node-test/$abi.json" \
+    --stage ".deploy-tmp/node-test/$abi.tar.xz"
+done
+```
+
+离线复核可追加 `--cache <目录>`，存放 `bootstrap-aarch64.zip`、`InRelease`、`main+binary-<aarch64 或 x86_64>+Packages.gz` 与所列四个 deb（缓存文件名将版本中的冒号替换为下划线）；仍需验签。快照构建后用同一报告和 `--check-apk <APK>` 代替 `--stage`，从 APK 的 `assets/snapshot.tar.xz` 复核运行文件、目标架构、依赖及关键符号，不能拿中间 tar 当最终交付。构建机上的静态检查不能证明 Android linker 或原生扩展实际可用。
+
+当前默认基座已使用这组输入。候选脚本先查基座摘要、成员字节和 ELF 的依赖闭包，匹配时直接使用原归档。正式采用还需在两种主架构上实测冷启动、Node 模块 ABI 137、Intl、PTY、Koffi、已有会话与回滚。
+
+### Harness 与构建渠道
+
+唯一可装配引擎为 `0.4.0-rc.1`，上游标签 `dsh-v0.4.0-rc.1`，提交 `a27af8b2726eccfcbdbffc1c79b5100248bb81bc`。壳的 versionName 和 versionCode 仍表示 Android 安装身份。渠道参数只能选择目标 ABI、签名、安装身份和功能组合。指定 `DSH_CANDIDATE_VERSION` 时其值必须等于契约版本。详见[迁移清单](../adapt/harness-040rc1.md)。
+
+| 路径 | 输入和检查 |
+| --- | --- |
+| 本地、Fast、常规 Actions、发布 | 用当前树生成快照。核对 `scripts/contract.json`、`scripts/source-build/harness-040rc1.json`、完整 overlay、ABI 基座和补丁。Fast 的默认 ABI 仅为 x86_64。 |
+| 源码链 | 从已提交 HEAD 创建隔离检出，按精确提交验证上游和 pnpm 锁。预装件、来源证明和签名分别由对应门禁检查。 |
+| 本地开发与云端 debug | 复用快照仍要核对快照内的包名和版本。显式使用旧 release 时，身份不符必须重建。 |
+| 独立测试包 | `build-apk.yml` 中 `harness_040rc1` 选择独立装配。AVD 冒烟以 `0.15.0-preview-test2`、code 87 和同源证明为前提。托管 CUA 使用下文的 code 95。 |
+
+在 Linux 或 WSL 新建只读检出。已存在的上游树只读使用，如版本不符，另建隔离工作树。构建工具使用 Node 24.24.0、pnpm 11.28.5、Python 3.11+、JDK 17 和 Android SDK。NDK 和 Rust 以 `native/phone-control-core/build-config.json` 为准。
+
+```bash
+git clone --depth 1 --branch dsh-v0.4.0-rc.1 https://github.com/deepseek-ai/deepseek-harness.git .deploy-tmp/harness-040rc1
+node scripts/source-build/check-build-pin.mjs --upstream .deploy-tmp/harness-040rc1
+node --test scripts/source-build/prepare-harness-*.test.mjs
+python3 -B scripts/source-build/test_verify_rc1_apk.py
+```
+
+1. `prepare-harness-rc1.mjs` 复核 tag、commit、pnpm 锁、第一方包清单、默认行、槽位、Pi 补丁及两个 Android 基座。独立检出不得向上传播变更。市场和订阅组件使用提交的精确 peer，禁止安装时修补不一致的元数据。
+2. `check-rc1-assets.py` 将每个 ABI 的归档按文件名排序，逐行拼接文件名、空格、SHA-256 和换行，再计算集合摘要。核对第一方传递依赖、base/web-app 资产、前端与共享 React 产物。`.deploy-tmp/rc1-inputs.json` 只表示输入准备完毕。
+3. Bionilux v0.10.13 的 loader、清单和证明按锁中的提交及五份资产摘要核对。只装入目标架构的手机控制、XZ、rootfs 校验和 loader 四个库。Koffi 3.2.1 必须选中对应 Android 原生包，Sharp 0.35.5 使用配套 WASM。
+4. 运行 Kotlin 和插件构建与回归、快照、补丁夹具、合同、ABI、签名及成包复核。`build-hard-manifest.mjs` 在流式读归档时核对实际安装的引擎和依赖。Gradle 合并资产时复核该证明。`verify-rc1-apk.py` 读取 APK 和同源的输入证据，分别记录降级前的 `upstreamAssets` 与最终快照的 `engine`。不接受混架构、重复、空白或过期资产。
+5. 成包后再进行冷启动、存量配置和会话、系统输入法、插件激活、模型列表、SQLite 和附件验证。旧 WebView 必须确认实际 provider 及可见正文。设备交互、模拟服务和真机结论分列。
+
+
+### APK 依赖裁剪
+
+Gradle 的 release 构建通过 R8 移除不可达的依赖代码。使用 `proguard-android.txt` 并关闭混淆，`app/proguard-rules.pro` 保留整个壳包、Shizuku API 和 Binder 接口，避免 WebView 回调、反射、JNI 及独立进程入口被重命名或移除。新增通过字符串查找的库入口时要补齐保留规则，并在非 debuggable APK 上验证。debug 构建不裁剪。两种构建继续使用原有签名配置，最终按每个 APK 核验签名和真实证书。
+
+### 快照裁剪边界
+
+归档前只在构建暂存区操作。`scripts/snapshot-config/slim.json` 的 `treeDelete` 包括 CMake 4.4 离线帮助和两套 Termux 已安装的自测程序。保留 CMake 模块和模板，删完夹具再刷新 `usr/.dsh-shebang-scripts.txt`。
+
+`reviewedPackages` 只覆盖引擎的指定直接依赖。对每个包，`scripts/lib/snapshot-slim.mjs` 按包内正斜线相对路径排序，依次对 UTF-8 路径、一个零字节、文件内容 SHA-256 的原始 32 字节计算整体 SHA-256。嵌套 `node_modules` 独立保留。任一文件变化或出现异常链接都会保留该包，在日志的 `retainedPackages` 中列出。升级时先复核入口、源码导出和运行时读取，再更新版本和摘要。
+
+只有已核验的包会移除 `.d.mts`、`.d.cts`。OpenAI 和 Anthropic SDK 额外移除有对应编译件的 `src/**/*.ts`、`src/**/*.mts`，Zod 额外移除 `src/**/tests/*.test.ts`。保留上游 DSH 的 `./src/*`、CUA 的 Android 实现、SDK 入口、包清单和许可。最终注入时再根据已知路径和文件头同时判定，只排除 macOS、Windows CUA 的原生二进制和调试符号。
+
+`scripts/snapshot_archive.py` 直接在 XZ 流之间复制，普通长 ASCII 文件名可无损拆分时使用标准 USTAR 前缀，其余扩展属性仍交给 PAX。读完输入 XZ 尾部、关闭输出后才以同目录临时文件原子替换目标。注入出错时不得继续消费上一轮产物。回归入口为 `node --test scripts/snapshot-storage.test.mjs scripts/check-snapshot-archive-exit-code.test.mjs`。发布前对最终快照运行 `node scripts/check-snapshot-decode.mjs --require --tar <文件>`。
+
+## 本地构建带原生手机控制的 0.4.0-rc.1 测试包
+
+在 Linux 或 WSL 的普通 Git 检出根目录执行。先将本次源码提交到本地分支。准备 Node 24、Python 3.11+、JDK 17、Linux Android SDK（`ANDROID_HOME`、API 36、Build Tools）、`native/phone-control-core/build-config.json` 指定的 NDK、Rust 和两种 Android target，并拉取 `base/*.tar.xz` 的 LFS 实体。
+
+```bash
+bash scripts/source-build/build-managed-cua-local.sh --work-dir /tmp/dsh-cua --abi both
+```
+
+- `--abi` 也接受 `x86_64`、`arm64`。脚本从当前 HEAD 创建独立的 Linux 浅检出，每个 ABI 单独构建。工作目录放在仓外，路径避免空格与 shell 特殊字符，WSL 推荐使用 ext4。快照阶段在各自检出的 `.deploy-tmp/snapshot-013/<abi>/stage` 中执行，避免与同机其他构建共用解压目录。
+- 默认在工作目录下复用 `upstream/` 的只读 Harness 检出、`inputs/` 的双 ABI Node 基座及报告、`npm/` 的包缓存、`loaders/` 的 Bionilux 文件。缺项从固定来源获取，Bionilux 首次获取需要 `gh`。可用 `--upstream`、`--bases`、`--assets`、`--loaders` 指定已有目录。仅当完整发布映射与当前锁中摘要一致时才传 `--publication-map`。脚本复核基座、两种 ABI 各自的 npm 清单及 Bionilux 摘要。
+- 公开预览版 `0.15.0-preview-3` 由受保护的双 ABI 工作流在插件编译前装配同一套托管 CUA。通过标签和提交校验后，单独核对公开包名、版本、ABI、原生标记、引擎锁、托管入口与 `virtual-1`。首次安装时手机控制默认关闭，后续需要用户开启并授予控制通道权限。签名前检查见[发布流程](../../release/README.md)。
+- 专用测试身份为 `0.15.0-preview-cua-local95`、versionCode 95、minSdk 28。脚本显式设置 `DSH_RC2_CUA_LOCAL=true`，在插件编译前用 `stage.mjs --managed --screen virtual-1` 装配 `managed-rc2`（兼容配置名），快照构建时接入工具捕获前的状态刷新，并将 Gradle 的 `phoneControlCua` 设为 true。虚屏初始配置不授予屏幕访问权限，实际使用仍需在手机控制中选择屏幕范围、启用相应通道并遵守会话权限。
+- 产物位于本次 `managed-local95.*/out/<abi>/`，含 APK、`SHA256SUMS` 与 `rc1-proof.json`。沿用仓内测试签名和非 debuggable 的 release 构建类型。签名不同的已安装应用无法覆盖安装，验收请用隔离设备。验包会检查 Android 元数据、web/headless 两份配置、编译后的入口和本地依赖、官方运行时及其捕获顺序。设备验收需另行执行。此入口不上传产物，不改变普通构建或 GitHub 专用候选流程。
+
+### Code95 安装后的可用条件
+
+本地与 Actions 生成的托管包共用以下规则。Code91 的隔离测试配置 `virtual-rc2` 仍只面向指定虚拟屏。
+
+1. 初装时打开「设置 → 手机控制」，开启「手机控制开关」，确认「屏幕访问范围」和通道连接。主开关默认关闭，范围默认「仅虚拟屏幕」。开关不会授权系统服务。普通会话无需更换 Agent 预设。
+2. Android 11 及以上（API 30+）可开启「无障碍通道」，或在「Shizuku 授权」中连接已授权的 shell 服务（UID 2000）。「仅虚拟屏幕」允许首次发现时准备 `virtual-1`。「仅真实屏幕」只允许 `real`（display 0）。「全部开放」可分别申请两个屏幕，仅枚举时不会创建虚拟屏，明确选择 `virtual-1` 才能触发自动建屏。
+3. Android 9 和 10（API 28/29）请选择「仅真实屏幕」并开启无障碍。「全部开放」保留设置，CUA 实际只提供真实屏。「仅虚拟屏幕」或只有 Shizuku 时不加载 CUA。这两个版本不支持 CUA 虚拟屏和截图。
+4. 工具加载后仍需逐屏获得会话授权，首次使用时按官方流程确认。读取、节点操作与截图以目标屏的实测能力为准。切换范围后重新选屏，关闭主开关或失去最后一个可用通道后，下一步应移除 `cua`。关闭开关保留屏幕范围及系统授权。
+5. 覆盖升级时核对原屏幕范围和用户配置。已禁用的插件保持禁用，自定义挂载不自动转换。旧版残缺预设的备份和恢复条件见 [持久化说明](PERSISTENT-DATA.md)。逐项验收见 [托管 CUA 检查表](../../plugins/dsh-android-phone-control/cua-rc2/README.md#on-device-acceptance-checklist)。
+
+## 手动生成双 ABI 原生 CUA 测试包
+
+在主仓 `kelai141/dsh-mobile-apk` 合入后，进入 Actions → 原生 CUA 双 ABI 测试包（Code95）→ Run workflow。选 `main`，将当前主干提交的完整 40 位小写 SHA 填入 `expected_sha`。如主干已更新，核对新提交后重新手动触发。
+
+- `.github/workflows/candidate-040rc1-managed-cua95.yml` 仅接受主仓主干的手动请求。拉取 LFS 前核对检出版本、远端主干、工作流提交和输入 SHA。两个 ABI 并行复用上述脚本，使用专用 `DSH_RC2_CUA95` 开关。本地开关在 Actions 中仍被拒绝。Code91、92、93 的请求规则不变。
+- 每个任务核验两份 Node 基座、当前 ABI 的锁定 npm 包和 Bionilux 文件，沿用仓内测试证书、安装号 95 和 `-cua-local95` 后缀。工作流仅有仓库读取权限，不推送、不发布 Release。
+- 在成功运行的 Artifacts 中，普通 ARM64 手机下载 `dsh-mobile-apk-arm64-cua-v95`，x86_64 设备下载 `dsh-mobile-apk-x86_64-cua-v95`。压缩包保留 14 天。解压后用 `SHA256SUMS` 核对 APK，在 `rc1-proof.json` 检查 `source`、`abi` 和 `dispatch`。安装后在手机控制中选择屏幕范围和通道。产物校验不包含设备验收。

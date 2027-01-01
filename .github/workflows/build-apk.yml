@@ -4,7 +4,7 @@
 # 整套构建链（build-snapshot/inject/门禁脚本、@dsh-android 插件、插架子仓库、vendor、底座、LICENSES）
 # 均随本仓库提交；本 workflow 只操作本仓库（GITHUB_REPOSITORY = dsh-mobile-apk）。
 #
-# 流程：检出自仓库(node/python/java) -> npm 构建 6 个缺 lib/ 的插件 -> stage 底座 base/
+# 流程：检出自仓库(node/python/java) -> 按统一清单准备并构建插件一次 -> stage 底座 base/
 #       -> node scripts/build-snapshot-013.mjs <abi>（Termux 源装配 + 注入 + 门禁 + 归档）
 #       -> node scripts/build-apk.mjs <abi>（注入插件 + 门禁 + gradle + 产物）
 #       -> upload-artifact（不出 Release）。
@@ -13,6 +13,20 @@
 name: build-apk
 
 on:
+  workflow_call:
+    inputs:
+      cua93_expected_sha: {type: string, default: ''}
+      cua92_expected_sha: {type: string, default: ''}
+      cua91_expected_sha: {type: string, default: ''}
+      preview_3: {type: boolean, default: false}
+      node_candidate: {type: boolean, default: false}
+      source_audit: {type: boolean, default: false}
+      android_cua_screen: {type: string, default: ''}
+      android_cua_timings: {type: boolean, default: false}
+      abi: {type: string, required: true}
+      suffix: {type: string, required: true}
+      version_code: {type: string, required: true}
+      harness_040rc1: {type: boolean, required: true}
   workflow_dispatch:
     inputs:
       abi:
@@ -24,79 +38,299 @@ on:
         description: 'APK 版本后缀（默认空=正式版纯净版本号；测试构建显式传 -fix 等）'
         type: string
         default: ''
+      version_code:
+        description: '开发预览安装号（可选；要求非空后缀，用于覆盖此前的开发包）'
+        type: string
+        default: ''
+      node_candidate:
+        description: '仅验证 Android Node 24.24.0（须选 both，后缀 -node24-test；不发布）'
+        type: boolean
+        default: false
+      harness_040rc1:
+        description: '独立验证 DSH 0.4.0-rc.1（main，87/-test2，正式预览版由 release 调用，Android 9+）'
+        type: boolean
+        default: false
+      android_cua_screen:
+        description: '仅 0.4 RC1 测试包：显式指定已授权虚拟屏 virtual-N；空值保留现用手机控制'
+        type: string
+        default: ''
+      android_cua_timings:
+        description: '仅虚拟屏 CUA 测试包：输出工具各阶段耗时（不记录输入或屏幕）'
+        type: boolean
+        default: false
       source_audit:
         description: '仅在来源审计 PR 分支上运行固定源码/签名输入构建'
         type: boolean
         default: false
 
+# Keep the manual entry group separate from the reusable source workflow group. In source-audit mode,
+# the caller waits for that workflow, so sharing a workflow-level group would block the nested run.
+concurrency:
+  group: build-apk-entry-${{ github.ref }}-${{ inputs.cua93_expected_sha != '' && 'cua93' || inputs.cua92_expected_sha != '' && 'cua92' || 'standard' }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
 jobs:
   source-audit:
-    if: ${{ inputs.source_audit }}
+    if: ${{ inputs.source_audit && inputs.cua93_expected_sha == '' && inputs.suffix != '-cua-test93' && !inputs.node_candidate && !inputs.harness_040rc1 && inputs.android_cua_screen == '' && !inputs.android_cua_timings }}
     uses: ./.github/workflows/build-apk-source.yml
 
   build:
-    if: ${{ !inputs.source_audit }}
+    if: ${{ !inputs.source_audit || inputs.cua93_expected_sha != '' || inputs.suffix == '-cua-test93' || inputs.node_candidate || inputs.harness_040rc1 || inputs.android_cua_screen != '' || inputs.android_cua_timings }}
     runs-on: ubuntu-latest
+    # 实测：build job 历史最长 23 分 47 秒（2026-08-27 run 33098313385 / 33146339496），
+    # 取 60 分钟，约 2.5 倍余量。原先是平台默认 360 分钟，卡死一次会白烧 6 小时 runner。
+    timeout-minutes: 60
     strategy:
-      # 尊重 workflow_dispatch 的 abi 输入：此前 matrix 写死 [arm64, x86_64]，
-      # 导致 abi=arm64 也照跑 x86_64（纯浪费：双倍分钟、x86_64 产物本机用不上）。
-      # both 时才展开成两条；单选时只跑那一条。
       matrix:
         abi: ${{ fromJSON(inputs.abi == 'both' && '["arm64","x86_64"]' || format('["{0}"]', inputs.abi)) }}
       fail-fast: false
     env:
       # build-apk.mjs 依赖本仓库顶层 scripts/plugins/vendor/base；apk 仓库 = $GITHUB_WORKSPACE
       DSH_APK_DIR: ${{ github.workspace }}
+      DSH_RC2_CUA91: ${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'push') && github.ref == 'refs/heads/main' && inputs.cua91_expected_sha != '' && inputs.cua91_expected_sha == github.sha && inputs.harness_040rc1 && !inputs.source_audit && !inputs.node_candidate && inputs.abi == 'arm64' && inputs.suffix == '-cua-test91' && inputs.version_code == '91' && inputs.android_cua_screen == 'virtual-1' && !inputs.android_cua_timings }}
+      DSH_RC2_CUA93: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && inputs.cua93_expected_sha != '' && inputs.cua92_expected_sha == '' && inputs.cua91_expected_sha == '' && inputs.cua93_expected_sha == github.sha && inputs.harness_040rc1 && !inputs.source_audit && !inputs.node_candidate && inputs.abi == 'arm64' && inputs.suffix == '-cua-test93' && inputs.version_code == '93' && inputs.android_cua_screen == '' && !inputs.android_cua_timings }}
+      DSH_CUA93_EXPECTED_SHA: ${{ inputs.cua93_expected_sha }}
+      DSH_RC2_CUA92: ${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'push') && github.ref == 'refs/heads/main' && inputs.cua92_expected_sha != '' && inputs.cua92_expected_sha == github.sha && inputs.harness_040rc1 && !inputs.source_audit && !inputs.node_candidate && inputs.abi == 'arm64' && inputs.suffix == '-cua-test92' && inputs.version_code == '92' && inputs.android_cua_screen == '' && !inputs.android_cua_timings }}
+      DSH_CUA92_EXPECTED_SHA: ${{ inputs.cua92_expected_sha }}
+      DSH_CUA91_EXPECTED_SHA: ${{ inputs.cua91_expected_sha }}
+      DSH_PREVIEW_3: ${{ inputs.preview_3 && github.event_name == 'workflow_dispatch' && github.repository == 'kelai141/dsh-mobile-apk' && github.ref == 'refs/tags/v0.15.0-preview-3' && github.workflow_ref == format('{0}/.github/workflows/release.yml@{1}', github.repository, github.ref) && github.workflow_sha == github.sha && inputs.harness_040rc1 && !inputs.source_audit && !inputs.node_candidate && inputs.abi == 'both' && inputs.suffix == '' && inputs.version_code == '' && inputs.android_cua_screen == '' && !inputs.android_cua_timings && inputs.cua91_expected_sha == '' && inputs.cua92_expected_sha == '' && inputs.cua93_expected_sha == '' }}
     steps:
-      - name: 检出本仓库（含 Git LFS 底座归档）
+      - name: 拒绝旧发布号、重复预览后缀及错误的正式来源
+        if: ${{ inputs.suffix == '-2' || inputs.suffix == '-3' || inputs.version_code == '90' || github.ref == 'refs/tags/v0.15.0-preview-2' || ((inputs.preview_3 || github.ref == 'refs/tags/v0.15.0-preview-3') && env.DSH_PREVIEW_3 != 'true') }}
+        run: exit 1
+      - name: 固定验证身份只允许使用对应的候选入口
+        if: ${{ inputs.suffix == '-cua-local95' || (inputs.suffix == '-test2' && !inputs.harness_040rc1) }}
+        run: exit 1
+      - name: 拒绝不匹配的 CUA91 专用参数
+        if: ${{ (inputs.cua91_expected_sha != '' || inputs.suffix == '-cua-test91') && env.DSH_RC2_CUA91 != 'true' }}
+        run: exit 1
+      - name: 拒绝不匹配的 CUA92 专用参数
+        if: ${{ (inputs.cua92_expected_sha != '' || inputs.suffix == '-cua-test92') && env.DSH_RC2_CUA92 != 'true' }}
+        run: exit 1
+      - name: 拒绝不匹配的 CUA93 专用参数
+        if: ${{ (inputs.cua93_expected_sha != '' || inputs.suffix == '-cua-test93') && env.DSH_RC2_CUA93 != 'true' }}
+        run: exit 1
+      - name: 限定 0.4 RC1 来源及版本，禁止混用候选
+        if: ${{ env.DSH_PREVIEW_3 != 'true' && env.DSH_RC2_CUA91 != 'true' && env.DSH_RC2_CUA92 != 'true' && env.DSH_RC2_CUA93 != 'true' && inputs.harness_040rc1 && (github.ref != 'refs/heads/main' || inputs.node_candidate || inputs.source_audit || inputs.suffix != '-test2' || inputs.version_code != '87') }}
+        run: exit 1
+      - name: 仅在明确选择 0.4 RC1 候选时允许 CUA 测试选项
+        if: ${{ (inputs.android_cua_screen != '' && !inputs.harness_040rc1) || (inputs.android_cua_timings && inputs.android_cua_screen == '') }}
+        run: exit 1
+      - name: 限定候选验证为双 ABI、非发布路径
+        if: ${{ inputs.node_candidate && (inputs.abi != 'both' || inputs.source_audit || inputs.suffix != '-node24-test') }}
+        run: exit 1
+      # 每个 ABI job 只需要本 ABI 的 base-usr 与共用 base-dsh；先缓存，未命中才按路径拉取。
+      # checkout 的 lfs:true 是按 ref fetch，不能从 fetch-depth:0 推断它会下载历史全部 LFS。
+      - name: 检出本仓库（不含 LFS 归档；底座下方按需拉取）
         uses: actions/checkout@v4
         with:
+          persist-credentials: false
           fetch-depth: 0
-          lfs: true
+          lfs: false
+      - name: 核对主干实际 SHA 及一次性候选请求（LFS 前）
+        if: env.DSH_RC2_CUA91 == 'true'
+        shell: bash
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: bash scripts/source-build/check-cua91-request.sh
+      - name: Verify exact main and one-time CUA92 request (before LFS)
+        if: env.DSH_RC2_CUA92 == 'true'
+        shell: bash
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: bash scripts/source-build/check-cua92-request.sh
+      - name: Verify exact main and one-time CUA93 request (before LFS)
+        if: env.DSH_RC2_CUA93 == 'true'
+        shell: bash
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: bash scripts/source-build/check-cua93-request.sh
+      - name: 缓存底座归档（命中则跳过 LFS 拉取）
+        id: lfs-base
+        if: ${{ !inputs.harness_040rc1 }}
+        uses: actions/cache@v4
+        with:
+          path: base
+          key: lfsbase-${{ matrix.abi }}-${{ hashFiles('base/base-dsh.tar.xz', format('base/base-usr-{0}.tar.xz', matrix.abi)) }}
+      - name: 按需拉取 LFS 底座（仅本 ABI，未命中缓存时）
+        if: steps.lfs-base.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          ABI: ${{ matrix.abi }}
+        run: |
+          set -euo pipefail
+          git lfs install --local
+          git lfs pull --include="base/base-usr-${ABI}.tar.xz,base/base-dsh.tar.xz"
+      - name: 断言底座确实已落地（拒绝 LFS pointer 冒充文件）
+        shell: bash
+        env:
+          ABI: ${{ matrix.abi }}
+        run: |
+          set -euo pipefail
+          node scripts/require-lfs-materialized.mjs \
+            "base/base-usr-${ABI}.tar.xz" "base/base-dsh.tar.xz"
 
       - name: 准备运行时（node；dsh-client-ui-responsive 的 tsdown 要求 node ^22.18 || >=24.11）
         uses: actions/setup-node@v4
         with: { node-version: '24' }
+      - name: 核对正式工作流、标签及源码提交
+        if: env.DSH_PREVIEW_3 == 'true'
+        run: node scripts/source-build/shell-identity.mjs --release "$(git rev-parse HEAD)"
+      - name: 核对唯一的 Harness 构建锁
+        run: |
+          set -euo pipefail
+          version=$(node scripts/source-build/check-build-pin.mjs --version)
+          echo "DSH_CANDIDATE_VERSION=$version" >> "$GITHUB_ENV"
       - name: python -> python3（脚本用 `python`）
         run: |
           sudo apt-get update -y
           sudo apt-get install -y python3 python-is-python3 || sudo ln -sf /usr/bin/python3 /usr/bin/python
           python --version
+      - name: 生成独立的完整 0.4 候选检出并验证两份 Node 基座、引擎资产和插件声明
+        if: ${{ inputs.harness_040rc1 }}
+        id: rc1
+        shell: bash
+        env:
+          ABI: ${{ matrix.abi }}
+        run: |
+          set -euo pipefail
+          node --test scripts/source-build/prepare-harness-*.test.mjs scripts/source-build/distribution.test.mjs scripts/source-build/preview-managed-workflow.test.mjs
+          python3 scripts/source-build/test_verify_rc1_apk.py
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          folder=$(mktemp -d "$RUNNER_TEMP/dsh-rc1-XXXXXXXX")
+          git clone --single-branch --depth=1 --branch "dsh-v$DSH_CANDIDATE_VERSION" \
+            https://github.com/deepseek-ai/deepseek-harness.git "$folder/upstream"
+          for target in arm64 x86_64; do
+            base="base/base-usr-$target.tar.xz"
+            if [ "$target" != "$ABI" ]; then
+              git lfs install --local
+              git lfs pull --include="$base"
+            fi
+            node scripts/require-lfs-materialized.mjs "$base"
+            python3 scripts/source-build/android_node_candidate.py "$target" "$folder/$target.json" \
+              --stage "$folder/staged-$target.tar.xz"
+          done
+          node scripts/source-build/prepare-harness-rc1.mjs --abi "$ABI" --out "$folder/project" \
+            --upstream "$folder/upstream" --assets "$folder/npm" --bases "$folder"
+          cp base/base-dsh.tar.xz "$folder/project/base/base-dsh.tar.xz"
+          cd "$folder/project"
+          node scripts/check-dead-tokens.mjs --require
+          echo "tree=$PWD" >> "$GITHUB_OUTPUT"
+          echo "DSH_APK_DIR=$PWD" >> "$GITHUB_ENV"
+      - name: 为正式 preview-3 或专用测试入口装配 0.4 RC1 CUA
+        if: ${{ inputs.harness_040rc1 && (env.DSH_PREVIEW_3 == 'true' || inputs.android_cua_screen != '' || env.DSH_RC2_CUA92 == 'true' || env.DSH_RC2_CUA93 == 'true') }}
+        working-directory: ${{ steps.rc1.outputs.tree }}
+        shell: bash
+        env:
+          CUA_SCREEN: ${{ inputs.android_cua_screen }}
+          CUA_TIMINGS: ${{ inputs.android_cua_timings }}
+        run: |
+          set -euo pipefail
+          plugin=plugins/dsh-android-phone-control
+          # provider.test imports the built parent; stage.mjs requires uncompiled inputs.
+          test_root=$(mktemp -d "$RUNNER_TEMP/cua-test.XXXXXXXX")
+          cp -R --parents "$plugin" native/phone-control-core scripts/profile-web.cordis.patch.yml "$test_root"
+          (
+            cd "$test_root"
+            node "$GITHUB_WORKSPACE/scripts/source-build/install-project-dependencies.mjs" "$plugin" "$OLDPWD/.deploy-tmp/source-build/cua-profile-test-install.json"
+            npm --prefix "$plugin" run build
+            # Exercise legacy and private client contracts before expensive APK packaging.
+            node --test "$plugin"/test/*.test.mjs
+            export RUSTUP_TOOLCHAIN=$(node -p 'require("./native/phone-control-core/build-config.json").compiler.rustc')
+            rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+            cargo fetch --locked --manifest-path native/phone-control-core/Cargo.toml --target "$(rustc -vV | sed -n 's/^host: //p')"
+            cd "$plugin/cua-rc2"
+            npm ci --ignore-scripts
+            CUA_NATIVE_FIXTURE=1 npm test
+          )
+          opts=()
+          if [[ "$DSH_PREVIEW_3" == true || "$DSH_RC2_CUA92" == true || "$DSH_RC2_CUA93" == true ]]; then
+            [[ -z "$CUA_SCREEN" && "$CUA_TIMINGS" == false ]]
+            opts+=(--managed)
+            CUA_SCREEN=virtual-1
+            # 正式身份已在准备输入前验证。只在装配后为同一 ABI 的后续步骤启用托管编译。
+            {
+              if [[ "$DSH_PREVIEW_3" == true ]]; then
+                echo 'DSH_PREVIEW_3=true'
+                echo 'DSH_CUA_EXPECTED_SCREEN=virtual-1'
+                echo 'DSH_CUA_EXPECTED_TIMINGS=false'
+              fi
+              echo 'ORG_GRADLE_PROJECT_phoneControlCua=true'
+            } >> "$GITHUB_ENV"
+          elif [[ "$CUA_TIMINGS" == true ]]; then
+            opts+=(--trace-timings)
+          fi
+          node "$GITHUB_WORKSPACE/$plugin/cua-rc2/stage.mjs" --out "$PWD" --screen "$CUA_SCREEN" "${opts[@]}"
+      - name: 检出合同钉定的上游源码供打包门禁核对
+        if: ${{ !inputs.harness_040rc1 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          UPSTREAM=$(node -p 'require("./scripts/contract.json").upstreamRepo')
+          COMMIT=$(node -p 'require("./scripts/contract.json").upstream.commit')
+          TAG=$(node -p 'require("./scripts/contract.json").upstream.tag')
+          test -n "$COMMIT" && test -n "$TAG"
+          git clone --filter=blob:none --single-branch --branch "$TAG" --depth=1 \
+            https://github.com/deepseek-ai/deepseek-harness.git "$UPSTREAM"
+          test "$(git -C "$UPSTREAM" rev-parse HEAD)" = "$COMMIT"
+          node scripts/source-build/check-build-pin.mjs --upstream "$UPSTREAM"
+          node scripts/check-dead-tokens.mjs --require
       - name: 准备 Java（gradle 需要）
         uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: '17' }
 
-      # 0.14.0 CI/CD 修复 C-3：有锁文件的目录一律走 `npm ci`（按锁文件可复现装配）。
-      # 原实现全用 `npm install`——它**忽略锁文件**、现场重新解析依赖：dsh-client-ui-responsive 的
-      # @deepseek-ai 链路被 ^ 区间放大到 0.1.5-rc.2，与本包精确钉 0.1.5-rc.1 冲突，npm install
-      # 直接 ERESOLVE，云端重建链自 2026-08-28 起从未成功过（本地 CI 同样是这条根因）。
-      # 无锁文件的目录（dsh-host-web-compat 用已提交 lib；dsh-model-capability 无锁）保持 install。
-      - name: 构建插件（有锁文件走 npm ci；dsh-host-web-compat 用已提交 lib）
+      - name: 为当前 ABI 准备锁定的 NDK、Rust 和 Android 目标
+        working-directory: ${{ steps.rc1.outputs.tree || github.workspace }}
+        env:
+          ABI: ${{ matrix.abi }}
+        run: node scripts/source-build/setup-apk-native.mjs "$ABI"
+
+      - name: 设置开发预览安装号
+        if: ${{ inputs.version_code != '' }}
+        shell: bash
+        env:
+          PREVIEW_CODE: ${{ inputs.version_code }}
+          PREVIEW_SUFFIX: ${{ inputs.suffix }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$PREVIEW_SUFFIX" || ! "$PREVIEW_CODE" =~ ^[1-9][0-9]{0,8}$ ]]; then
+            echo "::error::预览安装号须为正整数（至多九位），且必须设置版本后缀"
+            exit 1
+          fi
+          printf 'ORG_GRADLE_PROJECT_versionCode=%s\n' "$PREVIEW_CODE" >> "$GITHUB_ENV"
+
+      - name: 生成本次构建的 Kotlin 单测结果
+        working-directory: ${{ steps.rc1.outputs.tree || github.workspace }}
         shell: bash
         run: |
-          set -e
-          install_deps() {
-            if [ -f "$1/package-lock.json" ]; then
-              echo "  deps: npm ci（锁文件在场，可复现）"
-              (cd "$1" && npm ci --no-audit --no-fund)
-            else
-              echo "  deps: npm install（无锁文件，按 package.json 解析）"
-              (cd "$1" && npm install --no-audit --no-fund)
-            fi
-          }
-          # 顺序有意义：dsh-shell-termux 必须**先**构建 —— plugins/dsh-android-linux-env 通过 `file:../../dsh-shell-termux`
-          # 依赖它，编译期解析其 lib/ 类型面；若它尚未构建，tsc 报 TS2307 Cannot find module。
-          for d in dsh-shell-termux dsh-client-ui-responsive plugins/dsh-android-bridge plugins/dsh-android-manage plugins/dsh-android-linux-env plugins/dsh-android-file-open plugins/dsh-model-capability plugins/dsh-android-browser plugins/dsh-android-vdisplay; do
-            echo "== npm build $d =="
-            install_deps "$d"
+          set -euo pipefail
+          chmod +x gradlew
+          ./gradlew :app:testDebugUnitTest --no-daemon --console=plain
+
+      - name: 准备并构建插件（统一清单、锁解析与单次构建）
+        working-directory: ${{ steps.rc1.outputs.tree || github.workspace }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # 清单保证 termux 先于 linux-env；host-web-compat 使用登记的发布产物。
+          mapfile -t plugin_dirs < <(node -e "const fs=require('node:fs'); const {dirs}=require('./scripts/plugin-dirs.json'); console.log(dirs.filter(d=>JSON.parse(fs.readFileSync(d+'/package.json','utf8')).scripts?.build).join('\n'))")
+          test "${#plugin_dirs[@]}" -gt 0
+          for d in "${plugin_dirs[@]}"; do
+            node scripts/source-build/install-project-dependencies.mjs "$d" .deploy-tmp/source-build/plugin-lock-resolution-build.json
             (cd "$d" && npm run build)
           done
 
       - name: stage 底座归档（base/ -> .deploy-tmp/<base-dir>/）
+        working-directory: ${{ steps.rc1.outputs.tree || github.workspace }}
         shell: bash
+        env:
+          ABI: ${{ matrix.abi }}
         run: |
-          set -e
-          abi="${{ matrix.abi }}"
+          set -euo pipefail
+          abi="$ABI"
           # build-snapshot-013.mjs 的 BASE_DIR：arm64 -> arm64-base；x86_64 -> x64-base（缩写，勿写 x86_64-base）
           if [ "$abi" = "arm64" ]; then bdir="arm64-base"; else bdir="x64-base"; fi
           mkdir -p ".deploy-tmp/${bdir}"
@@ -105,34 +339,174 @@ jobs:
           [ -f "base/base-dsh.tar.xz" ] && cp "base/base-dsh.tar.xz" ".deploy-tmp/${bdir}/base-dsh.tar.xz"
           du -sh ".deploy-tmp/${bdir}"
 
-      - name: 构建快照 ${abi}（build-snapshot，Termux 源装配 + 注入 + 门禁 + 归档）
+      - name: 验签并装配临时 Node、ICU 和 libc++（不改 LFS 输入）
+        if: ${{ inputs.node_candidate }}
         shell: bash
+        env:
+          ABI: ${{ matrix.abi }}
         run: |
-          set -e
-          node scripts/build-snapshot-013.mjs "${{ matrix.abi }}"
+          set -euo pipefail
+          python3 scripts/source-build/test_android_node_candidate.py
+          if [ "$ABI" = arm64 ]; then bdir=arm64-base; else bdir=x64-base; fi
+          python3 scripts/source-build/android_node_candidate.py "$ABI" .deploy-tmp/node-candidate.json \
+            --stage ".deploy-tmp/$bdir/node-candidate.tar.xz"
+          mv ".deploy-tmp/$bdir/node-candidate.tar.xz" ".deploy-tmp/$bdir/base-usr.tar.xz"
 
-      # Kotlin 单测（0.14.1 P0）：必须先于 build-apk.mjs 产出 testDebugUnitTest 结果。
-      # build-apk.mjs 无条件调用 check-kotlin-test-count.mjs 且**不传** --allow-missing
-      # （有意为之：结果缺席即判红，防止「类被删/漏编译时 exit 仍 0」的防线删失仍绿），
-      # 而云端链此前不产测试结果 ⇒ 该门禁在 build-apk.yml 上必然判红。
-      # 故本步骤紧接其前、结果目录就位后，才进入打包链。全量取用（同 pr-gate）。
-      - name: Kotlin 单测（:app:testDebugUnitTest 全量，产出结果供数量反回归门禁）
+      - name: 构建快照 ${abi}（build-snapshot，Termux 源装配 + 注入 + 门禁 + 归档）
+        working-directory: ${{ steps.rc1.outputs.tree || github.workspace }}
         shell: bash
+        # issue #1614：同一条纪律——值一律走 env，run 里只引用变量。
+        env:
+          ABI: ${{ matrix.abi }}
         run: |
-          set -e
-          chmod +x gradlew
-          ./gradlew :app:testDebugUnitTest --no-daemon --console=plain
+          set -euo pipefail
+          node scripts/build-snapshot-013.mjs "$ABI"
+      - name: 验证候选运行时、插件合同及 Koffi
+        if: ${{ inputs.harness_040rc1 }}
+        working-directory: ${{ steps.rc1.outputs.tree }}
+        shell: bash
+        env:
+          ABI: ${{ matrix.abi }}
+        run: |
+          set -euo pipefail
+          node scripts/source-build/sync-rc1-runtime.mjs "$ABI"
+          node scripts/check-patch-fixtures.mjs
+          node scripts/check-contract.mjs --require
+          node scripts/source-build/check-koffi-candidate.cjs \
+            --usr ".deploy-tmp/snapshot-013/$ABI/stage/root/usr" --abi "$ABI" --api 28 --cache .deploy-tmp/engine-overlay
+
+      - name: 按当前锁校验 Bionilux 正式清单与双 ABI loader
+        working-directory: ${{ steps.rc1.outputs.tree || github.workspace }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/source-build/prepare-bionilux.mjs --github-env
 
       - name: 构建 APK ${abi}（注入插件 + 门禁 + gradle + 产物）
+        working-directory: ${{ steps.rc1.outputs.tree || github.workspace }}
+        shell: bash
+        # issue #1614：`suffix` 是 workflow_dispatch 的自由文本输入，**不得**内插进 bash 双引号。
+        # 内插会把它当 shell 语法求值：`$(id)`、反引号、`"` 都能逃出引号（本仓自用，但仍会把 `$` 吃掉、
+        # 让 `-Suffix` 变成半截字符串）。走 env 传参，run 里只引用 "$SUFFIX"，shell 不会二次求值。
+        env:
+          ABI: ${{ matrix.abi }}
+          SUFFIX: ${{ inputs.suffix }}
+        run: |
+          set -euo pipefail
+          node scripts/build-apk.mjs --abi "$ABI" --suffix "$SUFFIX"
+
+      - name: 上传前复核最终 APK 签名
+        working-directory: ${{ steps.rc1.outputs.tree || github.workspace }}
         shell: bash
         run: |
-          set -e
-          node scripts/build-apk.mjs --abi "${{ matrix.abi }}" --suffix "${{ github.event.inputs.suffix }}"
+          set -euo pipefail
+          node scripts/check-apk-signatures.mjs --self-test
+          mapfile -t apks < <(find out -type f -name '*.apk' | sort)
+          [ "${#apks[@]}" -eq 1 ] || { echo "::error::当前 ABI 产物数不是 1: ${#apks[@]}"; exit 1; }
+          python3 scripts/source-build/check-snapshot-pin.py --abi "${{ matrix.abi }}" --apk "${apks[0]}"
+          # keystore 凭据必须显式声明（issue #1031）：门禁不再回落到 androiddebugkey/android。
+          # 这里是仓库那份 keystore/debug.keystore 的公开凭据，与 app/build.gradle.kts 的 repoDebug 同源。
+          node scripts/check-apk-signatures.mjs --apk "${apks[0]}" --keystore keystore/debug.keystore \
+            --keystore-alias androiddebugkey --keystore-pass android
 
-      - name: 上传 APK 产物（本地下载 debug；不出 Release）
+      - name: 从最终 APK 复核实际候选字节与动态依赖
+        if: ${{ inputs.node_candidate }}
+        shell: bash
+        env:
+          ABI: ${{ matrix.abi }}
+        run: |
+          set -euo pipefail
+          mapfile -t apks < <(find out -type f -name '*.apk')
+          test "${#apks[@]}" -eq 1
+          python3 scripts/source-build/android_node_candidate.py "$ABI" .deploy-tmp/node-candidate.json \
+            --check-apk "${apks[0]}"
+          cp .deploy-tmp/node-candidate.json out/node-candidate.json
+
+      - name: 候选来源记录
+        if: ${{ inputs.node_candidate }}
         uses: actions/upload-artifact@v4
         with:
-          name: dsh-mobile-apk-${{ matrix.abi }}${{ github.event.inputs.suffix }}
+          name: node-candidate-proof-${{ matrix.abi }}
+          path: out/node-candidate.json
+          if-no-files-found: error
+
+      - name: Verify the selected Harness candidate in the final APK
+        if: ${{ inputs.harness_040rc1 }}
+        working-directory: ${{ steps.rc1.outputs.tree }}
+        env:
+          ABI: ${{ matrix.abi }}
+          DSH_CUA_EXPECTED_SCREEN: ${{ (env.DSH_PREVIEW_3 == 'true' || env.DSH_RC2_CUA92 == 'true' || env.DSH_RC2_CUA93 == 'true') && 'virtual-1' || inputs.android_cua_screen }}
+          DSH_CUA_EXPECTED_TIMINGS: ${{ inputs.android_cua_timings }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t apks < <(find out -type f -name '*.apk')
+          test "${#apks[@]}" -eq 1
+          if [ "$ABI" = arm64 ]; then bdir=arm64-base; else bdir=x64-base; fi
+          python3 scripts/source-build/android_node_candidate.py "$ABI" ".deploy-tmp/$bdir/node-candidate.json" \
+            --check-apk "${apks[0]}"
+          node scripts/check-native-linux-loader.mjs --apk "${apks[0]}" --abi "$ABI" --require
+          python3 scripts/source-build/verify-rc1-apk.py "${apks[0]}" "$ABI" "$GITHUB_SHA" "$GITHUB_WORKSPACE/rc1-upload"
+      - name: 归集 preview-3 签名前材料（不接触发布密钥）
+        if: env.DSH_PREVIEW_3 == 'true'
+        working-directory: ${{ steps.rc1.outputs.tree }}
+        env:
+          ABI: ${{ matrix.abi }}
+        run: |
+          set -euo pipefail
+          dest="$GITHUB_WORKSPACE/rc1-upload"
+          cp .deploy-tmp/source-build/plugin-lock-resolution-build.json "$dest/plugin-lock-resolution-$ABI.json"
+          if [[ "$ABI" == arm64 ]]; then
+            cp "$DSH_NATIVE_LINUX_LOADER_DIR/BUILD_INFO.json" "$dest/bionilux-build-info.json"
+            cp "$DSH_LINUX_PINNED_MANIFEST_DIR/linux-release.json" "$dest/bionilux-linux-release.json"
+            (cd "$DSH_NATIVE_LINUX_LOADER_DIR" && sha256sum bionilux-loader-aarch64.so bionilux-loader-x86_64.so) > "$dest/bionilux-loader-sha256.txt"
+            for d in dsh-shell-termux dsh-client-ui-responsive dsh-host-web-compat; do
+              (cd "$d" && npm pack --pack-destination "$dest")
+            done
+          fi
+      - uses: actions/upload-artifact@v4
+        if: env.DSH_PREVIEW_3 == 'true'
+        with:
+          name: preview-3-input-${{ matrix.abi }}
+          path: rc1-upload/
+          if-no-files-found: error
+          retention-days: 7
+      - name: 上传完整 DSH 测试包和核对记录
+        if: ${{ env.DSH_PREVIEW_3 != 'true' && env.DSH_RC2_CUA91 != 'true' && env.DSH_RC2_CUA92 != 'true' && env.DSH_RC2_CUA93 != 'true' && inputs.harness_040rc1 }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsh-mobile-apk-${{ matrix.abi }}-preview-test2${{ inputs.android_cua_screen != '' && '-cua' || '' }}
+          path: rc1-upload/
+          if-no-files-found: error
+          retention-days: 14
+      - name: 上传 ARM64 官方 CUA 91 APK、来源凭据及 SHA256SUMS
+        if: env.DSH_RC2_CUA91 == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsh-mobile-apk-arm64-cua-v91
+          path: rc1-upload/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload ARM64 managed CUA92 APK and SHA256SUMS
+        if: env.DSH_RC2_CUA92 == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsh-mobile-apk-arm64-cua-v92
+          path: rc1-upload/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload ARM64 managed CUA93 APK and SHA256SUMS
+        if: env.DSH_RC2_CUA93 == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsh-mobile-apk-arm64-cua-v93
+          path: rc1-upload/
+          if-no-files-found: error
+          retention-days: 14
+      - name: 上传 APK 产物（本地下载 debug；不出 Release）
+        if: ${{ !inputs.harness_040rc1 }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.node_candidate && 'node-candidate-apk' || 'dsh-mobile-apk' }}-${{ matrix.abi }}${{ github.event.inputs.suffix }}
           # 版本目录来自 app/build.gradle.kts（ST-06）：写死 out/v0.13.0 会在版本 bump 后静默
           # 落到 if-no-files-found: error（云端链「构建成功但无产物」）。
           path: out/v*/*.apk

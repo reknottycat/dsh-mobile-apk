@@ -1,6 +1,8 @@
+# gateway/client 由继承的 base/typert-gateway 唯一行提供，不在此重复 insert。
+# 0.14.7 的 host-fiber 时序适配随 client-registry-scan-C4 注入；controllers 全部保留。
 # Android adaptation (M1.1 final form): dsh-shell-termux replaces the temporary patch v2.
-# Protection boundary = Termux app domain (SELinux u0_aXXX) + approval flow;
-# sandboxMode explicitly declares workspace-write (permission-presets mount prerequisite), enforcement honestly reported as partial.
+# Protection boundary = app domain (SELinux u0_aXXX) + approval flow; enforcement honestly reported as partial.
+# sandboxMode declares workspace-write: that fences ONLY fs tools (workspaceRoot). bash is NOT fenced by it.
 - id: bash-sandbox
   disabled: true
 - insert:
@@ -17,9 +19,9 @@
         cwd: /data/data/com.dsharnessmobile.shell/files/home
         timeoutMs: 120000
         maxTimeoutMs: 600000
-        # 写面栅栏（0.13.0 D21）：默认档位仅工作区与选定共享目录；danger-full-access 为完全访问档位
-        # （开放共享存储全域，仍限应用域沙盒）。workspaceRoot/sharedDirs 为全局单一实例，
-        # 由 dsh-android-linux-env 插件在设置页动态维护（此处的初始值仅出厂基线）。
+        # 写面栅栏（0.13.0 D21）：workspace-write 只约束 fs 工具（workspaceRoot 内 containment），
+        # bash 不受约束——命令在应用域执行，真实边界是 SELinux + 审批，壳侧固定上报 enforcement: partial
+        # （见 dsh-shell-termux/src/index.ts:211-213）。danger-full-access 开放共享存储全域，仍限应用域沙盒。
         writeMode: workspace-write
         workspaceRoot: /data/data/com.dsharnessmobile.shell/files/home/.dsh/workspaces
         sharedDirs: []
@@ -30,7 +32,7 @@
 # ui-conversation / ui-sidebar / ui-sidebar-right 都依赖它；禁用即会话与左栏同时不可用。
 # dsh-client-ui-responsive 0.2.0 起改为「移动适配层」：只注入 CSS/DOM 与移动外壳，不再注册 root 槽。
 - insert:
-    - id: ui-responsive
+    - id: android-ui-responsive
       name: '@dsh-android/dsh-client-ui-responsive'
 
 # 0.13.7（2026-09-10 用户拍板退役）：dsh-attachment-formats 不再挂载。
@@ -39,16 +41,23 @@
 # （dsh-client-file-upload + onShowFileChooser 官方通道）与文档预览（documentpreview 内含
 # pdfjs），两个「添加附件」按钮并排出现（窄屏尤其挤）。包体仍在基座快照内，不再装载即等于退役；
 # 若日后需要 Office/OCR 能力，恢复本节 insert 即可（一行可逆）。
-# 崩溃自动回退（0.13.0 F3，M3.0）：dsh-undo-savepoint——配置+插件代码树快照、撤销、安全模式；
-# 装坏可退，与 F4 市场安装共用同一机制（撤销保护的安装）。
-- insert:
-    - id: dsh-undo-savepoint
-      name: dsh-undo-savepoint
+# 0.14.8 退役（用户裁定）：dsh-undo-savepoint 不再作为新快照的装配插件。
+# 旧用户由壳侧启动迁移去除工厂安装项，历史快照与安全模式备份保留。
 
 # 插件市场（0.13.0 F4，M3.3）：dshmarketplace-plugin——会话 /store 命令、设置页市场、agent 工具与技能文件。
 - insert:
     - id: dshmarketplace
       name: dshmarketplace-plugin
+
+# 订阅账号当 provider（0.15.x）：dsh-plugin-subscriptions（vendored，见 vendor/dsh-plugin-subscriptions/PATCHES.md）。
+# 把 ChatGPT(Codex)/Claude/Grok/Copilot/Antigravity 订阅当 LLM provider；OAuth 在 Settings → Subscriptions，
+# token 存 ~/.dsh/plugins/subscriptions/auth.json（0600，自动刷新）。
+# 依赖对齐：上游声明 undici@^7，本平台引擎自带 undici@8.11.2；实测插件用到的 fetch/ProxyAgent/close()
+# 在 8.x 语义等价（唯一 7->8 差异是 proxyTunnel 默认值，插件从不传该选项且目标全为 https，故不受影响），
+# 因此把 undici 改为 peer 由引擎提供，不再物化 7.x（省 1.5MB / 195 文件）。差异详见 PATCHES.md。
+- insert:
+    - id: llm-subscriptions
+      name: dsh-plugin-subscriptions
 
 # 在外部应用打开（0.1.5 新增，桌面编排）：上游 host/client 探查 Finder/Terminal/编辑器目录，
 # Android 上没有等价候选。两条 row 关闭，改由注入层的会话头部入口 + 壳侧系统选择器（PathOpen）承担。
@@ -63,16 +72,19 @@
 - id: client-hmr
   disabled: true
 
-# 手机管理授权桥（0.13.0 F1.7，M3.2）：dsh-android-bridge——授权状态机/失败关闭/审计；
-# 门控限死为完全访问档位（自动审批模式不构成开放条件）。
+# 共享原生桥：保留浏览器工作台与会话通知，不再承载手机控制队列。
 - insert:
     - id: android-bridge
       name: '@dsh-android/dsh-android-bridge'
 
-# 手机管理工具面（0.13.0 F1.6，M3.2）：dsh-android-manage——观察/动作/等待闭环，全部失败关闭。
+# 手机控制仅由薄插件注册，执行与能力以壳侧 Rust 宿主为准。
 - insert:
-    - id: android-manage
-      name: '@dsh-android/dsh-android-manage'
+    - id: android-phone-control
+      name: '@dsh-android/dsh-android-phone-control'
+      # BEGIN RC2 CUA
+      # 默认使用原手机控制，不注入候选配置。
+      # 显式候选在原位填入配置，保持下游执行地图坐标不变。
+      # END RC2 CUA
 
 # 工具链与环境设置面板（0.13.0 F1.3/F1.5，M3.2）：dsh-android-linux-env——工具链状态/环境配方/
 # 共享目录与镜像设置视图；同时是 shell-termux 写面栅栏（workspaceRoot/sharedDirs，见上文 L20-22）
@@ -86,14 +98,6 @@
     - id: android-file-open
       name: '@dsh-android/dsh-android-file-open'
 
-# 自定义提供商能力发现（0.13.5 W3，issue #125）：dsh-model-capability——用户手填的
-# 供应商路由没有任何能力元数据（面板只写 id/name/contextWindow/maxTokens），composer
-# 因此没有思考档位可渲染。四段来源按序补齐：被动端点描述符 → 厂商 schema →
-# 引擎目录精确 id 查表（pi-ai 厂商声明，非名字猜测）→ 显式批准 + 负控通过的主动探测；
-# 只写模型级缺项、绝不覆盖用户值（settings-writer 字段级 merge + SETTINGS_CONFLICT 重试）。
-- insert:
-    - id: model-capability
-      name: '@dsh-android/dsh-model-capability'
 
 # Default model（0.13.0 C3 端点级实锤修正，2026-08-25）：此前 pin 到 opencode-go
 # （OpenCode Zen Go，opencode.ai/zen/go/v1）——该网关实测对无有效 key 请求返回扁平
@@ -151,16 +155,10 @@
 
 # 侧栏 AI 浏览器（0.13.8 新插件 @dsh-android/dsh-android-browser）：宿主半——tier 判定、面板数据契约、
 # 壳桥 op 名（BROWSER_OPS，见其 src/contract.ts）。**browser\* 不进 A11Y_OPS**（方案 §4.5）。
-# 本轮壳侧尚未实现壳桥分支，op 名先冻结在契约里（未挂载 = 引擎不加载，故此处先挂载）。
+# 壳侧执行位已落地（BrowserHost.kt:809-820、DeviceControlService.kt:664-678），op 名与此处一致。
 - insert:
     - id: android-browser
       name: '@dsh-android/dsh-android-browser'
-
-# 虚拟屏（0.13.8 新插件 @dsh-android/dsh-android-vdisplay）：Shizuku 特权通道的能力状态面 + 只读状态端点
-# + vd\* op 声明（VD_OPS，见其 src/status.ts）；像素合成留在壳侧 SurfaceView。vd\* 同样不进 A11Y_OPS。
-- insert:
-    - id: android-vdisplay
-      name: '@dsh-android/dsh-android-vdisplay'
 
 # PTC 代码执行（TypeScript 代码块）：**nodeExecutable 必须显式钉死**，不得依赖 `process.execPath`。
 #
@@ -186,15 +184,17 @@
 # 为什么模拟器上不复现：x86_64 模拟器 direct exec 成功，execPath 就是真的 node，绕不到链接器这一支。
 # 这也是它只在部分真机上出现的原因——**与设备是否走链接器回落有关，与用户代码无关**。
 #
-# 修法：把 nodeExecutable 钉成快照内 node 的绝对路径（与上方 shell-termux 的 bashPath 同口径、
+# 修法：把执行器钉成快照内 node 的绝对路径（与上方 shell-termux 的 bashPath 同口径、
 # 同一份快照），从此这条链路**完全不读 process.execPath**。
+# 0.14.8（0.2.1-rc.2）：上游把该配置键从 nodeExecutable 改成 launch:{kind,executable}，语义不变。
 #
 # 【0.14.2 追加】上面这条「钉成 bin/node 绝对路径」只解决了 execPath 被污染，**没有解决 env**：
 # PTC 给子进程传的是显式过滤后的 env（ptc-runtime-node 的 STARTUP_ENVIRONMENT_NAMES 只放
 # PATH/PATHEXT/SYSTEMROOT/WINDIR/TEMP/TMP），LD_LIBRARY_PATH 不在其中 ⇒ 子进程里的 node 找不到
 # libz.so.1 等 DT_NEEDED（Permissive 模拟器报 CANNOT LINK；Enforcing 真机则 app 域 exec app-data ELF
 # 直接被拒 ⇒ EACCES，即用户截图的 code run failed）。
-# 故 nodeExecutable 改指**快照内的 wrapper 脚本** usr/libexec/dsh-node（由 build-snapshot-013.mjs 7c1 生成）：
+# 故执行器改指**快照内的 wrapper 脚本** usr/libexec/dsh-node（由 build-snapshot-013.mjs 7c1 生成；
+# 0.14.8 起该配置键为 launch.executable，见下方 launch 块）：
 #   #!/system/bin/sh
 #   export LD_LIBRARY_PATH=<prefix>/lib
 #   exec /system/bin/linker64 <prefix>/bin/node "$@"
@@ -207,21 +207,75 @@
 # 逆转条件：上游 NodePtcRuntime 自己解析执行世界里的 node（不再缺省取 process.execPath）后，本行可撤。
 - id: ptc-runtime
   config:
-    nodeExecutable: /data/data/com.dsharnessmobile.shell/files/usr/libexec/dsh-node
+    # 0.14.8 追版（0.2.1-rc.2）：上游删除 nodeExecutable，改为必填 launch 联合类型
+    # （ptc-runtime-node/src/config.ts：{kind:'node-script'|'embedded', executable, bootstrapPath?}）。
+    # 不带 .default() ⇒ 缺省不再回落到 process.execPath，必须显式钉住；kind=node-script 时
+    # heapFlag 仍排在 argv[1]（index.ts 的 ...packaged ? [] : [heapFlag]），故 wrapper 与 ptc-argv-L1 都保留。
+    launch:
+      kind: node-script
+      executable: /data/data/com.dsharnessmobile.shell/files/usr/libexec/dsh-node
 
-# Office→PDF（0.14.2 追版决策，2026-09-25 实测）——**显式禁用上游 web-app bundle 的 office-to-pdf 行**。
-# rc.1 新增该行（0.1.5 的 web-app bundle 里 office 零命中），它运行时依赖
-# @deepseek-ai/libreoffice-kit，而该依赖在本平台**无条件不可用**：
-#   libreoffice-kit 的 platformTarget() 只认 darwin/win32/linux-glibc ⇒ Android 下
-#   process.platform === 'android' 返回 undefined ⇒ resolveEngine() 落到
-#   `if (platform !== 'linux') throw new Error('Unsupported LibreOfficeKit host: android-x64')`
-#   —— **无条件抛**。152 MB 的 -wasm 引擎也救不了（同样被 platform !== 'linux' 挡掉），
-#   所以「补依赖」在本平台买不到任何能力，只会：① 快照 +10 MB JS 闭包；② 引入 MPL-2.0 依赖
-#   （本清单原本全为非 copyleft）。不禁该行的后果不是缺能力，而是 **boot 阶段崩**
-#   （Cannot find package '@deepseek-ai/libreoffice-kit'，设备实测），也就是该行本身挡路。
-# 上游对「没有转换器」的既定降级路径就是 UI 的 unavailable 提示（ui-sidebar-documentpreview
-# README：移除 remote.officeToPdf 注入即恢复不可用指引）⇒ 禁行 = 用上游自己的降级面。
-# 凭据：check-engine-overlay 正向闭包的 RUNTIME_MISSING_OK 登记了同一条（两处必须同进同出）。
-# 逆转条件：出现 Android 上真能跑的引擎实现 ⇒ 同时删掉本行与那条豁免。
-- id: office-to-pdf
+# Office 转换由 office-kit 按需加载，Android 不安装桌面转换引擎。
+#
+# 历史配置中，web-app bundle 里是 `office-to-pdf`（包 @deepseek-ai/dsh-office-to-pdf），它
+# `import { createConverter } from '@deepseek-ai/libreoffice-kit'` 是**静态 import**，而
+# libreoffice-kit 在本平台无条件不可用（platformTarget() 只认 darwin/win32/linux-glibc，
+# Android 的 process.platform === 'android' ⇒ resolveEngine() 落到
+# `if (platform !== 'linux') throw new Error('Unsupported LibreOfficeKit host: android-x64')`）。
+# 静态 import 意味着即使不调用也会解析模块 ⇒ boot 阶段崩。故当时禁该行 + 在
+# check-engine-overlay 的 RUNTIME_MISSING_OK 里豁免 libreoffice-kit。
+#
+# 当前清单中，上游删掉了 office-to-pdf 包与行，改挂 `office-kit`
+# （@deepseek-ai/dsh-office-kit）。后者对 libreoffice-kit **只有 `import type` 与延迟解析**：
+#   · 类型 import 在构建后被擦除（产物 lib/index.js 的 10 条 import 里没有 libreoffice-kit）；
+#   · 真正的取用点是 loadKit() → resolveKitModule(() => import.meta.resolve(...))，
+#     只在**第一次转换请求**时才跑，且 missing 分支降级成 OfficeKitError('unavailable')。
+# ⇒ boot 阶段不再解析 libreoffice-kit，禁行失去理由。本行删除。
+#
+# 能力面的如实说明：Android 上仍然**没有** LibreOffice 引擎，所以 Office 转换在设备上会得到
+# unavailable 错误（这正是上游对「没有转换器」的既定降级路径）。差别在于：以前是**启动崩**，
+# 现在是**功能不可用但引擎正常起来**。
+#
+# 配套证据与口径：
+#   · check-engine-overlay 的 RUNTIME_MISSING_OK 仍保留 libreoffice-kit 豁免——office-kit 的行
+#     在传递闭包里仍会指向它，而它确实不进快照（两者同进同出，不单独删）。
+#   · 逆转条件：出现 Android 上真能跑的引擎实现 ⇒ 删掉那条豁免并恢复行面消费。
+# Official desktop product telemetry/analytics are not Android services.
+# Retain the shared otel service and official ui-settings-session-log upload control.
+- id: desktop-product-telemetry
   disabled: true
+- id: product-analytics
+  disabled: true
+
+# 持久 Shell 后端（issue #1344）由平台互斥条件选择。
+#
+# 缺陷形态（0.14.x 实测，红米 K Pad / Android 16）：@deepseek-ai/dsh-experimental-terminal-bundle
+# 的补丁里，持久终端组同时挂了 optional-terminal-bash 与 optional-terminal-pwsh，两个入口都指向
+# @deepseek-ai/dsh-terminal-bash，而该包的 Config.backendType 默认值是 "shell"（rc.1 的
+# lib/index.js:38 `z.string().default("shell")`），两个入口都没覆盖它 ⇒ 后激活者撞名即抛
+#   TerminalError: a PTY backend named "shell" is already registered
+# 上游本意是让 !!js 表达式（`process.platform !== 'win32'`）只开一个，但该表达式经 cordis loader
+# 以 `with (ctx) { return eval(expr) }` 求值，现场两个入口同时激活，判据没兜住。故本仓在 profile 层
+# 用**字面量** `disabled: true` 定向关掉 pwsh 入口（profile 层在所有 bundle 层之后应用，不依赖求值）。
+#
+# 当前清单将两种终端后端移到预设里。
+#   packages/experimental/terminal-bundle/cordis.patch.yml 现在是
+#   optional-persistent-terminals → { optional-terminal-registry(dsh-terminal),
+#   optional-terminal-panel(dsh-terminal-panel), optional-tool-terminal(dsh-tool-terminal) }，
+#   optional-terminal-bash / optional-terminal-pwsh 两行**都删了**，bash 后端改由
+#   web-app 的 agent-preset minimal 在 `persistent-shell` 组里挂（id: terminal-bash，
+#   disabled: !!js process.platform === 'win32'；pwsh 那行 disabled: !== 'win32'），
+#   且两行**仍然都用默认 backendType="shell"** —— 即上游没有采纳 issue #1344 建议的修法 1，
+#   而是把双入口从可选 bundle 挪到了 preset 层。
+#
+# ⇒ 本行禁用项随之失效：id `optional-terminal-pwsh` 在上游行面已不存在，保留它只是空指向。
+# 撞名风险的现时判据 = preset 层两行的 !!js 是否真的互斥。这一条由
+# scripts/check-terminal-entries.test.mjs 守着（它以内联的上游行副本做合成判定，含负控）。
+# 逆转条件：上游若把双入口重新放回可选 bundle ⇒ 先看 check-terminal-entries.test.mjs 的判红，
+# 再恢复本行的字面量禁用。
+
+# 删除对话（issue #493）：会话行菜单「删除对话」+ 受鉴权 host 路由 /api/session-delete。
+# 引擎没有 session/delete RPC，插件负责先卸载内存会话，再删磁盘目录；运行中的会话拒绝删除。
+- insert:
+    - id: session-delete
+      name: '@dsh-android/dsh-session-delete'

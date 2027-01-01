@@ -15,24 +15,28 @@
   "private": true,
   "scripts": {
     "build": "tsc -p .",
-    "test": "npm run build && node --test test/env-recipe-schema.test.mjs test/recipe-live.test.mjs test/toolchain-single-table.test.mjs test/runtime-cache-allowlist.test.mjs test/runtime-cache-route.test.mjs"
+    "test": "npm run build && node --test test/*.test.mjs"
   },
   "dependencies": {
     "@dsh-android/dsh-android-bridge": "file:../dsh-android-bridge",
-    "@dsh-android/dsh-shell-termux": "file:../../dsh-shell-termux"
+    "@dsh-android/dsh-shell-termux": "file:../../dsh-shell-termux",
+    "@dsh-android/linux-bootstrap": "file:../dsh-linux-bootstrap"
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh-tools": "^0.1.7-rc.2",
-    "@deepseek-ai/cordis": "4.0.4"
+    "@deepseek-ai/cordis": "4.3.0",
+    "@deepseek-ai/dsh-tools": "0.4.0-rc.1"
   },
   "devDependencies": {
-    "@deepseek-ai/dsh-tools": "0.1.7-rc.2",
-    "@deepseek-ai/cordis": "4.0.4",
+    "@deepseek-ai/cordis": "4.3.0",
+    "@deepseek-ai/dsh-subprocess": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-system-prompt": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-tools": "0.4.0-rc.1",
     "@types/node": "^24.0.0",
     "typescript": "^5.5.0"
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/kelai141/dsh-mobile.git"
+    "url": "https://github.com/kelai141/dsh-mobile-apk.git",
+    "directory": "plugins/dsh-android-linux-env"
   }
 }

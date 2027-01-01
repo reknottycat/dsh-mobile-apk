@@ -1,0 +1,39 @@
+{
+  "name": "@dsh-android/linux-bootstrap",
+  "version": "0.5.0",
+  "private": true,
+  "type": "module",
+  "description": "Bootstrap and settings plugin for the DSH Mobile Debian Linux runtime (experimental internal plugin: shipped in the built-in hard plugin directory, not enabled by default)",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./client/index.js"
+  },
+  "files": [
+    "lib/",
+    "src/",
+    "client/",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "npm run build && node --test test/*.test.mjs"
+  },
+  "peerDependencies": {
+    "react": ">=18"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dshVendor": {
+    "source": "kelai141/dsh-bionilux",
+    "commit": "becd3af8e70d451ad1470a5ab90b0046c5e53550",
+    "package": "packages/linux-bootstrap",
+    "upstreamVersion": "0.5.0",
+    "excludedFromVendor": "Upstream browser/react test harness excluded; the two filesystem/rollback test files are retained and digest checked.",
+    "deviations": [
+      "exports/main point at ./lib; build.mjs materializes sources without committing generated code",
+      "private package; package-lock.json pins local regression dependencies",
+      "Only the two digest-checked filesystem rollback regression tests are vendored; browser/react test harness is excluded"
+    ]
+  }
+}

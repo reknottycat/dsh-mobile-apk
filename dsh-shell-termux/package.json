@@ -21,27 +21,28 @@
     "build": "tsc -p ."
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh-bash-local": "0.1.7-rc.2",
-    "@deepseek-ai/dsh-shell": "0.1.7-rc.2",
-    "@deepseek-ai/dsh-subprocess": "0.1.7-rc.2",
-    "@deepseek-ai/dsh-sandbox": "0.1.7-rc.2",
-    "@deepseek-ai/cordis": "4.0.4",
-    "@deepseek-ai/schemastery": "3.18.4"
+    "@deepseek-ai/dsh-bash-local": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-shell": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-subprocess": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-sandbox": "0.4.0-rc.1",
+    "@deepseek-ai/cordis": "4.3.0",
+    "@deepseek-ai/schemastery": "3.21.0"
   },
   "devDependencies": {
-    "@deepseek-ai/dsh-bash-local": "0.1.7-rc.2",
-    "@deepseek-ai/dsh-shell": "0.1.7-rc.2",
-    "@deepseek-ai/dsh-subprocess": "0.1.7-rc.2",
-    "@deepseek-ai/dsh-sandbox": "0.1.7-rc.2",
-    "@deepseek-ai/dsh-settings": "0.1.7-rc.2",
-    "@deepseek-ai/dsh-timeout": "0.1.7-rc.2",
-    "@deepseek-ai/cordis": "4.0.4",
-    "@deepseek-ai/schemastery": "3.18.4",
+    "@deepseek-ai/dsh-bash-local": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-shell": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-subprocess": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-sandbox": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-settings": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-timeout": "0.4.0-rc.1",
+    "@deepseek-ai/cordis": "4.3.0",
+    "@deepseek-ai/schemastery": "3.21.0",
     "@types/node": "^24.0.0",
     "typescript": "^5.5.0"
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/kelai141/dsh-shell-termux.git"
+    "url": "https://github.com/kelai141/dsh-mobile-apk.git",
+    "directory": "dsh-shell-termux"
   }
 }

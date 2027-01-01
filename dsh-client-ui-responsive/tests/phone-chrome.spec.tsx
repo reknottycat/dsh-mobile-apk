@@ -57,9 +57,9 @@ describe('P4：顶部额头回收', () => {
     expect(clientSource.includes("id: 'mobile-chrome',") && !clientSource.includes('css.bar')).toBe(true)
   })
 
-  it('②b 开关本身带 SVG 三横线，且仍是 button（可点、可聚焦）', () => {
+  it('②b 左栏开关和右栏使用同一套侧栏图标，且仍是 button（可点、可聚焦）', () => {
     expect(toggleSource).toContain('<button')
-    expect(toggleSource).toContain('M2.5 4.5h13M2.5 9h13M2.5 13.5h13')
+    expect(toggleSource).toContain('<IconPanelLeftOutlineRegular')
     expect(toggleSource).toContain('aria-expanded')
   })
 
@@ -161,13 +161,18 @@ describe('P4：抽屉开关必须有真实样式（自测抓到的缺陷类）',
     expect(broken).not.toMatch(/\.toggle\s*\{/)
   })
 
-  it('开关在 header 行里尺寸受控（不给它自绘大背景，读起来是标题行的图标之一）', () => {
+  it('keeps the 40px drawer target transparent and centred in its original header slot', () => {
     const css = readFileSync(src('mobile', 'MobileChrome.module.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '')
     const rule = /\.toggle\s*\{([^}]*)\}/.exec(css)
-    expect(rule, '.toggle 规则必须在场').toBeTruthy()
-    expect(rule![1]).toContain('background: transparent')
-    expect(rule![1]).toMatch(/width:\s*28px/)
-    expect(rule![1]).toMatch(/height:\s*28px/)
+    const style = document.createElement('button').style
+    style.cssText = rule?.[1] ?? ''
+    expect(style.background).toBe('transparent')
+    expect(style.boxSizing).toBe('border-box')
+    expect(style.width).toBe('40px')
+    expect(style.height).toBe('40px')
+    // Preserve the old 36px inline footprint, 28px row height and 14px icon centre.
+    expect(style.getPropertyValue('margin-inline')).toBe('-6px 2px')
+    expect(style.getPropertyValue('margin-block')).toBe('-6px')
   })
 })
 
@@ -240,9 +245,12 @@ describe('P4 硬判据：hero/sessionless 态（新建会话那一屏）必须�
       expect(getComputedStyle(button!).display).not.toBe('none')
       expect(button!.getAttribute('aria-label')).toBe('打开导航')
       expect(button!.hasAttribute('data-dsh-sidebar-toggle')).toBe(true)
+      const frame = leading.closest('[data-dsh-frame]')!
+      expect(frame.hasAttribute('data-dsh-header-sidebar-toggle')).toBe(true)
       act(() => { button!.dispatchEvent(new MouseEvent('click', { bubbles: true })) })
       expect(clicked, 'hero 态下点汉堡必须真的触发 drawer 切换').toBe(1)
       act(() => { root.unmount() })
+      expect(frame.hasAttribute('data-dsh-header-sidebar-toggle')).toBe(false)
     }
   })
 

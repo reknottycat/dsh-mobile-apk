@@ -1,19 +1,27 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- FileProvider 路径映射（issue #52 + 2026-08-23 安全审计 CRITICAL 修复）：
-     外部阅读器打开文件需要 content://。安全边界（与 MainActivity.OPEN_READER_ROOTS 同步）：
-     - 外部存储仅 Documents/dshdata（用户导出仓库）；不授外部存储根（防任意 sdcard 文件外泄）
-     - 私有目录仅 filesDir/home/.dsh/workspaces 与 filesDir/home/tmp（引擎工作区/导出暂存）与
-       filesDir/usr/bin；绝不映射 filesDir/home/.dsh 其余部分（含 .credentials.yaml /
-       deepseek-key.txt 等机密）——引擎返回的路径若在私密区内，运行时白名单将拒绝，
-       前端回退引擎 RPC（桌面宿主行为）。
-     映射文件不存在时 FileProvider 抛 IllegalArgumentException，调用方已兜底。 -->
+<!-- FileProvider 路径映射（issue #52 + 2026-08-23 安全审计 + 双层护栏扩展）：
+     外部打开/分享需要 content://。运行时由 ChooserAllowlist + FileIncoming/PathOpen
+     先执行硬黑名单（Android/data|obb|sandbox|obj、裸外部根、home/.dsh 除 workspaces 外全部、
+     .ssh/.gnupg/.aws/.netrc 等凭据），再做允许根校验，并由 check-manifest-hardening.mjs
+     审计全部 FileProvider URI 调用点：
+     - 外部共享存储用户目录经 external_shared 与已有 dshdata_exports 映射（黑名单目录运行时硬拒绝）
+     - 应用内用户目录映射 filesDir/home/、filesDir/home/.dsh/workspaces/、filesDir/home/tmp/、
+       filesDir/usr/bin/、filesDir/usr/tmp/（.dsh 私密子区与 .ssh 等由运行时硬黑名单阻断）
+     - cacheDir 仅窄映射 log-share/、attachments/、legacy-uploads/、repair-share/。 -->
 <paths>
   <external-path name="dshdata_exports" path="Documents/dshdata/" />
-  <!-- 0.13.7：用户从上游右栏 Files 标签主动打开任意外部存储文件/目录时的映射面
-       （PathOpen.openChooser 专用；FileIncoming.isReaderAllowed 仍只放行上面四条，
-       引擎/插件驱动的「文件提及 → 外部阅读器」不因这条映射而放宽）。 -->
   <external-path name="external_shared" path="." />
   <files-path name="internal_workspaces" path="home/.dsh/workspaces/" />
   <files-path name="internal_tmp" path="home/tmp/" />
+  <files-path name="internal_home" path="home/" />
   <files-path name="internal_usr_bin" path="usr/bin/" />
+  <files-path name="internal_usr_tmp" path="usr/tmp/" />
+  <!-- 0.14.6 功能 B：启动页「分享诊断包」的 ZIP 只落在 cacheDir/log-share/。 -->
+  <cache-path name="log_share" path="log-share/" />
+  <!-- 原生拍照成品与原图（cacheDir/attachments/）。 -->
+  <cache-path name="photo_attachments" path="attachments/" />
+  <!-- 旧系统附件选择器只映射用户明确选中的附件暂存副本。 -->
+  <cache-path name="legacy_uploads" path="legacy-uploads/" />
+  <!-- 修复助手聊天记录归档（共享目录不可写时的缓存回退）。 -->
+  <cache-path name="repair_share" path="repair-share/" />
 </paths>

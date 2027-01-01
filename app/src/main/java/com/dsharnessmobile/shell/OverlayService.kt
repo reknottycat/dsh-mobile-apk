@@ -20,6 +20,8 @@ import android.widget.LinearLayout
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /**
  * 悬浮球 v2（PRD-overlay-v2，rev5 定稿）。v1 四问题 + 状态建模错误全部结构性修复：
@@ -45,10 +47,16 @@ import java.net.URL
  * 拆分布局（2026-09-05，纯搬移零行为变更，同包顶层协作类 + 构造注入服务引用，无静态单例）：
  * 光环维 → OverlayHalo（四态 drawable/setHalo/syncHalo/deriveHalo）；面板维 → OverlayPanel
  * （buildUnit 构建/渲染/状态模板/待答卡/应答）；live 流 → OverlayLiveFeed（FileObserver 事件
- * 分发 + F7 自动化避让）；主题 → OverlayTheme（色板/明暗）。本文件保留：生命周期、三窗口
- * WindowManager 参数、拖动/钳制、探活与发送编排。
+ * 分发 + F7 自动化避让）；主题 → OverlayTheme（色板/明暗）；隐藏态 → OverlayRecall（贴边召回条，
+ * 0.14.9-preview 块J）。本文件保留：生命周期、三窗口 WindowManager 参数（隐藏态的第四个窗口
+ * ——召回条——由 OverlayRecall 懒建）、拖动/钳制、隐藏/召回、探活与发送编排。
  */
 class OverlayService : Service() {
+
+  /** Debug-only read-only evidence; never a bridge/tool or release data surface. */
+  override fun dump(fd: java.io.FileDescriptor, writer: java.io.PrintWriter, args: Array<out String>) {
+    if (BuildConfig.DEBUG) writer.println("DSH_OVERLAY_V2_DUMP=" + (v2?.snapshotDiagnostics() ?: JSONObject().put("schemaVersion", 1).put("available", false)).toString())
+  }
 
   internal lateinit var wm: WindowManager
   internal val main = Handler(Looper.getMainLooper())
@@ -92,9 +100,98 @@ class OverlayService : Service() {
   // 乐观忙态置位时刻（0=无）：发送成功/应答提交后、live 事件（turn_start/tool_call）到来前的
   // 空窗补偿——live 流只有轮次中后段事件，此空窗内壳侧原本完全失聪（面板显示「空闲」，2026-09-05 实测回归）。
   internal var optimisticBusyAt = 0L
+  /** 未确认的文本提交保留原 requestId/目标；未知结果不能解锁成一次新的发送。 */
+  private var pendingTextSend: PendingOverlayTextSend? = null
+  private var rpcLifecycleClosed = false
   internal var currentToolName = ""              // 当前运行工具（模板化显示：工具类型+概览）
   internal var currentToolSummary = ""           // 工具参数概览（args 提炼一行）
   internal var pendingKind = ""                  // 待用户处理态：question / approval / 空（updateBallOnly 派生）
+
+  // ── 身份域切分（P0-1） ────────────────────────────────────────────────
+  // 旧实现把 api-session/status 的 **agentId** 写进 activeSessionId（会话域），而源码注释与
+  // docs/AGENTS/EXECUTION-MAP.md:292 都写明两者不是一回事：页面/会话列表给出真实 sessionId 之后，
+  // 那个错误映射会把「发送」导向别的会话、让待答卡与完成位永不出现。现在两个域各一个字段，
+  // **禁止互相赋值**：
+  //  - currentAgentId：只服务忙态/待答归属匹配（来源 = $events api-session/status）；
+  //  - currentSessionId：只服务 RPC 的 sessionId 字段（来源 = 页面宿主 API / session/list）；
+  //  - activeSessionId 保留为「本次发送目标」（页面权威写入或用户在选择器里显式选择）。
+  internal var currentAgentId = ""
+  internal var currentSessionId = ""
+  /** v2（entry_ui_v2）窗口编排层；开关关闭时为 null，一切走旧三窗实现。 */
+  internal var v2: OverlayV2? = null
+  /** 回滚仅拆UI；同一V2保留草稿、宿主票据、未知锁和live模型直到Service真正销毁。 */
+  private var cachedV2: OverlayV2? = null
+  private val legacyDrafts = HashMap<String, String>()
+  private val legacyDraftBaselines = HashMap<String, String>()
+  private var legacyDraftSessionId = ""
+  /** 新会话目标工作区（v2 工作区药丸写入；null = 沿用 tempWorkspaceId()）。 */
+  internal var targetWorkspaceIdOverride: String? = null
+  /** live 事件转发口（v2 注册；null = 只有旧消费逻辑）。 */
+  internal var liveSink: ((LiveEvent) -> Unit)? = null
+  private val languagePrefs by lazy { getSharedPreferences(AppLanguage.PREFS, Context.MODE_PRIVATE) }
+  private val languageListener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+    if (key == AppLanguage.KEY_MODE) main.post { if (!rpcLifecycleClosed) cachedV2?.onLanguageChanged() }
+  }
+  private val displayPrefs by lazy { OverlayV2.prefs(this) }
+  private val displayListener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+    if (key == OverlayV2.KEY_ENTRY_UI_V2) main.post { switchOverlayUi() }
+    else if (key == OverlayV2.KEY_ENTRY_STYLE) main.post { v2?.onEntryStyleChanged() }
+  }
+
+  /** 只重建 UI，不触及 watcher / mux / Agent；也是运行时开关的原子回滚路径。 */
+  private fun switchOverlayUi() {
+    if (rpcLifecycleClosed) return
+    val useV2 = OverlayV2.enabled(this)
+    if (useV2 && v2 != null) return
+    if (!useV2 && v2 == null && rootView != null) return
+    val wasHidden = hidden
+    if (v2 == null) captureLegacyDraft()
+    val suspendedDraft = v2?.suspendUi()
+    v2 = null
+    hidePanel()
+    report.hideReport()
+    recall.hide()
+    removeWindow(rootView); rootView = null; rootParams = null
+    removeWindow(haloView); haloView = null; haloParams = null
+    if (useV2) {
+      val existing = cachedV2
+      val overlay = existing ?: OverlayV2(this).also { cachedV2 = it }
+      v2 = overlay
+      liveSink = overlay::onLiveEvent
+      if (existing == null) overlay.start()
+      val current = overlay.exportDraftSnapshot()
+      val legacy = legacyDrafts[activeSessionId]
+      if (legacy != null && shouldImportLegacyOverlayDraft(current.text, legacy, legacyDraftBaselines[activeSessionId])) {
+        overlay.restoreDraftSnapshot(current.copy(text = legacy, selectionStart = legacy.length, selectionEnd = legacy.length))
+      } else if (legacy != null && legacy != legacyDraftBaselines[activeSessionId] && legacy != current.text) {
+        flashStatus(t("两份草稿均已保留，未覆盖当前输入", "Both drafts kept; current input was not overwritten"))
+      }
+      if (existing != null) overlay.resumeUi()
+      overlay.onPendingChanged()
+      overlay.onEngineRunning(engineRunning)
+      if (wasHidden) overlay.hideEntry()
+    } else {
+      hidden = false
+      buildRoot()
+      if (panel.unitView == null) panel.buildUnit()
+      legacyDraftSessionId = activeSessionId
+      if (suspendedDraft != null && suspendedDraft.sessionId == activeSessionId) {
+        val legacy = legacyDrafts[activeSessionId]
+        val baseline = legacyDraftBaselines[activeSessionId]
+        if (legacy == null || legacy == baseline || legacy == suspendedDraft.text) {
+          legacyDrafts[activeSessionId] = suspendedDraft.text
+          legacyDraftBaselines[activeSessionId] = suspendedDraft.text
+        }
+      }
+      panel.inputBox?.setText(legacyDrafts[activeSessionId].orEmpty())
+      if (wasHidden) hideBall()
+      else if (suspendedDraft?.composerVisible == true) showPanel()
+    }
+  }
+
+  private fun captureLegacyDraft() {
+    if (v2 == null && panel.inputBox != null) legacyDrafts[legacyDraftSessionId] = panel.inputBox?.text?.toString().orEmpty()
+  }
 
   // ── 协作类（同包顶层类，构造注入服务引用；均不在构造期解引用服务状态） ──
   private val halo = OverlayHalo(this)
@@ -107,6 +204,16 @@ class OverlayService : Service() {
   internal val completion = CompletionNotice()
   /** 报告栏（独立顶层窗口，不复用 unit 面板）。 */
   internal val report = OverlayReport(this)
+  /** 隐藏态协作类（0.14.9-preview 块J）：球/光环离屏时贴在屏幕边缘的召回条。 */
+  internal val recall = OverlayRecall(this)
+  /**
+   * 隐藏态（0.14.9-preview 块J）：球窗与光环窗已从 WindowManager 移除，屏上只剩召回条。
+   *
+   * **刻意不落盘**（无 prefs 键）：隐藏是「我现在不想看到它」的临时动作，服务重启/进程重建
+   * 即回位；要长期不可见请用设置页开关（那条路径才持久化）。理由与反证见
+   * docs/0.14.9-preview-OVERLAY-BALL-HIDE.md §4「明确不做」。
+   */
+  internal var hidden = false
   /** 面板是否被用户手势占用（长按状态行期间）——自动收起守卫，同族于 hasDraft()。 */
   internal var panelOccupied = false
 
@@ -116,6 +223,12 @@ class OverlayService : Service() {
 
   /** 块H-A1：目标会话切换（详档 §3.2 复位时机）——完成位归属别的会话即清除。 */
   internal fun onTargetSessionChanged(newSessionId: String) {
+    if (v2 == null && legacyDraftSessionId != newSessionId) {
+      captureLegacyDraft()
+      legacyDraftSessionId = newSessionId
+      panel.inputBox?.setText(legacyDrafts[newSessionId].orEmpty())
+    }
+    cachedV2?.onSessionChanged()
     if (completion.onTargetSessionChanged(newSessionId)) {
       // 文案已失效：面板展开态需立即重绘回常态（否则残留文案要等下一次事件才消失）。
       if (expanded) updateBallOnly()
@@ -142,13 +255,24 @@ class OverlayService : Service() {
   /** 明暗切换 + 旋转/分辨率变化：换肤，并重算窗口坐标（治旋转/分屏后球出屏消失）。 */
   override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
     super.onConfigurationChanged(newConfig)
+    // v2：转屏/分屏/折叠后所有 v2 窗口按新几何重算（旧实现只重定位球与面板，卡片/药丸/输入不会动）。
+    cachedV2?.onConfigurationChanged()
     if (expanded) panel.applyThemeColors()
     // P5-3：空闲态光环按主题取色，而 haloView 的 drawable 是手工构造的（不随 uiMode 自动更新）
     // ——不在此重刷就会出现「切到深色后空闲光环仍是浅色主题的灰」。
     halo.refreshTheme()
+    // 块J：召回条的底色同源色板（切深浅色不能让它留在旧主题的灰）。
+    recall.refreshTheme()
     // 旋转后旧的 x/y 可能超出新屏幕（竖屏拖到 y≈1400，转横屏 1600×900 后 y>900 → 球出屏消失）。
     val p = rootParams ?: return
     clampBallPos(p)
+    if (hidden) {
+      // 隐藏态：球/光环不在 WindowManager 里，updateViewLayout/syncHalo 对它们只会抛异常
+      // （被各处的 try 吞掉，但那是噪声不是路径）。这里唯一的真活是让条在新屏幕重新贴边——
+      // 竖屏贴右缘的条转到横屏后 x 会小于新屏宽，整条悬在屏中间 = 召回条不再是「贴边拉手」。
+      recall.reposition(p.x, p.y, ballSizeDp)
+      return
+    }
     try { rootView?.let { wm.updateViewLayout(it, p) } } catch (_: Exception) {}
     syncHalo()
     // 展开中的面板要按新屏幕重算窗口宽度（只重定位不改宽 = 竖屏宽带到横屏、或横屏宽溢出竖屏）。
@@ -168,19 +292,77 @@ class OverlayService : Service() {
     super.onCreate()
     instance = this
     wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-    buildRoot()
+    // 窗口集合二选一：开关开 = v2 接管（入口/卡片/药丸/输入区），关 = 旧三窗（回滚第一手段）。
+    // 两套窗口不得同时存在：同屏 overlay 窗口数直接决定残窗风险（implementation-plan §14）。
+    displayPrefs.registerOnSharedPreferenceChangeListener(displayListener)
+    languagePrefs.registerOnSharedPreferenceChangeListener(languageListener)
+    switchOverlayUi()
     live.startWatcher()
-    probeEngine()
     scheduleProbe()
     panel.startMux()
+    // 常驻 INFINITE 动画（光环呼吸 / 待答呼吸 / 状态行扫光）订阅动效开关：
+    // 用户可能在动画跑起来之后才去系统设置关动画，订阅后能立刻停。
+    halo.startMotionWatch()
+    panel.startMotionWatch()
+  }
+
+  /**
+   * 只认显式启动。引擎没开、用户把任务从最近任务里划掉时，Activity 与 EngineService
+   * 可能都不在进程里（EngineService 只在引擎启动流里起），没人替悬浮球执行生命周期清理；
+   * 系统按默认 START_STICKY 把本服务重建，新的服务实例会重新建窗 —— 现场就是「球消失一下
+   * 又冒出来」。重建投递没有原始 Intent（intent == null），此时自停，不留下无人认领的窗口。
+   *
+   * 注意：不能据此宣称「onCreate 一次都没跑」—— 系统重建服务时函数返回前已经走过一次
+   * onCreate，窗口可能有极短一瞬。这里收紧的是服务与窗口不再存活。
+   */
+  override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+    if (intent == null) {
+      stopSelf()
+      return START_NOT_STICKY
+    }
+    return START_NOT_STICKY
+  }
+
+  /**
+   * 划掉**主任务** = 主动关闭：自停，由 onDestroy 统一撤窗（三条路径都走同一个收口）。
+   * 引擎没开时 Activity/EngineService 可能都不在进程里，不能指望它们替本服务收尾。
+   *
+   * 但不能只看「有任务被移除」就自停：取件代理（[OverlayAttachProxyActivity]）用独立
+   * taskAffinity 起一个只存在一两秒的透明任务，picker 一关它就消失，系统随后回调本服务。
+   * 现场实测：点「文件」取件后浮窗连球带窗全部消失，草稿同时被清空——取件把悬浮窗整个拆了。
+   * 所以这里只认包内**主任务**（MAIN/LAUNCHER）的移除，代理任务或系统取件的任务消失时保持浮窗。
+   */
+  override fun onTaskRemoved(rootIntent: Intent?) {
+    super.onTaskRemoved(rootIntent)
+    if (!isMainTaskIntent(rootIntent)) return
+    stopSelf()
   }
 
   override fun onDestroy() {
+    probeExecutor.shutdownNow()
+    rpcLifecycleClosed = true
+    pendingTextSend?.releaseCallbacks()
+    pendingTextSend = null
     if (instance === this) instance = null
+    // 动效开关订阅必须在窗口拆除前注销，否则 ContentObserver 会持有已销毁的 View。
+    halo.stopMotionWatch()
+    panel.stopMotionWatch()
     live.stopWatcher()
+    displayPrefs.unregisterOnSharedPreferenceChangeListener(displayListener)
+    languagePrefs.unregisterOnSharedPreferenceChangeListener(languageListener)
+    liveSink = null
+    // v2 窗口必须逐槽收口（入口/卡片/药丸/输入区共 4 个窗口；漏一个就是「服务没了、屏上还留着窗」）。
+    cachedV2?.destroy()
+    cachedV2 = null
+    v2 = null
+    legacyDrafts.clear()
+    legacyDraftBaselines.clear()
     panel.destroy()
     // 块H-A2：报告栏是独立顶层窗口，必须在此收口（纪律同 panel.closePicker/unitView）。
     report.hideReport()
+    // 块J：召回条同样是独立顶层窗口，必须在此收口（同上纪律）——漏了就是「服务没了、
+    // 屏上还留一条谁也不认领的拉手」的残窗（FX-212.1 的同形缺陷）。
+    recall.hide()
     // 避让帧清零（页面恢复全宽）
     frameConsumer?.invoke("var b=document.body||document.documentElement;b.style.paddingRight='0px';b.style.paddingBottom='0px';true;")
     removeWindow(rootView); rootView = null
@@ -244,7 +426,9 @@ class OverlayService : Service() {
     // F8 z 序修复（2026-09-05 真机实测）：光环窗必须先于球窗 addView——同 TYPE_APPLICATION_OVERLAY
     // 窗口 z 序按添加顺序、后加者在上，旧顺序辉光整窗盖住球面（「不是一圈氛围光而是整个球变红」）。
     // z 序约定：状态切换只走 setHalo()/syncHalo()（换 drawable/updateViewLayout，不改 z 序），
-    // 三窗口生命周期内禁止 remove/re-add 重排。
+    // 三窗口生命周期内禁止 remove/re-add 重排。**唯一例外**是隐藏/召回这一对（块J，0.14.9-preview）：
+    // hideBall 移除球+光环、recallBall 按同一顺序（先光环后球）重新 add——例外被写死在一个函数里，
+    // 顺序在 recallBall 内有注释与契约测试守着，不是「谁想重排都可以」。
     val halo = View(this).apply { background = this@OverlayService.halo.newHaloDrawable(Halo.IDLE) }
     haloView = halo
     val haloP = WindowManager.LayoutParams(
@@ -321,7 +505,15 @@ class OverlayService : Service() {
     positionPanel()
     panel.refreshSessionPicker()
     unit.visibility = View.VISIBLE
-    try { wm.addView(unit, pp) } catch (_: Exception) {}
+    // P0-2：addView 失败必须回执 + 回滚 expanded——旧实现把异常吞掉，而 expanded 已经是 true，
+    // 结果就是「点球没反应」且后续所有状态机都以为面板开着。
+    if (!addOverlayWindow(unit, pp)) {
+      expanded = false
+      panelParams = null
+      unit.visibility = View.GONE
+      flashStatus(t("面板打开失败，请检查悬浮窗权限", "Could not open the panel; check overlay permission"))
+      return
+    }
     unit.post { positionPanel() }   // 首帧拿到真实宽高后再精确对位一次
     unit.alpha = 0f
     unit.animate().alpha(1f).setDuration(200).start()
@@ -368,6 +560,70 @@ class OverlayService : Service() {
     try { if (unit.parent != null) wm.removeView(unit) } catch (_: Exception) {}
     panelParams = null
     panel.statusText?.let { ShimmerTextView::class.java.cast(it).setShimmering(false) }
+    emitFrame()
+  }
+
+  // ── 隐藏 / 召回（0.14.9-preview 块J）────────────────────────────────
+
+  /**
+   * 进入隐藏态（面板顶部行「隐藏」入口 → 本函数）：**球和光环从屏上消失**，只留一条贴边召回条。
+   *
+   * 三步，顺序有讲究：
+   *  ① `hidePanel()`——面板是 focusable 窗口，先收（用户按的按钮就在面板上，收了面板才谈得上
+   *     「球消失」；hidePanel 幂等，未展开时是空操作）；
+   *  ② 球窗、光环窗 `removeView`——**移除而不是 alpha/visibility**（理由见 OverlayRecall 类注释，
+   *     一句话：留在 WindowManager 里的不可见窗口照样吃触摸）；
+   *  ③ 按球的最后位置把召回条贴到最近的水平边缘（球被移除前先把 x/y 读出来，否则不知道贴哪边）。
+   *
+   * 服务**不停**：探活 / MuxClient / live 流照常跑（召回时状态是最新的，不需要重建），
+   * engineRunning 等字段也照常维护——这也是「隐藏」与设置页开关（停服务）的本质区别。
+   * 幂等：已在隐藏态时直接返回，重复触发不会在屏上留第二条。
+   */
+  internal fun hideBall() {
+    if (hidden) return
+    // v2：入口的隐藏/召回由 v2 自己收口（v1 的球/光环窗口在 v2 下根本不存在）。
+    if (v2 != null) {
+      v2?.hideEntry()
+      return
+    }
+    val p = rootParams
+    hidePanel()
+    hidden = true
+    removeWindow(rootView)
+    removeWindow(haloView)
+    recall.show(p?.x ?: 0, p?.y ?: 0, ballSizeDp)
+    emitFrame()
+  }
+
+  /**
+   * 退出隐藏态（点召回条 → 本函数）：收条 → 球窗/光环窗按 **F8 z 序**重新入窗 → 复位光环。
+   *
+   * z 序是本函数唯一容易写错的地方：同 TYPE_APPLICATION_OVERLAY 的窗口按 addView 顺序叠，
+   * **后加者在上**。光环必须先 add、球后 add（buildRoot 的既有顺序），否则辉光整窗盖住球面
+   * ——那是 2026-09-05 真机实测过的回归（「不是一圈氛围光而是整个球变红」）。
+   *
+   * 球落在**条所在的那条边**（不是条的原 x——条贴边、球有自己的 edgeMargin），落点由纯函数
+   * `recallBallPlacement` 给出，与 clampBallPos 同边界，保证召回后还能正常拖动。
+   */
+  internal fun recallBall() {
+    if (!hidden) return
+    if (v2 != null) {
+      v2?.restoreEntry()
+      return
+    }
+    hidden = false
+    val spot = recall.ballPlacementForRecall(ballSizeDp, edgeMarginPx)
+    recall.hide()
+    val rp = rootParams
+    if (rp != null && spot != null) {
+      rp.x = spot[0]
+      rp.y = spot[1]
+      clampBallPos(rp)
+    }
+    haloView?.let { h -> haloParams?.let { hp -> try { wm.addView(h, hp) } catch (_: Exception) {} } }
+    rootView?.let { r -> rp?.let { params -> try { wm.addView(r, params) } catch (_: Exception) {} } }
+    syncHalo()
+    setHalo(deriveHalo())
     emitFrame()
   }
 
@@ -448,7 +704,7 @@ class OverlayService : Service() {
   }
 
   /** issue #133：完成后自动收起面板（默认开，可在 overlay_display prefs 关掉）。 */
-  private fun autoCollapseOnDone(): Boolean = try {
+  internal fun autoCollapseOnDone(): Boolean = try {
     getSharedPreferences("overlay_display", MODE_PRIVATE).getBoolean("auto_collapse_on_done", true)
   } catch (_: Exception) {
     true
@@ -492,22 +748,25 @@ class OverlayService : Service() {
    * 乐观忙态（optimisticBusyAt 清零）；running=false 等价 turn_end 回空闲。
    * 会话感知与 live 流一致：无目标会话=全部接受，有目标=仅该会话。
    */
+  internal fun matchesTargetAgent(agentId: String): Boolean =
+    activeSessionId.isEmpty() || agentId == activeSessionId ||
+      (currentAgentId.isNotEmpty() && agentId == currentAgentId)
+
   internal fun applyAgentStatus(agentId: String, running: Boolean) {
-    // 0.13.5：未钉住目标时**自动跟踪正在工作的会话**（用户诉求：悬浮球要跟得上别的对话）。
-    // 钉住 = 用户在选择器里显式选过；面板关闭时解除钉住，下次展开重新跟随。
-    if (running && !userPinnedSession && agentId.isNotEmpty() && agentId != activeSessionId) {
-      activeSessionId = agentId
-      // 块H-A1（详档 §3.2 复位时机）：目标会话已切换 → 清掉归属旧会话的完成位/文案。
-      onTargetSessionChanged(agentId)
-      if (expanded) panel.refreshSessionPicker()
-    }
-    val targeted = activeSessionId.isEmpty() || agentId == activeSessionId
+    // P0-1：agentId 只进 agent 域，**不再写 activeSessionId**（旧代码把两者当同一个东西；
+    // 评审依据见 docs/AGENTS/EXECUTION-MAP.md:292 与 investigation.md §4 的缺陷表）。
+    // status 的 id 只能用于匹配，不可写入会话发送目标。已选 A 时绝不接受 B 的忙态。
+    val targeted = matchesTargetAgent(agentId)
+    if (targeted && agentId.isNotEmpty()) currentAgentId = agentId
+    // 忙态归属：单引擎模型下 agent 事件就是本机唯一在跑的对话；会话域已知时要求能对上，
+    // 避免别的会话陈旧行把状态点亮后卡死（#2 的原始诉求）。
     // 0.13.8 G1-5（缺陷 B-5）：pending 清理与「渲染谁」解耦——running=false 对该 agentId
     // 无条件清 pending（否则目标一换，过期卡片永生）；targeted 只影响下面的忙态渲染。
     if (!running) {
       panel.dropPendingFor(agentId)
     }
     if (!targeted) return
+    cachedV2?.onAgentStatus(agentId, running)
     if (running) {
       optimisticBusyAt = 0L
       if (!sessionBusy) { sessionBusy = true; turnStartedAt = System.currentTimeMillis() }
@@ -526,7 +785,7 @@ class OverlayService : Service() {
       // 自动收起是默认路径，用户此刻还没看到面板，完成位要能存活到下次点球重开。
       // 注意：本处的键沿用既有 targeted 逻辑用的 agentId（源码明文警告 agentId != sessionId，
       // 该映射未确证——详见文件头与 docs 的登记；此处仅保持与既有会话感知一致，不新造映射）。
-      onAuthoritativeIdle(agentId)
+      onAuthoritativeIdle(activeSessionId.ifEmpty { agentId })
       // 面板此刻已展开 = 用户「已经看到了」→ 直接消费并展示（否则 autoCollapseOnDone 关闭时
       // 展开态会永远不显示完成文案：consume 只挂在 showPanel 上）。
       if (expanded) completion.consume()
@@ -535,11 +794,11 @@ class OverlayService : Service() {
         main.postDelayed({
           if (expanded && !sessionBusy && pendingKind.isEmpty() && !panelOccupied) {
             hidePanel()
-            if (dropped) flashStatus("已完成")
+            if (dropped) flashStatus(t("已完成", "Done"))
           }
         }, 900)
       } else if (dropped && expanded) {
-        flashStatus("已完成")
+        flashStatus(t("已完成", "Done"))
       }
     }
     if (expanded) panel.updateBallOnly() else updateBallOnly()
@@ -547,39 +806,43 @@ class OverlayService : Service() {
 
   // ── 引擎探活（引擎维，应用级） ────────────────────────────────────
 
-  private fun probeEngine() {
-    Thread {
-      val running = EngineProbe.check().optBoolean("running", false)
-      main.post {
-        engineRunning = running
-        // 乐观忙态 45s 未获 live 事件确认 → 回退空闲（轮次未真正启动，如引擎拒绝/会话异常）
-        if (optimisticBusyExpired() && expanded) updateBallOnly()
-        // 必须走 deriveHalo()：此 tick 每 10s 一次，自带判定会漏 PENDING 把待答光环盖回白色
-        setHalo(deriveHalo())
-        if (expanded && !running) {
-          // 块H-A1：完成态分支在 updateBallOnly 的分支链里**优先于** else 常态分支（详档 §5.1），
-          // 而本处是绕过分支链的直接赋值——两者必须同口径，否则完成文案会被每 10s 的探活
-          // tick 覆写成「引擎离线」。故有完成文案时交由分支链负责（详档 §6.3 回归面）。
-          // S2-14（本批修）：**待答态同样要排除**。旧判据只看完成文案，于是球处在
-          // 「等待你的回答…」（question/approval 待处理）时，只要引擎此刻探活失败，
-          // 这句最要紧的话就被 tick 覆写成「引擎离线」——用户正要作答的提示被抹掉。
-          // 判据统一：有更具体的话要说（完成态 / 待答态）时，本处一律让位给分支链。
-          if (completionLabel().isEmpty() && pendingKind.isEmpty()) {
-            panel.statusText?.let { ShimmerTextView::class.java.cast(it).setShimmering(false); it.setTextColor(0xFFE04848.toInt()); it.text = "引擎离线" }
-          }
-        }
-      }
-    }.start()
+  private val probeExecutor = Executors.newSingleThreadScheduledExecutor { task ->
+    Thread(task, "dsh-overlay-engine-probe")
   }
 
-  private var probeHandle: Runnable? = null
   private fun scheduleProbe() {
-    probeHandle?.let { main.removeCallbacks(it) }
-    probeHandle = Runnable {
-      probeEngine()
-      if (rootView != null) main.postDelayed(probeHandle!!, 10_000)
+    // Keep the periodic worker off the UI thread, including subsequent probe scheduling.
+    probeExecutor.scheduleWithFixedDelay({ probeEngine() }, 0, 10, TimeUnit.SECONDS)
+  }
+
+  private fun probeEngine() {
+    val running = EngineProbe.check().optBoolean("running", false)
+    main.post {
+      if (instance !== this) return@post
+      engineRunning = running
+      // 引擎从离线恢复在线时状态行必须自己改回去（2026-10-29 真机缺陷）：探活 tick 只在
+      // `!running` 分支里直接改文案，恢复在线时**没有任何人**把它改回来 —— 面板开着、引擎已经起来，
+      // 状态行仍写着「引擎离线」，只有关掉重开面板才变（用户会以为引擎挂了去重启）。
+      // 走分支链刷新：完成态/待答态/忙态的让位规则全在 updateBallOnly() 里，不能在这里另写判断。
+      if (expanded && running) panel.updateBallOnly()
+      // 乐观忙态 45s 未获 live 事件确认 → 回退空闲（轮次未真正启动，如引擎拒绝/会话异常）
+      if (optimisticBusyExpired() && expanded) updateBallOnly()
+      // 必须走 deriveHalo()：此 tick 每 10s 一次，自带判定会漏 PENDING 把待答光环盖回白色
+      setHalo(deriveHalo())
+      cachedV2?.onEngineRunning(running)
+      if (expanded && !running) {
+        // 块H-A1：完成态分支在 updateBallOnly 的分支链里**优先于** else 常态分支（详档 §5.1），
+        // 而本处是绕过分支链的直接赋值——两者必须同口径，否则完成文案会被每 10s 的探活
+        // tick 覆写成「引擎离线」。故有完成文案时交由分支链负责（详档 §6.3 回归面）。
+        // S2-14（本批修）：**待答态同样要排除**。旧判据只看完成文案，于是球处在
+        // 「等待你的回答…」（question/approval 待处理）时，只要引擎此刻探活失败，
+        // 这句最要紧的话就被 tick 覆写成「引擎离线」——用户正要作答的提示被抹掉。
+        // 判据统一：有更具体的话要说（完成态 / 待答态）时，本处一律让位给分支链。
+        if (completionLabel().isEmpty() && pendingKind.isEmpty()) {
+          panel.statusText?.let { ShimmerTextView::class.java.cast(it).setShimmering(false); it.setTextColor(0xFFE04848.toInt()); it.text = UiText.t(this@OverlayService, "引擎离线", "Engine offline") }
+        }
+      }
     }
-    main.postDelayed(probeHandle!!, 10_000)
   }
 
   // ── 停止 / 发送（P4 修复 + 插话） ─────────────────────────────────
@@ -592,15 +855,16 @@ class OverlayService : Service() {
         // payload = {args:{<wire 参数名>:<值>}}（Typert 描述符强校验，缺 args 即
         // "Remote payload must contain exactly one plain-object args field"）。
         // 调用方传的 payload = 参数值对象（session/list={_request:{…}}、其余={request:{…}}）。
+        val rpcId = "overlay-" + java.util.UUID.randomUUID().toString()
         val envelope = JSONObject()
           .put("type", "client-request")
-          .put("rpcId", "overlay-" + System.currentTimeMillis())
+          .put("rpcId", rpcId)
           .put("method", method)
           .put("payload", JSONObject().put("args", payload))
         code = -1
         // 0.13.3 W2: one cookie round-trip — on 401 refresh the cookie and retry once.
         for (attempt in 0..1) {
-          val conn = URL("http://127.0.0.1:3080/api/" + method).openConnection(java.net.Proxy.NO_PROXY) as HttpURLConnection
+          val conn = URL(EngineEndpoint.url + "/api/" + method).openConnection(java.net.Proxy.NO_PROXY) as HttpURLConnection
           conn.requestMethod = "POST"
           conn.doOutput = true
           conn.connectTimeout = 3000
@@ -619,10 +883,11 @@ class OverlayService : Service() {
           conn.disconnect()
           break
         }
+        if (code == 200 && !overlayRpcReplyMatches(body, rpcId)) code = -1
       } catch (e: Exception) {
         code = -1; body = e.message ?: "网络异常"
       }
-      main.post { onResult(code, body) }
+      main.post { if (!rpcLifecycleClosed) onResult(code, body) }
     }.start()
   }
 
@@ -631,65 +896,140 @@ class OverlayService : Service() {
     // 注释此前就写着「不再静默 return」，而代码里这一行一直在静默返回（P0-6 复核发现：
     // 注释说的修法与代码不一致）。按钮现已按忙态真正禁用，此支只剩「渲染与点击之间的竞态」，
     // 仍要给出可见回执——用户视角里「点了没反应」正是这样产生的。
-    if (!sessionBusy) { flashStatus("当前没有正在运行的任务"); return }
-    if (!engineRunning) { flashStatus("引擎离线，无法停止"); return }
-    if (activeSessionId.isEmpty()) { flashStatus("无活动会话"); return }
-    setHalo(Halo.WORKING)
+    if (!sessionBusy) { flashStatus(t("当前没有正在运行的任务", "Nothing is running right now")); return }
+    if (!engineRunning) { flashStatus(t("引擎离线，无法停止", "Engine is offline; cannot stop")); return }
+    if (activeSessionId.isEmpty()) { flashStatus(t("无活动会话", "No active session")); return }
     postRpc("session/cancel", JSONObject().put("request", JSONObject().put("sessionId", activeSessionId))) { code, body ->
-      if (code == 200) flashStatus("已发送停止指令") else flashStatus("停止失败（HTTP $code）")
+      val reply = parseOverlayRpcAdmission(code, body, "session/cancel")
+      when (reply.state) {
+        OverlayRpcAdmissionState.ACCEPTED -> flashStatus(t("停止请求已受理", "Stop request accepted"))
+        OverlayRpcAdmissionState.UNKNOWN -> flashStatus(t("停止结果未确认，请查看任务状态", "Stop outcome unknown; check task state"))
+        OverlayRpcAdmissionState.REJECTED -> flashStatus(t("停止失败：", "Stop failed: ") + reply.reason)
+      }
     }
   }
 
   /** 发送/插话：steer（工作中打断当前轮）/ queue（空闲新轮次）；目标会话 = 选择器当前项（空 = 新会话自动 create）。 */
   internal fun requestSend() {
-    val text = panel.inputBox?.text?.toString()?.trim() ?: return
-    if (text.isEmpty()) return
-    if (!engineRunning) { flashStatus("引擎离线"); return }
-    panel.inputBox?.setText("")
+    sendTextFromOverlay(panel.inputBox?.text?.toString()?.trim().orEmpty())
+  }
+
+  /**
+   * 发送一条文本（旧面板输入框与 v2 输入区共用的唯一发送实现）。
+   *
+   * 为什么把文本作为参数：v2 的输入区不在 OverlayPanel 里（panel.inputBox 为 null），
+   * 发送链路必须只依赖「文本 + 当前目标会话」；否则就要给 v2 复制一份两百行发送逻辑，
+   * 那正是两份真源的开始（#1042 幂等键 / #1043 失败回填两条修法都挂在同一条链上）。
+   */
+  internal fun sendTextFromOverlay(
+    text: String,
+    onResult: ((Boolean) -> Unit)? = null,
+    onUnknown: ((String) -> Unit)? = null,
+    onCreated: ((String) -> Unit)? = null,
+  ) {
+    if (pendingTextSend != null) {
+      val message = t("上一条发送结果未确认，草稿已保留；不会重复发送", "Previous send outcome unknown; draft kept, not resending")
+      flashStatus(message)
+      onUnknown?.invoke(message)
+      recheckTextSendOutcome()
+      return
+    }
+    if (v2 == null) {
+      val cachedDraft = cachedV2?.exportDraftSnapshot()
+      if (cachedDraft?.sendPending == true || cachedDraft?.commandPending == true) {
+        OverlayPageHost.recheckPendingActions()
+        val message = t("原悬浮操作尚未确认，草稿已保留；不会重复提交", "Original overlay action is unresolved; draft kept, not resubmitting")
+        flashStatus(message)
+        onUnknown?.invoke(message)
+        return
+      }
+    }
+    if (text.isEmpty()) { onResult?.invoke(false); return }
+    if (!engineRunning) { flashStatus(t("引擎离线", "Engine offline")); onResult?.invoke(false); return }
+    // 草稿仅在明确受理后清空；HTTP200/超时本身都不是消息已受理的证据。
     val steer = sessionBusy   // 发送前的忙态决定模式与提示语（成功回调里已被乐观置忙覆盖）
-    // 0.1.2-rc.1 SessionPromptRequest：requestId 必填（幂等键）+ sessionId/mode/content
-    val payload = JSONObject()
-      .put("requestId", "overlay-" + System.currentTimeMillis() + "-" + (0..999).random())
-      .put("sessionId", activeSessionId)
-      .put("mode", if (steer) "steer" else "queue")
-      .put("content", org.json.JSONArray().put(
-        JSONObject().put("type", "text").put("text", text)))
+    // #1042：requestId 是**幂等键**，一次用户发送只生成一次，create 与随后的 prompt 复用同一个。
+    // 所以它必须留在这里、在 send 之外定好——挪进 send 里"顺便"再生成一次，就变成两次发送语义：
+    // create 成功后的 prompt 重试不再幂等（引擎可能记成两条请求）。判据见 requestIdIsFixedOncePerSend。
+    val requestId = "overlay-" + System.currentTimeMillis() + "-" + (0..999).random()
+    val content = org.json.JSONArray().put(JSONObject().put("type", "text").put("text", text))
+    val initialTarget = payloadSessionId(activeSessionId)
+    var targetSessionId = initialTarget
+    val pending = PendingOverlayTextSend(requestId, text, onResult, onUnknown)
+    pendingTextSend = pending
     val send = Runnable {
+      if (pendingTextSend !== pending || rpcLifecycleClosed) return@Runnable
+      pending.sessionId = targetSessionId
+      pending.phase = "session/prompt"
+      // #1042：payload 在**真正发送的那一刻**才组装。sessionId 尤其必须此刻取——
+      // 「目标=新会话」时 activeSessionId 要等 session/create 成功后才被赋值（见下方 create 分支），
+      // 请求发起前就固化会把空串发出去（wire 上先是 create 成功、接着 prompt 却带 sessionId:""，
+      // 用户看到「发送失败」而列表里多出一个空会话）。
+      // 0.1.2-rc.1 SessionPromptRequest：requestId 必填（幂等键）+ sessionId/mode/content
+      val payload = JSONObject()
+        .put("requestId", requestId)
+        .put("sessionId", payloadSessionId(targetSessionId))
+        .put("mode", if (steer) "steer" else "queue")
+        .put("content", content)
       postRpc("session/prompt", JSONObject().put("request", payload)) { code, body ->
-        if (code == 200) {
+        if (pendingTextSend !== pending) return@postRpc
+        val reply = parseOverlayRpcAdmission(code, body, "session/prompt")
+        if (reply.state == OverlayRpcAdmissionState.ACCEPTED) {
           // 发送成功：立即亮工作态（乐观忙态）——live 事件（turn_start/tool_call）到来前
           // 原本显示「空闲」，实测被用户点名（2026-09-05）；45s 无 live 确认由探活兜底回退。
-          markBusyOptimistic()
-          flashStatus(if (steer) "已插话" else "已发送")
+          if (activeSessionId == targetSessionId) markBusyOptimistic()
+          if (activeSessionId == targetSessionId && panel.inputBox?.text?.toString()?.trim() == text) panel.inputBox?.setText("")
+          flashStatus(if (steer) t("已插话", "Interjected") else t("已发送", "Sent"))
+          finishTextSend(pending, true)
+        } else if (reply.state == OverlayRpcAdmissionState.UNKNOWN) {
+          reportTextSendUnknown(pending)
         } else {
-          // 发送失败：回填已输入文本 + 提示（避免用户以为发出去了——#4）
-          panel.inputBox?.setText(text)
-          flashStatus("发送失败（HTTP $code）")
+          // 发送失败：只在用户没动过输入框时回填（避免「以为发出去了」——#4；避免覆盖新输入——#1043）
+          if (pending.onResult == null) restoreAfterFailure(text, t("发送失败：", "Send failed: ") + reply.reason)
+          else flashStatus(t("发送失败，草稿已保留：", "Send failed; draft kept: ") + reply.reason)
+          finishTextSend(pending, false)
         }
       }
     }
-    if (activeSessionId.isEmpty()) {
+    if (payloadSessionId(activeSessionId).isEmpty()) {
       // 目标=「新会话」：先 create 再 prompt（用户拍板项：自动建会话为默认）。
       // 0.13.5：显式带 workspaceId=临时工作区（否则新会话落「未分组」，用户实测点名）。
       val createReq = JSONObject()
-      tempWorkspaceId()?.let { createReq.put("workspaceId", it) }
+      // v2 工作区药丸选定的目标工作区优先（语义 = 新会话落在这个工作区；design.md §6.3）。
+      (targetWorkspaceIdOverride ?: tempWorkspaceId())?.let { createReq.put("workspaceId", it) }
+      pending.phase = "session/create"
       postRpc("session/create", JSONObject().put("request", createReq)) { code, body ->
+        if (pendingTextSend !== pending) return@postRpc
+        val reply = parseOverlayRpcAdmission(code, body, "session/create")
         if (code == 200) {
-          val sid = extractSessionId(body)
-          if (sid.isNotEmpty()) {
-            activeSessionId = sid
-            userPinnedSession = false
-            // 块H-A1：新建会话 = 目标会话切换（详档 §3.2 复位时机）。
-            onTargetSessionChanged(sid)
-            panel.refreshSessionPicker()
+          val sid = reply.sessionId
+          if (reply.state == OverlayRpcAdmissionState.ACCEPTED && sid.isNotEmpty()) {
+            targetSessionId = sid
+            // create等待期间用户可能选了B；请求仍发到本次创建的A，不能改投B或覆盖选择。
+            if (activeSessionId == initialTarget) {
+              onCreated?.invoke(sid) // Migrate this exact in-flight UI draft before target observers run.
+              activeSessionId = sid
+              currentSessionId = sid
+              currentAgentId = ""
+              userPinnedSession = false
+              onTargetSessionChanged(sid)
+              panel.refreshSessionPicker()
+            }
+            // 此刻 activeSessionId 已是 sid，send 里的 sessionId 才取得到（#1042 的落点）。
             send.run()
+          } else if (reply.state == OverlayRpcAdmissionState.UNKNOWN) {
+            reportTextSendUnknown(pending)
           } else {
-            panel.inputBox?.setText(text)
-            flashStatus("建会话失败（解析）")
+            if (pending.onResult == null) restoreAfterFailure(text, t("建会话失败：", "Could not create session: ") + reply.reason)
+            else flashStatus(t("建会话失败，草稿已保留", "Could not create session; draft kept"))
+            finishTextSend(pending, false)
           }
+        } else if (reply.state == OverlayRpcAdmissionState.UNKNOWN) {
+          reportTextSendUnknown(pending)
         } else {
-          panel.inputBox?.setText(text)
-          flashStatus("建会话失败（HTTP $code）")
+          if (pending.onResult == null) restoreAfterFailure(text, t("建会话失败：", "Could not create session: ") + reply.reason)
+          else flashStatus(t("建会话失败，草稿已保留：", "Could not create session; draft kept: ") + reply.reason)
+          finishTextSend(pending, false)
         }
       }
     } else {
@@ -697,22 +1037,116 @@ class OverlayService : Service() {
     }
   }
 
-  /** 从 session.create 的 server-response 中取 sessionId（兼容 result.value / 嵌套 JSON 字符串两种形态）。 */
-  private fun extractSessionId(body: String): String {
-    return try {
-      val root = JSONObject(body).optJSONObject("result") ?: return ""
-      // value 可能是对象 {sessionId:...}，也可能被序列化成字符串
-      val value = root.opt("value")
-      when (value) {
-        is JSONObject -> value.optString("sessionId", "")
-        is String -> if (value.isBlank()) "" else JSONObject(value).optString("sessionId", "")
-        else -> ""
+  /** 只读核对原会话的精确 requestId；查不到不代表拒绝，不自动重发 prompt。 */
+  internal fun recheckTextSendOutcome() {
+    val pending = pendingTextSend ?: return
+    if (!pending.unknown || pending.rechecking || rpcLifecycleClosed) return
+    if (pending.sessionId.isBlank()) { reportTextSendUnknown(pending); return }
+    pending.rechecking = true
+    val request = JSONObject().put("sessionId", pending.sessionId)
+    postRpc("session/state", JSONObject().put("request", request)) { code, body ->
+      if (pendingTextSend !== pending) return@postRpc
+      if (overlayPromptReceiptObserved(code, body, pending.requestId, "session/state")) {
+        acceptRecheckedTextSend(pending)
+        return@postRpc
       }
-    } catch (_: Exception) { "" }
+      // queue 仅含尚未消费项；durable user/message 仍可证明同一次提交曾被受理。
+      val eventsRequest = JSONObject()
+        .put("address", JSONObject().put("kind", "session").put("sessionId", pending.sessionId))
+        .put("maxMessages", 100)
+      postRpc("session/events", JSONObject().put("request", eventsRequest)) { eventCode, eventBody ->
+        if (pendingTextSend === pending) {
+          pending.rechecking = false
+          if (overlayPromptReceiptObserved(eventCode, eventBody, pending.requestId, "session/events")) {
+            acceptRecheckedTextSend(pending)
+          } else reportTextSendUnknown(pending)
+        }
+      }
+    }
   }
 
+  private fun acceptRecheckedTextSend(pending: PendingOverlayTextSend) {
+    if (pendingTextSend !== pending) return
+    // 受理证据不证明此刻仍忙，不得重启已结束任务的乐观忙态。
+    if (activeSessionId == pending.sessionId && panel.inputBox?.text?.toString()?.trim() == pending.text) panel.inputBox?.setText("")
+    flashStatus(t("已确认原消息已受理，未重复发送", "Original message acceptance confirmed; not resent"))
+    finishTextSend(pending, true)
+  }
+
+  private fun reportTextSendUnknown(pending: PendingOverlayTextSend) {
+    pending.unknown = true
+    val message = if (pending.phase == "session/create") {
+      t("建会话结果未确认，草稿已保留；请在主界面核对，不会重复建会话", "Session creation outcome unknown; draft kept. Check the main app; not creating again")
+    } else {
+      t("发送结果未确认，草稿已保留；再次发送只查询原结果", "Send outcome unknown; draft kept. Send again only checks the original outcome")
+    }
+    flashStatus(message)
+    pending.onUnknown?.invoke(message)
+  }
+
+  private fun finishTextSend(pending: PendingOverlayTextSend, accepted: Boolean) {
+    if (pendingTextSend !== pending) return
+    pendingTextSend = null
+    val callback = pending.onResult
+    pending.releaseCallbacks()
+    callback?.invoke(accepted)
+  }
+
+  /**
+   * #1043：失败回填——**只在用户没动过输入框时**把原文放回去。
+   *
+   * 为什么必须判：`postRpc` 的 connectTimeout 3000 / readTimeout 8000，失败回包最晚 8 秒后才到；
+   * 这 8 秒里用户完全可能已经重新输入，旧实现的无条件 `setText(text)` 会把新内容整段覆盖。
+   * 判据落在纯函数 [failureBackfillPlan] 上（JVM 可测），本函数只负责执行与落地：
+   *  - 可回填：写回原文 + 状态行说明；
+   *  - 不可回填：**不碰输入框**，原文落剪贴板（可找回）+ 状态行说明（含原文与去向）。
+   */
+  private fun restoreAfterFailure(text: String, reason: String) {
+    val plan = failureBackfillPlan(
+      current = panel.inputBox?.text?.toString() ?: "",
+      sent = text,
+      reason = reason,
+    )
+    if (!plan.shouldRestore) {
+      // 只有「拒绝回填」这一支才动剪贴板：用户没动过输入框时改剪贴板属于谁也没让它做的副作用。
+      copyFailedSend(plan.original)
+    } else {
+      panel.inputBox?.setText(plan.restoreText)
+    }
+    flashStatus(plan.reason)
+  }
+
+  /** #1043：被拒绝回填时的原文兜底——剪贴板 + 日志各留一份，保证「不覆盖」不等于「弄丢了」。 */
+  private fun copyFailedSend(text: String) {
+    try {
+      val cm = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+      cm.setPrimaryClip(android.content.ClipData.newPlainText("dsh-overlay-failed-send", text))
+    } catch (e: Exception) {
+      LogCollector.log("dsh-overlay", "failed-send clipboard write failed: " + (e.message ?: e.javaClass.simpleName))
+    }
+    // 剪贴板可能被系统拒绝/被其它应用改写：日志里再留一份全文，用户仍能从日志页找回。
+    LogCollector.log("dsh-overlay", "send failed; original text kept in log: " + text)
+  }
+
+  /** 仅从严格成功的 create wire 回包取身份；HTTP 失败由调用方先排除。 */
+  internal fun extractSessionId(body: String): String =
+    parseOverlayRpcAdmission(200, body, "session/create").sessionId
+
   /** 面板状态行短暂提示（发送/停止结果）。 */
+  // 面板状态行文案走双语（与 OverlayPanel 同一入口；切英文后这些提示此前仍是中文）。
+  private fun t(zh: String, en: String): String = UiText.t(this, zh, en)
+
   internal fun flashStatus(msg: String) {
+    // v2 没有旧面板状态行：状态提示改走 Toast（卡片/输入区都可能不可见，Toast 总是可见）。
+    if (v2 != null) {
+      main.post {
+        try {
+          android.widget.Toast.makeText(this, msg, android.widget.Toast.LENGTH_SHORT).show()
+        } catch (_: Throwable) {
+        }
+      }
+      return
+    }
     main.post {
       val st = panel.statusText ?: return@post
       if (expanded) {
@@ -756,7 +1190,7 @@ class OverlayService : Service() {
       // S2-2：失败不得只写日志（用户按了三下，什么都没发生）。面板此刻必然是展开态
       // （该手势挂在展开面板的状态行上），故 flashStatus 一定可见。
       LogCollector.log("dsh-overlay", "jump to app failed: " + (e.message ?: e.javaClass.simpleName))
-      flashStatus("跳转失败，请手动切到 DSH")
+      flashStatus(t("跳转失败，请手动切到 DSH", "Could not switch; open DSH manually"))
     }
   }
 
@@ -789,6 +1223,102 @@ class OverlayService : Service() {
     updateBallOnly()
   }
 
+  /**
+   * 统一 addView 包装（P0-2）：失败记日志并返回 false，由调用方回滚自己的状态。
+   *
+   * 旧实现在面板与球窗上各写了一遍 `try { wm.addView(...) } catch (_: Exception) {}`：
+   * 异常被吞掉而状态已经前进，用户看到的是「点了没反应」，日志里什么都没有。
+   * v2 的窗口全部经过 OverlayWindows（同一个纪律），这里补上旧路径的同款回执。
+   */
+  internal fun addOverlayWindow(view: View, params: WindowManager.LayoutParams): Boolean = try {
+    wm.addView(view, params)
+    true
+  } catch (t: Throwable) {
+    LogCollector.log("dsh-overlay", "addWindow failed: " + t.javaClass.simpleName + " " + (t.message ?: ""))
+    false
+  }
+
+  /**
+   * 本体（MainActivity）前台态变化：v2 入口随之隐藏/恢复，服务与后台 Agent 一点不受影响（R3）。
+   * 为什么入口必须消失：本体在前台时用户就在看主界面，悬浮入口是纯遮挡，而且会挡住标题栏按钮。
+   */
+  internal fun onHostForegroundChanged(foreground: Boolean) {
+    if (foreground && v2 != null) {
+      hidePanel()
+      report.hideReport()
+      recall.hide()
+    }
+    cachedV2?.onHostForeground(foreground)
+  }
+
+  /** 页面宿主给出的**权威**会话 id（P0-1：只进会话域，绝不与 agentId 互写）。 */
+  internal fun adoptPageSession(sessionId: String) {
+    val sid = sessionId.trim()
+    currentSessionId = sid
+    if (sid == activeSessionId) return
+    activeSessionId = sid
+    currentAgentId = ""
+    sessionBusy = false
+    userPinnedSession = false
+    onTargetSessionChanged(sid)
+    if (expanded) panel.refreshSessionPicker()
+    cachedV2?.onSessionChanged()
+  }
+
+  /** 用户在 v2 会话列表里显式选择目标会话（页面不可用时的降级路径）。 */
+  internal fun setTargetSession(sessionId: String) {
+    val sid = sessionId.trim()
+    if (sid.isEmpty()) return
+    currentSessionId = sid
+    activeSessionId = sid
+    currentAgentId = ""
+    sessionBusy = false
+    userPinnedSession = true
+    onTargetSessionChanged(sid)
+    if (expanded) panel.refreshSessionPicker()
+    cachedV2?.onSessionChanged()
+  }
+
+  /**
+   * v2 卡片上的「回答」入口：把用户带到既有的提问/审批卡片。
+   *
+   * 为什么复用旧面板：提问的选项语义（单选/多选/custom 文本/多问分页/跳过）已经在 OverlayPanel
+   * 里完整实现并有一整套单测（OverlayPendingCardTest）；在 v2 里重写一套只会得到第二份真源，
+   * 而「答错一次工具就会被拒」的代价远高于复用一张老卡片。面板此时没有球可依附（v2 没有球窗），
+   * 因此按屏幕居中摆放；收起仍走既有 hidePanel()。
+   */
+  internal fun showPendingPanelFromOverlay() {
+    if (expanded) return
+    if (panel.unitView == null) panel.buildUnit()
+    val unit = panel.unitView ?: return
+    val dm = resources.displayMetrics
+    val width = panelWindowWidth()
+    val pp = WindowManager.LayoutParams(
+      width, ViewGroup.LayoutParams.WRAP_CONTENT,
+      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+      WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+      PixelFormat.TRANSLUCENT,
+    ).apply {
+      gravity = Gravity.TOP or Gravity.START
+      softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_PAN
+      x = ((dm.widthPixels - width) / 2).coerceAtLeast(0)
+      y = (dm.heightPixels / 4)
+    }
+    panelParams = pp
+    expanded = true
+    completion.consume()
+    unit.visibility = View.VISIBLE
+    if (!addOverlayWindow(unit, pp)) {
+      expanded = false
+      panelParams = null
+      unit.visibility = View.GONE
+      flashStatus(t("无法打开作答卡片", "Could not open the answer card"))
+      return
+    }
+    panel.updateBallOnly()
+    v2?.onDataChanged()
+  }
+
   /** 页面避让帧。0.13.2「互吞/挤开」修复：不再向 body 注入 paddingRight/Bottom——
    *  原实现球贴边时注入 44dp padding 挤开 WebView 内容，正是「悬浮球把 WebView 挤开一条缝」的
    *  观感来源。悬浮球已是独立 overlay 窗口（34dp 小球），不注入 padding，页面保持全宽。 */
@@ -814,6 +1344,21 @@ class OverlayService : Service() {
   }
 
   companion object {
+    internal fun isMainTaskIntent(intent: Intent?): Boolean =
+      isMainTaskSignal(intent?.action, intent?.categories, intent?.component?.className)
+
+    /**
+     * 主任务可由桌面入口启动，也可由显式指向 MainActivity 的 Intent 启动。
+     *
+     * 抽成不碰 Intent 的纯函数，是因为 Robolectric 的 Intent 桩不记录 categories，
+     * 直接在桩上断言会让这条关键回归无法真正判红。
+     */
+    internal fun isMainTaskSignal(action: String?, categories: Collection<String>?, componentClassName: String? = null): Boolean {
+      if (componentClassName != null) return componentClassName == MainActivity::class.java.name
+      if (action != Intent.ACTION_MAIN) return false
+      return categories?.contains(Intent.CATEGORY_LAUNCHER) == true
+    }
+
     /**
      * 球距屏幕四边的最小边距（dp，0.14.1 块I 新增的唯一具名常量）。
      * 与 `edgeMarginPx`（运行期 px）同源；**同时**参与 haloSizeDp 的推导——
@@ -840,4 +1385,168 @@ class OverlayService : Service() {
     @Volatile
     var frameConsumer: ((String) -> Unit)? = null
   }
+}
+
+// ── 发送链路纯判据（JVM 可测；不实例化 Android Service） ──────────────────
+
+/** 一次未确认文本提交；只存字符串/回调，不持有输入 View，销毁时必须释放回调。 */
+private class PendingOverlayTextSend(
+  val requestId: String,
+  val text: String,
+  var onResult: ((Boolean) -> Unit)?,
+  var onUnknown: ((String) -> Unit)?,
+) {
+  var sessionId = ""
+  var phase = ""
+  var unknown = false
+  var rechecking = false
+  fun releaseCallbacks() { onResult = null; onUnknown = null }
+}
+
+/** 只合并旧面板用户确实修改过的草稿；两端都改过则保留两份，不覆盖当前V2输入。 */
+internal fun shouldImportLegacyOverlayDraft(current: String, legacy: String, baseline: String?): Boolean =
+  legacy != baseline && (current.isEmpty() || baseline == null && current == legacy || current == baseline)
+
+internal enum class OverlayRpcAdmissionState { ACCEPTED, REJECTED, UNKNOWN }
+
+/** rpcSucceeded 只标识 wire result.ok=true；create 的身份仍须单独通过非空字符串校验。 */
+internal data class OverlayRpcAdmission(
+  val state: OverlayRpcAdmissionState,
+  val reason: String = "",
+  val sessionId: String = "",
+  val rpcSucceeded: Boolean = false,
+)
+
+/** 官方 Connection server-response 外壳；不用 optBoolean，字符串 "true" 不是成功。 */
+internal fun overlayRpcReplyMatches(body: String, requestId: String): Boolean = try {
+  val reply = JSONObject(body)
+  reply.opt("type") == "server-response" && reply.opt("rpcId") == requestId
+} catch (_: Exception) { false }
+
+private fun overlayRpcResult(body: String): JSONObject? = try {
+  val envelope = JSONObject(body)
+  if (envelope.opt("type") != "server-response" || (envelope.opt("rpcId") as? String).isNullOrBlank()) null
+  else envelope.optJSONObject("result")
+} catch (_: Exception) { null }
+
+/**
+ * HTTP200只是载体成功；prompt/cancel还必须有原生Boolean accepted=true。
+ * -1、损坏/截断/错误类型成功回包都不能证明未受理，故保持 UNKNOWN 而非触发重发。
+ * 官方来源：dsh-client-connection RpcResult 与 session-controller SessionPrompt/Cancel/CreateValue。
+ */
+internal fun parseOverlayRpcAdmission(code: Int, body: String, method: String): OverlayRpcAdmission {
+  if (code == -1) return OverlayRpcAdmission(OverlayRpcAdmissionState.UNKNOWN, "Transport outcome unknown")
+  if (code != 200) return OverlayRpcAdmission(OverlayRpcAdmissionState.REJECTED, "HTTP " + code)
+  val result = overlayRpcResult(body)
+    ?: return OverlayRpcAdmission(OverlayRpcAdmissionState.UNKNOWN, "Invalid RPC envelope")
+  val ok = result.opt("ok")
+  if (ok == false) {
+    val error = result.optJSONObject("error")
+    val errorCode = error?.opt("code") as? String
+    val message = error?.opt("message") as? String
+    val reason = listOfNotNull(errorCode?.takeIf { it.isNotBlank() }, message?.takeIf { it.isNotBlank() })
+      .joinToString(": ").take(240).ifBlank { "RPC rejected" }
+    return OverlayRpcAdmission(OverlayRpcAdmissionState.REJECTED, reason)
+  }
+  if (ok != true) return OverlayRpcAdmission(OverlayRpcAdmissionState.UNKNOWN, "Missing Boolean result.ok")
+  val value = result.optJSONObject("value")
+  if (method == "session/create") {
+    val sessionId = (value?.opt("sessionId") as? String)?.trim().orEmpty()
+    return if (sessionId.isNotEmpty()) OverlayRpcAdmission(OverlayRpcAdmissionState.ACCEPTED, sessionId = sessionId, rpcSucceeded = true)
+    else OverlayRpcAdmission(OverlayRpcAdmissionState.UNKNOWN, "Missing session identity", rpcSucceeded = true)
+  }
+  if (method != "session/prompt" && method != "session/cancel") {
+    return OverlayRpcAdmission(OverlayRpcAdmissionState.UNKNOWN, "Unsupported admission method")
+  }
+  return when (value?.opt("accepted")) {
+    true -> OverlayRpcAdmission(OverlayRpcAdmissionState.ACCEPTED, rpcSucceeded = true)
+    false -> OverlayRpcAdmission(OverlayRpcAdmissionState.REJECTED, "Request not accepted", rpcSucceeded = true)
+    else -> OverlayRpcAdmission(OverlayRpcAdmissionState.UNKNOWN, "Missing Boolean acceptance", rpcSucceeded = true)
+  }
+}
+
+/** 精确 requestId 的正面证据；找不到/截断/无权查询均不能证明拒绝。 */
+internal fun overlayPromptReceiptObserved(code: Int, body: String, requestId: String, method: String): Boolean {
+  if (code != 200 || requestId.isBlank()) return false
+  val result = overlayRpcResult(body) ?: return false
+  if (result.opt("ok") != true) return false
+  val value = result.optJSONObject("value") ?: return false
+  if (method == "session/state") {
+    val queue = value.optJSONArray("queue") ?: return false
+    for (index in 0 until queue.length()) {
+      if (queue.optJSONObject(index)?.opt("rpcId") == requestId) return true
+    }
+  } else if (method == "session/events") {
+    val records = value.optJSONArray("records") ?: return false
+    for (index in 0 until records.length()) {
+      val record = records.optJSONObject(index) ?: continue
+      if (record.opt("type") != "event") continue
+      val event = record.optJSONObject("event") ?: continue
+      if (event.opt("type") != "user/message") continue
+      val source = event.optJSONObject("data")?.optJSONObject("source") ?: continue
+      if (source.opt("kind") == "user" && source.opt("rpcId") == requestId) return true
+    }
+  }
+  return false
+}
+//
+// 为什么是顶层纯函数而不是 OverlayService 的成员：本服务的两处判定要在 JVM 单测里跑，
+// 而 Service 实例化不了（Looper/WindowManager 都要真实运行环境）。抽成无副作用的纯函数后，
+// 判据直接可测，也不必为此新增 .kt 文件（避免动 EXECUTION-MAP 的覆盖账本）。
+
+/**
+ * #1042：这次 prompt 该带哪个 sessionId。
+ *
+ * 「目标=新会话」时 activeSessionId 在 session/create 成功之前是空串——payload 若在那之前构建，
+ * 发出去的就是 `sessionId: ""`。故取值必须是**发送时刻**的字段快照（本函数每次现读），
+ * 而不是请求发起前的固化值。
+ *
+ * 空白一律归一成 ""（走 create 分支）：把 "   " 当合法 id 会让 create 被跳过、prompt 带空白 id。
+ */
+internal fun payloadSessionId(activeSessionId: String): String = activeSessionId.trim()
+
+/**
+ * #1043：失败时要不要把原文回填进输入框。
+ *
+ * @property shouldRestore true = 写回 [restoreText]；false = **不碰输入框**（[restoreText] 恒为 ""）。
+ * @property restoreText 要写回的内容（仅在 shouldRestore 时有意义）。
+ * @property original 本次没能发出去的原文——被拒绝回填时由调用方落到剪贴板/日志。
+ * @property originalElsewhere 原文是否已另外保存（文案里要如实声明，否则用户不知道该去哪找）。
+ * @property reason 状态行文案：已经带上了原文与去向。
+ *
+ * 判据只有一条：**用户没动过**（当前为空、或仍等于本次原文）才回填。
+ * 反过来若一律不回填，原文就随失败一起消失——那比覆盖更糟，故本函数保留「照旧回填」这一支。
+ */
+internal data class BackfillPlan(
+  val shouldRestore: Boolean,
+  val restoreText: String,
+  val original: String,
+  val originalElsewhere: Boolean,
+  val reason: String,
+)
+
+/**
+ * 纯判据实现（见 [BackfillPlan]）。`current` 是**当前**输入框内容，`sent` 是本次发出的原文。
+ *
+ * 被拒绝回填时，[BackfillPlan.reason] 必须把原文与去向都写进去：面板收起时状态行看不见，
+ * 剪贴板是唯一能跨「面板收起/服务重启」存活的载体，文案里不写清楚就等于没保存。
+ */
+internal fun failureBackfillPlan(current: String, sent: String, reason: String): BackfillPlan {
+  val untouched = current.isBlank() || current.trim() == sent.trim()
+  if (untouched) {
+    return BackfillPlan(
+      shouldRestore = true,
+      restoreText = sent,
+      original = sent,
+      originalElsewhere = false,
+      reason = reason,
+    )
+  }
+  return BackfillPlan(
+    shouldRestore = false,
+    restoreText = "",
+    original = sent,
+    originalElsewhere = true,
+    reason = reason + "；" + sent + " 已复制到剪贴板 / copied to clipboard",
+  )
 }

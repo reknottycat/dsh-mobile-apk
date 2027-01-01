@@ -36,6 +36,7 @@ const CAP_DEFAULT = 8
 /** 受约束的构建脚本（代码行里不得出现吃满型线程参数）。 */
 const CONSTRAINED = [
   'scripts/build-snapshot-013.mjs',
+  'scripts/lib/snapshot-archive.mjs',
   'scripts/build-apk-013.ps1',
   'scripts/build-apk.mjs',
   'scripts/inject-all.py',
@@ -85,6 +86,26 @@ const codeOnly = (text) => text
     .replace(/^[ \t]*#.*$/, ''))                    // # 行注释（Python/Shell；[ \t] 而非 \s 防吃换行）
   .join('\n')
 
+/**
+ * 真跑一次求值拿到 XZ_THREADS 的实际取值（issue #1192）。
+ *
+ * 为什么必须真跑：文本判据只能证明「某个 return 语句写了 CPU_THREADS_CAP」，
+ * 证明不了「运行时拿到的就是这个值」—— 中间可以插条件分支、覆写、三元表达式。
+ * 本仓的门禁一律以「判据执行了且通过」为准（#1038），这里同理。
+ *
+ * 用独立子进程求值，避免本进程的模块缓存与 side effect 干扰。
+ * @returns {number|null} 实际取值；求值失败返回 null
+ */
+function liveThreadValue() {
+  const script = 'import(' + JSON.stringify('./' + CAP_MODULE) + ').then((m) => {'
+    + ' process.stdout.write(String(m.XZ_THREADS)) }).catch(() => process.stdout.write("NaN"))'
+  const r = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+    cwd: ROOT, encoding: 'utf8', env: { ...process.env, DSH_CPU_THREADS: '' },
+  })
+  const n = Number((r.stdout ?? '').trim())
+  return Number.isFinite(n) ? n : null
+}
+
 function runChecks() {
   // ── 1. 可执行代码行里不得有 -T0 / -dT0 ────────────────────────────────
   console.log('== 1. 吃满型线程参数（-T0 / -dT0）在可执行代码里必须为 0 ==')
@@ -119,22 +140,51 @@ function runChecks() {
     const capsToAllCores = /os\.cpus\(\)\.length|os\.cpu_count|nproc\b/.test(codeOnly(capText))
     check('默认不取「全部核心数」（禁回到吃满行为）', !capsToAllCores,
       '上限模块里出现「核心数」推导；用户口径是固定 8，不是「有多少用多少」')
+
+    // issue #1192：**取值必须真的被用上**，不能只验常量名在场。
+    //
+    // 旧判据只要求 `XZ_THREADS` 这个名字存在 + 另一个字面量 `CPU_THREADS_CAP = 8` 存在，
+    // 两者之间**没有任何绑定**。把 `return CPU_THREADS_CAP` 改成 `return 0`（于是每条
+    // `xz -T${XZ_THREADS}` 变成 `xz -T0` = 吃满所有核），16 条判据照样全 PASS。
+    //
+    // 这里补三条：
+    //   ① XZ_THREADS 的默认返回值必须真的是 CPU_THREADS_CAP（不是别的常量、不是字面量 0）；
+    //   ② 覆写分支必须做下界钳制（>= 1），否则 DSH_CPU_THREADS=0 会退化成 -T0；
+    //   ③ 实际运行取值必须落在 [1, CPU_THREADS_CAP] 内（真跑一次，不是读文本）。
+    const capCode = codeOnly(capText)
+    const returnsCap = /return\s+CPU_THREADS_CAP\b/.test(capCode)
+    check('XZ_THREADS 的默认分支**返回** CPU_THREADS_CAP（不是其它值）', returnsCap,
+      '没找到 `return CPU_THREADS_CAP` —— 常量在场但未被当作默认值，改写成 return 0 即可绕过全部判据')
+    const clampsLower = /Math\.max\(\s*1\s*,/.test(capCode)
+    check('XZ_THREADS 的覆写分支有下界钳制 Math.max(1, …)', clampsLower,
+      'DSH_CPU_THREADS=0 会退化成 -T0（吃满），必须有下界钳制')
+    // ③ 真跑一次取值（这是唯一能证明「常量与消费值相等」的判据）
+    const live = liveThreadValue()
+    if (live === null) {
+      check('实际运行取值落在 [1, ' + CAP_DEFAULT + ']', false, '无法载入 ' + CAP_MODULE + ' 求值')
+    } else {
+      check('实际运行取值落在 [1, ' + CAP_DEFAULT + ']',
+        Number.isInteger(live) && live >= 1 && live <= CAP_DEFAULT,
+        '实测 XZ_THREADS=' + String(live) + '（0 = 吃满全核；>' + CAP_DEFAULT + ' = 超过用户拍板上限）')
+    }
   }
 
   // ── 3. 消费面：构建链真的用了这个常量 ────────────────────────────────
   console.log('== 3. 构建链消费上限常量（否则常量是死代码） ==')
   const snap = readOrNull('scripts/build-snapshot-013.mjs')
-  if (snap === null) {
-    check('build-snapshot-013.mjs 在场', false)
+  const archive = readOrNull('scripts/lib/snapshot-archive.mjs')
+  if (snap === null || archive === null) {
+    check('构建器与归档模块都在场', false)
   } else {
     check('build-snapshot-013.mjs import 了 ' + CAP_NAME,
       new RegExp("import\\s*\\{[^}]*\\b" + CAP_NAME + "\\b[^}]*\\}\\s*from\\s*'\\./lib/shell\\.mjs'").test(snap))
-    const uses = (codeOnly(snap).match(/-T\$\{XZ_THREADS\}|-dT\$\{XZ_THREADS\}/g) ?? []).length
-    check('build-snapshot-013.mjs 的 xz 调用使用 ${' + CAP_NAME + '}（实测 ' + uses + ' 处）', uses >= 2,
-      '至少要覆盖「解压基座」与「归档压缩」两处多线程 xz')
+    check('基座解压与归档压缩都使用 ' + CAP_NAME,
+      codeOnly(snap).includes('xz -dT${XZ_THREADS}') &&
+      codeOnly(archive).includes('xz -T${XZ_THREADS} -6 -c') &&
+      /import\s*\{[^}]*\bXZ_THREADS\b[^}]*\}\s*from\s*'\.\/shell\.mjs'/.test(codeOnly(archive)))
     // 反向：代码里不得再有裸数字线程参数（写死 8 也不行——那就不是单一常量了）
-    const hardcoded = (codeOnly(snap).match(/-T\d+|-dT\d+/g) ?? []).filter((s) => !s.includes('${'))
-    check('build-snapshot-013.mjs 无写死的线程数字（须走常量）', hardcoded.length === 0,
+    const hardcoded = (codeOnly(snap + '\n' + archive).match(/-T\d+|-dT\d+/g) ?? []).filter((s) => !s.includes('${'))
+    check('构建器与归档模块均无写死的线程数字（须走常量）', hardcoded.length === 0,
       '命中: ' + hardcoded.join(', '))
   }
   const apk = readOrNull('scripts/build-apk-013.ps1')
@@ -203,9 +253,10 @@ function selfTest() {
 
   // ② 反向：把 -T0 塞回可执行代码 → 必须判红（用真实读取路径复现判据，不复制逻辑）
   const realSnap = readFileSync(join(ROOT, 'scripts', 'build-snapshot-013.mjs'), 'utf8')
-  const brokenSnap = realSnap.replace(`xz -T\${XZ_THREADS} -6`, 'xz -T0 -6')
+  const realArchive = readFileSync(join(ROOT, 'scripts', 'lib', 'snapshot-archive.mjs'), 'utf8')
+  const brokenSnap = realArchive.replace(`xz -T\${XZ_THREADS} -6`, 'xz -T0 -6')
   probe('反向对照：归档压缩改回 -T0 时判据命中（判红）',
-    brokenSnap !== realSnap
+    brokenSnap !== realArchive
     && codeOnly(brokenSnap).split('\n').some((l) => /-[dT]?T0\b/.test(l)))
 
   // ③ 反向：注释里的 -T0 不得算违规（防门禁自伤）
@@ -240,7 +291,9 @@ function selfTest() {
   // ⑥ 正向：常量确实被构建器消费（防死代码）
   probe('正向对照：构建器 import 并使用了 XZ_THREADS',
     /import\s*\{[^}]*\bXZ_THREADS\b[^}]*\}\s*from\s*'\.\/lib\/shell\.mjs'/.test(realSnap)
-    && (realSnap.match(/-T\$\{XZ_THREADS\}|-dT\$\{XZ_THREADS\}/g) ?? []).length >= 2)
+    && codeOnly(realSnap).includes('xz -dT${XZ_THREADS}')
+    && /import\s*\{[^}]*\bXZ_THREADS\b[^}]*\}\s*from\s*'\.\/shell\.mjs'/.test(codeOnly(realArchive))
+    && codeOnly(realArchive).includes('xz -T${XZ_THREADS} -6 -c'))
 
   const bad = st.filter(([, ok]) => !ok)
   console.log(bad.length === 0

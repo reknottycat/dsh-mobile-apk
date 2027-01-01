@@ -13,7 +13,37 @@ import java.io.File
 
 /** 引导页（启动/测试界面）纯代码 UI：GuidePhase 状态机驱动视图渲染 + WebUI/引导页切换（自 MainActivity 拆出）。 */
 
-internal enum class GuidePhase { Idle, Starting, Extracting, Updating, Recovering, Undoing, Error, Closed, Info }
+internal enum class GuidePhase { Idle, Starting, Stopping, Extracting, Updating, Recovering, Undoing, Error, Closed, Info }
+
+// Drift is a diagnostic fallback, not a refusal: manual repair must remain possible.
+internal fun startupDiagnosticCode(code: String?, drift: List<String>): String? =
+  code ?: EngineManager.REFUSAL_FACTORY_BUNDLE_DRIFT.takeIf { drift.isNotEmpty() }
+
+internal val EngineManager.startupDiagnosticCode: String?
+  get() = startupDiagnosticCode(lastStartRefusalCode, lastHardBundleDriftWarnings)
+
+/** Stable user copy comes only from a structured failure code, never raw paths or exception text. */
+internal fun startupFailureHintResource(code: String?): Int = when (code) {
+  EngineManager.REFUSAL_PORT_FOREIGN -> R.string.ds_start_port_foreign
+  EngineManager.REFUSAL_PRIVATE_STORAGE_DENIED -> R.string.ds_start_private_denied
+  EngineManager.REFUSAL_STORAGE_FULL -> R.string.ds_start_storage_full
+  EngineManager.REFUSAL_FACTORY_BUNDLE_DRIFT -> R.string.ds_start_factory_bundle_drift
+  EngineManager.REFUSAL_RUNTIME_UNAVAILABLE,
+  EngineManager.REFUSAL_LIVE_RUNTIME_INCOMPLETE,
+  EngineManager.REFUSAL_HARD_BUNDLE_SELECTION -> R.string.ds_start_runtime_unavailable
+  else -> R.string.ds_start_unknown
+}
+
+internal fun startupFailureHint(context: android.content.Context, code: String?): String =
+  context.getString(startupFailureHintResource(code))
+
+internal fun startupFailureUsesRetry(code: String?): Boolean =
+  code == EngineManager.REFUSAL_PORT_FOREIGN
+
+internal fun startupFailureAllowsOwnershipRepair(code: String?): Boolean =
+  code != EngineManager.REFUSAL_PORT_FOREIGN &&
+    code != EngineManager.REFUSAL_PRIVATE_STORAGE_DENIED &&
+    code != EngineManager.REFUSAL_STORAGE_FULL
 
 // ── 状态副文案的仲裁（S1-2；顶层纯逻辑，JVM 可测）──────────────────────────
 //
@@ -205,6 +235,34 @@ internal fun undoUnavailableHint(summary: String): String = when {
 
 internal class GuidePageRenderer(private val activity: MainActivity) {
 
+  internal val management by lazy { GuideManagementController(activity, this) }
+  private val preparation by lazy { androidx.lifecycle.ViewModelProvider(activity)[SafeModePreparation::class.java] }
+  internal val preparingSafeMode get() = preparation.pending != null
+
+  /** Join a user-initiated prepare that outlived the old guide, without running the patch twice. */
+  internal fun resumeSafeModePreparation(): Boolean {
+    val state = preparation
+    val request = state.pending ?: return false
+    activity.showGuide()
+    applyGuidePhase(GuidePhase.Recovering, UiText.t(activity, "正在准备安全模式", "Preparing Safe Mode"))
+    request.thenAccept { ready ->
+      activity.runOnUiThread {
+        if (activity.isFinishing || activity.isDestroyed || activity.isChangingConfigurations ||
+          state.pending !== request) return@runOnUiThread
+        state.pending = null
+        if (lastGuidePhase != GuidePhase.Recovering || activity.userClosedEngine || EngineService.userShutdown) return@runOnUiThread
+        if (ready && !RepairState.required(activity)) {
+          activity.clearEngineWebViewCache("safe-mode-enter")
+          applyGuidePhase(GuidePhase.Error, UiText.t(activity, "安全模式已就绪，正在重启", "Safe Mode ready. Restarting."))
+          activity.engineFlow.restartOwnedEngineForSafeMode()
+        } else {
+          applyGuidePhase(GuidePhase.Error, UiText.t(activity, "安全模式准备中断，请重试。", "Safe Mode preparation interrupted. Please retry."))
+        }
+      }
+    }
+    return true
+  }
+
   lateinit var chrome: GuideChrome
   private lateinit var engineStatus: TextView
   /** 引擎启动流写入解压进度（EngineStartFlow）。 */
@@ -216,47 +274,158 @@ internal class GuidePageRenderer(private val activity: MainActivity) {
   private lateinit var brandBlock: View
   private lateinit var cardBlock: View
   private lateinit var actionBlock: View
-  var lastGuidePhase: GuidePhase = GuidePhase.Idle
+  @Volatile var lastGuidePhase: GuidePhase = GuidePhase.Idle
     private set
   private var statusPulse: ObjectAnimator? = null
 
   // —— S1-2：状态副文案的仲裁状态（唯一写入口 pushHint 维护） ——
+  private var startupRetryAction = false
+  private var startupOwnershipRepairAllowed = true
   private var hintSource: HintSource? = null
   private var hintSticky = false
 
-  // —— APK 自更新（0.13.8 批 H）状态：仅手动触发、同一按钮二次确认 ——
-  /** 已发现的新版（非空 = 按钮停在「下载并安装 vX」二次确认态，再点才开始下载）。 */
-  private var apkPending: UpdateChecker.CheckResult.Available? = null
-  /** 下载完成待安装的包（授权页返回后由 settlePendingInstall 续继）。 */
-  private var apkReadyToInstall: File? = null
-  private var apkBusy = false
+  // —— APK 自更新：状态机**不在本类**（0.14.6 单一真源重构）——
+  // 旧实现把 apkPending/apkReadyToInstall/apkBusy 三个私有字段与全部推进逻辑放在本渲染器里，
+  // 状态只通过改引导页按钮文案表达；健康态 showWeb() 把本视图藏起来后状态随之不可达 ——
+  // 这正是「健康态没有更新入口」的代码级成因，也意味着任何新入口另起一套状态就会与引导页打架。
+  // 现在唯一状态是 [ApkUpdateController]（Activity 作用域），引导页按钮与设置页那一行读**同一份**。
+  private val apkUpdate: ApkUpdateController get() = activity.apkUpdate
+
+  /** 失败相位自愈的防重入标记（相位可能被多次应用；同一时刻只跑一次）。 */
+  private var ownershipRepairRunning = false
+
+  /**
+   * 失败相位的一次性属主自愈（2026-09-30，主人一问「root 属主会导致无法启动，你在设置里弄真有用吗」）。
+   *
+   * 纪律：①**自动**跑，不等用户点任何按钮（启动挂了的用户进不到设置页）；②防重入；
+   * ③结果**如实**写进提示行——修好了说清修了几条并给出下一步；一条没修到就**不加噪音**
+   * （无污染/无 root 路径时沉默，避免把「一切正常」渲染成「出事了」）。
+   */
+  private fun autoRepairOwnershipOnFailure() {
+    if (ownershipRepairRunning) return
+    ownershipRepairRunning = true
+    Thread({
+      val result = runCatching { ShizukuTransport.autoHealOwnership(activity.applicationContext) }.getOrNull()
+      activity.runOnUiThread {
+        ownershipRepairRunning = false
+        val healed = result?.optInt("healed") ?: 0
+        val failures = result?.optInt("failures") ?: 0
+        val skipped = result?.optString("skipped") ?: ""
+        val text = when {
+          result == null -> ""
+          skipped.isNotEmpty() -> ""
+          result.optString("reason") == "repair-result-unknown" ->
+            UiText.t(activity, "属主维护结果仍不明，请稍候。", "Ownership maintenance is still unresolved; please wait.")
+          !result.optBoolean("ok") -> UiText.t(activity,
+            "属主维护未完成（修复 $healed / 失败 $failures），请导出日志后重试。",
+            "Ownership maintenance incomplete (fixed $healed, failed $failures). Export the log and retry.")
+          healed > 0 -> UiText.t(activity,
+            "已自动修复 $healed 个属主条目，请重试启动。",
+            "Fixed $healed ownership entries automatically; retry startup.")
+          else -> ""
+        }
+        if (text.isNotEmpty() && lastGuidePhase == GuidePhase.Error && startupOwnershipRepairAllowed)
+          pushHint(text, HintSource.PHASE, sticky = true)
+      }
+    }, "dsh-root-owner-repair-guide").start()
+  }
+
+  /**
+   * 租约挡住启动时的**产品级出口**（2026-10-02 复审：没有它用户只能重启设备）。
+   *
+   * 语义边界：用户点了「清除隔离并重试」＝用户自己判定那条 root 通道已经不存在；我们只丢掉隔离
+   * 标记，**不改动任何文件属主**，也不放行任何特权派发面（那仍受 AI 门与通道身份约束）。维护正在
+   * 运行时拒绝清除（会把在飞 worker 的 finish 变成 lease-clear-failed），并如实说明原因。
+   */
+  private fun confirmClearMaintenanceLease(pending: org.json.JSONObject?) {
+    val ctx = activity.applicationContext
+    val unproven = pending?.optBoolean("dispatched") == true || pending?.optBoolean("unknown") == true
+    val terminationNote = if (unproven) {
+      UiText.t(activity,
+        "\n\n注意：这条记录可能仍有已派发的特权工作。若之后出现异常，请重启设备。",
+        "\n\nNote: this record may still have dispatched privileged work. Restart the device if problems follow.")
+    } else {
+      ""
+    }
+    runCatching {
+      android.app.AlertDialog.Builder(activity)
+        .setTitle(UiText.t(activity, "维护隔离尚未结算", "Maintenance lease not settled"))
+        .setMessage(
+          (pending?.optString("guidance").orEmpty().ifBlank {
+            UiText.t(activity, "已有特权工作尚未结算，暂不修改运行时。",
+              "Privileged work is not settled; the runtime stays untouched.")
+          }) +
+            UiText.t(activity,
+              "\n\n若那条 root 通道确实已不存在，可清除隔离后重试；这不会改动文件属主。",
+              "\n\nIf that root channel is gone, clear the lease and retry; file ownership is untouched.") +
+            terminationNote,
+        )
+        .setPositiveButton("清除隔离并重试") { _, _ ->
+          val result = ShizukuTransport.forceClearMaintenanceLease(ctx)
+          if (result.optBoolean("ok")) {
+            val unproven = result.optBoolean("terminationUnproven")
+            pushHint(
+              if (unproven) UiText.t(activity,
+                "已清除隔离，正在重试（可能有已派发工作；若异常请重启设备）。",
+                "Lease cleared; retrying (dispatched work may remain; restart the device if needed).")
+              else UiText.t(activity, "已清除隔离，正在重试启动。", "Lease cleared; retrying startup."),
+              HintSource.PHASE, sticky = unproven,
+            )
+            activity.engineFlow.engineRetryCount = 0
+            activity.engineManager.clearRefreshLedger()
+            // Explicit start: replay the launch video even if the automatic path already
+            // played it once in this Activity.
+            activity.startEngineFlow(splash = true, entry = StartEntryPoint.GUIDE_BUTTON)
+          } else {
+            pushHint(
+              result.optString("guidance").ifBlank {
+                UiText.t(activity, "清除未成功，请重试或重启设备。", "Clear failed; retry or restart the device.")
+              },
+              HintSource.PHASE, sticky = true,
+            )
+          }
+        }
+        .setNegativeButton(UiText.t(activity, "取消", "Cancel"), null)
+        .show()
+    }.onFailure {
+      applyGuideHint(UiText.t(activity, "无法弹出确认框：", "Could not open the dialog: ") + it.javaClass.simpleName)
+    }
+  }
 
   fun buildGuideView(): LinearLayout {
+    // 0.14.6：更新入口与设置页共用**同一状态机**——注册渲染回调（注册即按当前状态渲染一次）。
+    // 旧实现的更新状态是本类的私有字段，视图一被 showWeb() 藏起来状态就不可达，这正是
+    // 「健康态没有入口」的代码级成因；现在状态在 Activity 作用域的 ApkUpdateController 里。
+    activity.apkUpdate.observe { renderApkUpdate() }
     chrome = buildGuideChrome(
       activity,
       GuideCallbacks(
         onStartEngine = {
-          // 缺陷 D（fx-2）：同一个主按钮在 **Error 相位**下语义不同——它变成「安全模式启动」。
-          // 分叉放在这里而不是换控件：`GuideChrome` 只有一个 primaryButton，
-          // 复用它的既有样式/锁态/无障碍面比新增按钮更少出事面（也避免用 Phase==Error 之外的判据）。
-          if (lastGuidePhase == GuidePhase.Error) enterSafeMode()
-          else {
-            activity.engineFlow.engineRetryCount = 0 // 手动重试归零自动重试计数
-            // 0.14.1 D2：同时清空**跨进程**的快照刷新失败账本。用户显式点「重试」就是要求
-            // 「再试一次刷新」；不清账的话降级闸门会让他永远拿不到那次刷新，按钮就成了摆设。
-            activity.engineManager.clearRefreshLedger()
-            activity.startEngineFlow()
+          val pending = RootMaintenanceLease.outstanding(activity.applicationContext)
+          if (pending != null || RootExecutionFence.maintenanceActive) {
+            confirmClearMaintenanceLease(pending)
+          } else {
+          // The primary button is always the user's explicit retry. It clears the durable
+          // native-repair gate once, then starts for real. The assistant is a separate,
+          // always-visible secondary action, so an external repair never needs the assistant.
+          activity.retryEngineExplicitly()
           }
         },
         onOpenConsole = { activity.startActivity(Intent(activity, ConsoleActivity::class.java)) },
-        // M.1（#272）缺陷 b：手动自救出口。**不依赖任何 401 判定**——无条件丢 cookie 重取 + 重启引擎 + 重载。
-        // 为什么把「重新认证」与「重启引擎」合成一个动作：两者对用户是同一件事（「把连接弄回来」）；
-        // 分成两个按钮会让用户在「凭证问题还是进程问题」上做一次他无从判断的选择。
-        // 顺序：先失效本地凭证（invalidate）→ 重新换取 → 重启引擎（引擎重启会换新 token，故顺序无关但先拿后启更省一次重试）。
-        onReauthEngine = { onReauthEngine() },
-        onCheckUpdate = { onUpdateButton() },
+        onCheckUpdate = { onCheckButton() }, // 读的是 Activity 作用域的唯一状态机
+        // 下载按钮与检查按钮各自硬绑定一个动作：由渲染层按状态决定哪一枚该露、该禁用，
+        // 而不是让一枚按钮去猜「这一次点击是检查还是下载」——那个推断正是误清载荷的来源。
+        onDownloadUpdate = { activity.apkUpdate.onDownloadPressed() },
         onGrantStorage = { activity.dirPickerController.requestStorageGrant() },
         onCopyLog = { copyGuideLog() },
+        // 功能 B（0.14.6）：故障诊断包分享。入口可见性由 refreshGuideMeta 按证据点亮。
+        onShareLog = { shareGuideLog() },
+        onManagement = { management.toggle() },
+        onSafeMode = { enterSafeMode() },
+        onRepairAssistant = {
+          RepairState.requireRepair(activity)
+          activity.startActivity(Intent(activity, RepairActivity::class.java))
+        },
       ),
     )
     engineStatus = chrome.engineStatus
@@ -269,6 +438,10 @@ internal class GuidePageRenderer(private val activity: MainActivity) {
     actionBlock = chrome.actionBlock
     chrome.versionLabel.text = "v" + BuildConfig.VERSION_NAME
     refreshGuideMeta()
+    management.build()
+    // 注册时那次回调发生在 chrome 建好之前（状态行/下载按钮还没挂进管理中心），等于空跑一次；
+    // 界面装配完成后补渲染一次，首屏才是当前真实状态，而不是「文本空着、按钮全隐」。
+    renderApkUpdate()
     return chrome.root
   }
 
@@ -289,17 +462,30 @@ internal class GuidePageRenderer(private val activity: MainActivity) {
 
   fun applyGuidePhase(phase: GuidePhase, title: String, hint: String? = null) {
     lastGuidePhase = phase
+    // Error keeps the explicit retry as the primary action. The repair assistant is offered
+    // alongside it and receives the current diagnostics; a foreign listener is a device-level
+    // conflict that neither action can clear, so its copy keeps telling the user to close it.
+    startupRetryAction = phase == GuidePhase.Error
+    startupOwnershipRepairAllowed = startupFailureAllowsOwnershipRepair(activity.engineManager.lastStartRefusalCode)
     engineStatus.text = title
+    (engineStatus.parent as View).visibility = if (phase == GuidePhase.Idle || phase == GuidePhase.Info) View.GONE else View.VISIBLE
     val resolvedHint = hint ?: defaultHint(phase)
     // S1-2：相位文案走仲裁漏斗（不可打断相位期间，旁路回执不得顶掉它）。
-    pushHint(resolvedHint, HintSource.PHASE, sticky = phaseLocked(phase))
+    pushHint(resolvedHint, HintSource.PHASE, sticky = phaseLocked(phase) || (phase == GuidePhase.Error && !startupOwnershipRepairAllowed))
 
-    val busy = phase == GuidePhase.Starting ||
+    // 2026-09-30（主人一问换来：「root 属主会导致无法启动，你在设置里弄真有用吗」）：
+    // **失败相位自动属主自愈**——启动已经挂了的时候用户就停在这一页，此时自动跑一次有界自愈
+    // （su 优先），并把结果如实写进提示行。修复不依赖用户找到任何按钮（启动挂了的用户
+    // 根本进不到设置页，那里的按钮形同虚设）。
+    if (phase == GuidePhase.Error && startupOwnershipRepairAllowed &&
+      !RepairState.required(activity)) autoRepairOwnershipOnFailure()
+
+    val busy = phase == GuidePhase.Starting || phase == GuidePhase.Stopping ||
       phase == GuidePhase.Extracting ||
       phase == GuidePhase.Updating ||
       phase == GuidePhase.Recovering ||
       phase == GuidePhase.Undoing
-    val lockPrimary = phase == GuidePhase.Starting ||
+    val lockPrimary = phase == GuidePhase.Starting || phase == GuidePhase.Stopping ||
       phase == GuidePhase.Extracting ||
       phase == GuidePhase.Updating ||
       phase == GuidePhase.Undoing ||
@@ -307,19 +493,41 @@ internal class GuidePageRenderer(private val activity: MainActivity) {
       // 而此刻看门狗正在自动重试——用户点它只会打断正在进行的恢复，且手册里那句「重试」
       // 与自动流程在同一屏上互相打架（点了之后仍回到「正在自动恢复」）。
       phase == GuidePhase.Recovering
-    chrome.primaryButton.isEnabled = !lockPrimary
-    chrome.primaryButton.alpha = if (lockPrimary) 0.55f else 1f
-    chrome.primaryButton.text = when (phase) {
-      GuidePhase.Closed -> activity.getString(R.string.ds_restart)
-      // 缺陷 D（fx-2）：启动失败时主按钮是「安全模式启动」而不是「重试」。
-      // 用户口径：失败的当下，重试往往只是再撞一次同一堵墙；能自救的那条路是带着上下文进安全模式。
-      GuidePhase.Error -> activity.getString(R.string.ds_safe_start)
-      GuidePhase.Recovering -> activity.getString(R.string.ds_recovering)
-      GuidePhase.Starting, GuidePhase.Extracting -> activity.getString(R.string.ds_starting)
-      GuidePhase.Updating -> activity.getString(R.string.ds_updating)
-      GuidePhase.Undoing -> activity.getString(R.string.ds_undoing)
-      GuidePhase.Idle, GuidePhase.Info -> activity.getString(R.string.ds_start_engine)
+    // 2026-10-03（复审第 3 点）：**维护隔离未结算**时，等待相位必须给用户一条明示出口——
+    // 否则「清租约」只有代码里的入口、屏上点不到，卡住的用户仍然只能重启设备 ✗。
+    // 此时点主按钮不会打断自动恢复：它弹的是**可取消的确认框**（见 confirmClearMaintenanceLease）。
+    val leasePending = phase == GuidePhase.Recovering &&
+      RootMaintenanceLease.outstanding(activity.applicationContext) != null
+    val locked = lockPrimary && !leasePending
+    chrome.primaryButton.isEnabled = !locked
+    chrome.primaryButton.alpha = if (locked) 0.55f else 1f
+    chrome.primaryButton.text = when {
+      leasePending -> activity.getString(R.string.ds_clear_isolation)
+      phase == GuidePhase.Stopping -> UiText.t(activity, "正在关闭", "Stopping")
+      phase == GuidePhase.Closed -> activity.getString(R.string.ds_restart)
+      startupRetryAction -> activity.getString(R.string.ds_start_retry)
+      phase == GuidePhase.Recovering -> activity.getString(R.string.ds_recovering)
+      phase == GuidePhase.Starting || phase == GuidePhase.Extracting -> activity.getString(R.string.ds_starting)
+      phase == GuidePhase.Updating -> activity.getString(R.string.ds_updating)
+      phase == GuidePhase.Undoing -> activity.getString(R.string.ds_undoing)
+      // 其余（Idle / Info）＝尚未启动或中性事实陈述，主按钮是「启动引擎」
+      else -> activity.getString(R.string.ds_start_engine)
     }
+    // The assistant button shares primaryRow with the retry button in Error phase; never hide
+    // primaryRow itself, and clear marginStart when hidden so primaryButton fills up to gear.
+    val showRepair = phase == GuidePhase.Error
+    chrome.repairButton.visibility = if (showRepair) View.VISIBLE else View.GONE
+    (chrome.repairButton.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+      val gap = if (showRepair) activity.resources.getDimensionPixelSize(R.dimen.ds_space_8) else 0
+      if (lp.marginStart != gap) {
+        lp.marginStart = gap
+        chrome.repairButton.layoutParams = lp
+      }
+    }
+    chrome.safeModeButton.visibility = if (phase == GuidePhase.Error && runCatching {
+      val tail = PluginMounts.readEngineLogTail(activity, 32_000)
+      startupPluginFailure(tail)
+    }.getOrDefault(false)) View.VISIBLE else View.GONE
 
     val showProgress = busy
     progressBar.visibility = if (showProgress) View.VISIBLE else View.GONE
@@ -331,9 +539,10 @@ internal class GuidePageRenderer(private val activity: MainActivity) {
 
     val dotColor = when (phase) {
       GuidePhase.Error, GuidePhase.Closed -> activity.getColor(R.color.ds_danger)
-      GuidePhase.Updating, GuidePhase.Extracting -> activity.getColor(R.color.ds_warn)
-      GuidePhase.Starting, GuidePhase.Recovering, GuidePhase.Undoing -> activity.getColor(R.color.ds_accent)
-      // Info = 中性事实陈述（本版没有这项能力、无需处理），既不是故障（红）也不是进行中（黄）。
+      // 黑白稿里「进行中」统一为墨色脉冲，色相只留给真正的故障信号。
+      GuidePhase.Starting, GuidePhase.Stopping, GuidePhase.Extracting, GuidePhase.Updating,
+      GuidePhase.Recovering, GuidePhase.Undoing -> activity.getColor(R.color.ds_accent)
+      // Info = 中性事实陈述（本版没有这项能力、无需处理），既不是故障（红）也不是进行中（墨）。
       GuidePhase.Idle, GuidePhase.Info -> activity.getColor(R.color.ds_text_tertiary)
     }
     chrome.statusDot.background = DsUi.oval(dotColor)
@@ -341,41 +550,6 @@ internal class GuidePageRenderer(private val activity: MainActivity) {
     refreshGuideMeta()
   }
 
-  /**
-   * M.1（apk #272）缺陷 b：手动自救——重新认证 + 重启引擎 + 重载界面。
-   *
-   * 关键性质：**不依赖 401 判定**。旧实现的自愈完全挂在「检测到 401」上（而 401 又被当成健康），
-   * 于是判定链一坏，用户就再无出路。本方法只依赖「用户点了按钮」这一个事实。
-   *
-   * 步骤与理由：
-   *  ① `EngineAuth.handleUnauthorized` = force 刷新：先 invalidate 本地 cookie（内存 + prefs）再重取，
-   *     特意**绕过缓存短路**——若沿用 mayReuseCachedCookie 的短路，被服务端拒绝的旧 cookie 会被原样返回，
-   *     这条路径就形同空转（该函数注释里记着 ST-13 的实测教训：手动失效后审批卡不再弹出，只能重启 App）。
-   *  ② 注入新的 CookieManager（页面同源 XHR/WS 自动携带；注入失败只是本拍无效，不阻断重启）。
-   *  ③ `engineFlow.restart()` 重启引擎：进程级兜底，覆盖「凭证链本身坏了」的情况。
-   *  ④ 回执如实：认证成功/失败、引擎重启是否受理，都写进副文案（不承诺「一定能连上」）。
-   *
-   * refresh 内含同步 HTTP（最长 8s）且持 EngineAuth 锁 ⇒ **必须在后台线程**（与既有 onAuthRetry 同纪律）。
-   */
-  private fun onReauthEngine() {
-    applyFlowHint("正在重新认证并重启引擎…")
-    Thread {
-      val cookie = try { EngineAuth.handleUnauthorized(activity) } catch (_: Throwable) { null }
-      if (cookie != null) {
-        try {
-          android.webkit.CookieManager.getInstance().setCookie(EngineProbe.ENGINE_URL, cookie)
-        } catch (_: Throwable) {
-          // 注入失败不阻断：重启引擎后仍会走既有首屏 cookie 注入路径。
-        }
-      }
-      val restarted = try { activity.engineFlow.restart() } catch (_: Throwable) { false }
-      activity.runOnUiThread {
-        val authText = if (cookie != null) "凭证已重新获取" else "凭证未能重新获取（可打开控制台排查）"
-        val bootText = if (restarted) "，正在重启引擎…" else "，引擎重启未受理（可能正在启动中）"
-        applyFlowHint(authText + bootText)
-      }
-    }.apply { isDaemon = true; name = "dsh-guide-reauth" }.start()
-  }
 
   /**
    * 缺陷 D（fx-2）：点「安全模式启动」——进入安全模式 + 把修复 prompt 塞进剪贴板。
@@ -398,39 +572,91 @@ internal class GuidePageRenderer(private val activity: MainActivity) {
    * 重启前清快照刷新账本与重试计数：与既有「手动重试」同口径——用户显式要求「以 safe 状态运行」，
    * 就该真的发起一次启动尝试，而不是被上一次失败的降级闸门挡住。
    */
-  private fun enterSafeMode() = activity.runOnUiThread {
-    val engine = activity.engineManager
-    val (stage, logTail) = SafeMode.readFailureContext(activity)
-    val result = SafeMode.enter(
-      patch = SafeMode.patchFile(engine),
-      homePatch = SafeMode.homePatchFile(engine),
-      autoDir = SafeMode.autoDir(engine),
-      id = SafeMode.newId(),
-    )
-    if (!result.ok) {
-      // 备份不成功就绝不进入（[SafeMode.enter] 保证未改任何文件）——回执必须带真因。
-      applyGuideHint(activity.getString(R.string.ds_safe_failed, result.message))
-      return@runOnUiThread
+  private fun enterSafeMode() {
+    if (lastGuidePhase != GuidePhase.Error || preparingSafeMode) return
+    val flow = activity.engineFlow
+    val token = flow.beginSafeModeWork()
+    if (token == null) {
+      applyGuideHint(UiText.t(activity, "请先完成当前启动或修复，再尝试安全模式。", "Finish the current startup or repair before trying safe mode."))
+      return
     }
-    val prompt = buildSafeModePrompt(
-      stage = stage,
-      detail = result.message,
-      logTail = logTail,
-      safeModeActive = true,
-    )
-    val copied = SafeMode.copyToClipboard(activity, prompt)
-    // 回执按「剪贴板成没成」分两句：prompt 的交付是这条路径的主要价值，不能含糊过去。
-    applyGuideHint(
-      if (copied) activity.getString(R.string.ds_safe_entered)
-      else activity.getString(R.string.ds_safe_prompt_copy_failed),
-    )
-    // 回执看一小会儿，然后真的以 safe 状态重启（见方法注释：为什么留延时、为什么用 View 的 postDelayed）。
-    chrome.root.postDelayed({
-      if (lastGuidePhase != GuidePhase.Error) return@postDelayed
-      activity.engineFlow.engineRetryCount = 0
-      activity.engineManager.clearRefreshLedger()
-      activity.startEngineFlow()
-    }, SAFE_RESTART_DELAY_MS)
+    val state = preparation
+    val request = java.util.concurrent.CompletableFuture<Boolean>()
+    state.pending = request
+    fun current() = flow.safeModeCurrent(token) && lastGuidePhase == GuidePhase.Error
+    fun failed(detail: String) = activity.runOnUiThread {
+      if (state.pending === request && !activity.isChangingConfigurations && !activity.isDestroyed) state.pending = null
+      if (current()) applyGuideHint(activity.getString(R.string.ds_safe_failed, detail))
+    }
+    try {
+      val worker = Thread {
+        try {
+          if (!current()) return@Thread
+          if (RootMaintenanceLease.outstanding(activity.applicationContext) != null || RootExecutionFence.maintenanceActive ||
+            EngineManager.snapshotRefreshing.get() || EngineManager.onlineUpdateActive.get()) {
+            failed(UiText.t(activity, "运行时维护尚未完成，请稍后重试。", "Runtime maintenance is still in progress. Try again later."))
+            return@Thread
+          }
+          val engine = activity.engineManager
+          val hardManifest = PluginMounts.ensureHard(activity, PluginMounts.currentFingerprint(activity))
+          val (stage, logTail) = SafeMode.readFailureContext(activity)
+          if (!current()) return@Thread
+          val result = SafeMode.enter(
+            patch = SafeMode.patchFile(engine),
+            homePatch = SafeMode.homePatchFile(engine),
+            autoDir = SafeMode.autoDir(engine),
+            id = SafeMode.newId(),
+            hardManifestAvailable = hardManifest != null,
+            hardEntries = hardManifest?.entries,
+            factoryBundles = hardManifest?.factoryBundles,
+          )
+          if (!result.ok) {
+            failed(result.message)
+            return@Thread
+          }
+          request.complete(true)
+          val prompt = buildSafeModePrompt(stage = stage, detail = result.message, logTail = logTail, safeModeActive = true)
+          // Only the explicit request after an incomplete live runtime may spend this repair attempt.
+          // Complete it before the restart reads the fingerprint.
+          if (current() && engine.lastStartRefusalCode == EngineManager.REFUSAL_LIVE_RUNTIME_INCOMPLETE) {
+            maybeRecoverFromIncompleteLiveRuntime(
+              activity,
+              confirmedMissing = engine.lastStartRefusalConfirmed,
+              userForced = true,
+            ) { current() }
+          }
+          activity.runOnUiThread {
+            if (!current() || state.pending !== request) return@runOnUiThread
+            activity.clearEngineWebViewCache("safe-mode-enter")
+            val copied = SafeMode.copyToClipboard(activity, prompt)
+            applyGuideHint(
+              if (copied) activity.getString(R.string.ds_safe_entered)
+              else activity.getString(R.string.ds_safe_prompt_copy_failed),
+            )
+            chrome.root.postDelayed({
+              if (state.pending !== request || activity.isDestroyed || activity.isChangingConfigurations) return@postDelayed
+              state.pending = null
+              if (current()) activity.engineFlow.restartOwnedEngineForSafeMode()
+            }, SAFE_RESTART_DELAY_MS)
+          }
+        } catch (t: Throwable) {
+          failed(t.javaClass.simpleName)
+        } finally {
+          token.detach(Thread.currentThread())
+          flow.finishSafeModeWork(token)
+          request.complete(false)
+          activity.runOnUiThread {
+            if (!current() && state.pending === request && !activity.isChangingConfigurations && !activity.isDestroyed) state.pending = null
+          }
+        }
+      }.apply { isDaemon = true; name = "dsh-safe-mode-prepare" }
+      token.attach(worker)
+      worker.start()
+    } catch (t: Throwable) {
+      flow.finishSafeModeWork(token)
+      request.complete(false)
+      failed(t.javaClass.simpleName)
+    }
   }
 
   private companion object {
@@ -444,6 +670,12 @@ internal class GuidePageRenderer(private val activity: MainActivity) {
    *  不该抢占状态行——否则「正在更新运行时 686MB」会被一行「本版不提供在线更新」顶掉，
    *  用户以为解压被取消了（设备实测：首启解压期间点「检查更新」正是这个现象）。 */
   fun applyGuideHint(text: String) = pushHint(text, HintSource.SIDE)
+
+  internal fun replaceFailureHint(expected: String, text: String) {
+    if (lastGuidePhase == GuidePhase.Error && chrome.statusHint.text.toString() == expected) {
+      pushHint(text, HintSource.PHASE, sticky = hintSticky)
+    }
+  }
 
   /** 流程内进度/阶段文案（优先级高于旁路回执、低于相位文案）。 */
   fun applyFlowHint(text: String) = pushHint(text, HintSource.FLOW)
@@ -467,7 +699,7 @@ internal class GuidePageRenderer(private val activity: MainActivity) {
   /** 当前相位是否为**不可打断**（旁路动作只能写 hint，不得改相位）。 */
   fun phaseLocked(): Boolean = phaseLocked(lastGuidePhase)
 
-  private fun phaseLocked(phase: GuidePhase): Boolean = phase == GuidePhase.Starting ||
+  private fun phaseLocked(phase: GuidePhase): Boolean = phase == GuidePhase.Starting || phase == GuidePhase.Stopping ||
     phase == GuidePhase.Extracting ||
     phase == GuidePhase.Undoing
 
@@ -497,24 +729,40 @@ internal class GuidePageRenderer(private val activity: MainActivity) {
     progressBar.isIndeterminate = true
     progressText.visibility = View.VISIBLE
     if (!stageRotation.advanceIfDue(nowMs)) return
-    progressText.text = stageRotation.currentPhrase()
+    progressText.text = localizedStagePhrase(stageRotation.currentPhrase())
+  }
+
+  /** Stage phrases stay a single list for the rotation test; the copy is translated here. */
+  private fun localizedStagePhrase(zh: String): String = when (zh) {
+    RUNTIME_STAGE_PHRASES[0] -> UiText.t(activity, zh, "Extracting the runtime…")
+    RUNTIME_STAGE_PHRASES[1] -> UiText.t(activity, zh, "Clearing leftover data…")
+    else -> UiText.t(activity, zh, "Preparing the runtime…")
   }
 
   /** 相位切走/流程重跑时复位轮换，使下一次重新显示第一句并重新起算时间窗。 */
   fun resetRuntimeStageRotation() = stageRotation.reset()
 
+  /** Show the first stage phrase right away; used when the extraction phase starts. */
+  fun showInitialRuntimeStage() {
+    stageRotation.reset()
+    progressText.text = localizedStagePhrase(stageRotation.currentPhrase())
+  }
+
   private fun defaultHint(phase: GuidePhase): String = when (phase) {
-    GuidePhase.Starting -> "首次启动会解压内嵌运行时，请保持应用在前台。"
+    GuidePhase.Stopping -> UiText.t(activity, "正在释放 Linux 终端和后台任务，文件会保留。", "Releasing Linux terminals and background tasks; files are kept.")
+    GuidePhase.Starting -> UiText.t(activity, "首次启动会解压运行时，请保持前台。", "First start unpacks the runtime; stay in the app.")
     GuidePhase.Extracting -> extractHintBody()
-    GuidePhase.Updating -> "下载并校验快照后会自动切换运行时。"
-    GuidePhase.Recovering -> "看门狗正在拉起引擎，通常几秒内恢复。"
-    GuidePhase.Undoing -> "正在把配置/插件回滚到最后良好快照（自动回撤）。"
+    // 0.14.6：这句只允许出现在**引擎快照更新**相位。APK 自更新路径不再把相位设成 Updating
+    // （更新动作只占用次级提示/次级按钮，不占用主按钮与状态行），故此处不会误导成「在更新应用」。
+    GuidePhase.Updating -> UiText.t(activity, "正在检查运行时更新。", "Checking for a runtime update.")
+    GuidePhase.Recovering -> UiText.t(activity, "正在自动恢复引擎，通常几秒。", "Recovering the engine; usually a few seconds.")
+    GuidePhase.Undoing -> UiText.t(activity, "正在回滚到上个良好快照。", "Rolling back to the last good snapshot.")
     // 缺陷 D（fx-2）：失败页的默认副文案要说清「这个按钮现在做什么」——
     // 旧文案只提「重试」，而按钮此刻已被改成安全模式入口（文案与事实必须对齐）。
-    GuidePhase.Error -> activity.getString(R.string.ds_safe_hint)
-    GuidePhase.Closed -> "引擎已停止，不会自动恢复。"
-    GuidePhase.Idle -> "引擎就绪后将进入 " + UserCopy.APP_NAME + "。首次使用需授予存储权限——导出文件与日志要写在公共目录。"
-    GuidePhase.Info -> "运行时随安装包一起更新：安装新版 APK 即完成升级。"
+    GuidePhase.Error -> startupFailureHint(activity, activity.engineManager.startupDiagnosticCode)
+    GuidePhase.Closed -> UiText.t(activity, "引擎已停止，不会自动恢复。", "Engine stopped; it will not restart by itself.")
+    GuidePhase.Idle -> UiText.t(activity, "引擎就绪后将进入 ", "When ready, the app opens ") + UserCopy.APP_NAME + UiText.t(activity, "。", ".")
+    GuidePhase.Info -> UiText.t(activity, "运行时随 APK 一起更新。", "The runtime updates with the APK.")
   }
 
   /**
@@ -525,10 +773,27 @@ internal class GuidePageRenderer(private val activity: MainActivity) {
    * 所以这里只给「别关应用」这个用户真正需要知道的事。
    */
   private fun extractHintBody(): String =
-    "正在写入内嵌 Termux 环境（首次启动需数分钟，请勿关闭应用）。"
+    UiText.t(
+      activity,
+      "正在解压运行时，需数分钟，请勿关闭。",
+      "Unpacking the runtime; this takes a few minutes. Keep the app open.",
+    )
 
+  /** 动效开关订阅的注销句柄；当前是否应脉冲由 [statusPulseWanted] 记住。 */
+  private var motionUnsubscribe: (() -> Unit)? = null
+  private var statusPulseWanted = false
+
+  /**
+   * 状态点脉冲。
+   *
+   * 本处是全仓**唯一**原先未受 [DsUi.animationsEnabled] 约束的 INFINITE 动画：系统关动画时
+   * 它照旧每帧重绘一个 alpha。现在两件事都补上：
+   *  1. 启动前判开关（animationsEnabled == false 直接设终态）；
+   *  2. 订阅开关翻转 —— 脉冲跑起来之后用户去系统设置关动画，也立刻停。
+   */
   private fun setStatusPulse(on: Boolean) {
-    if (on) {
+    statusPulseWanted = on
+    if (on && DsUi.animationsEnabled(activity)) {
       val anim = statusPulse ?: ObjectAnimator.ofFloat(chrome.statusDot, View.ALPHA, 1f, 0.28f).apply {
         duration = 900
         repeatMode = ValueAnimator.REVERSE
@@ -539,18 +804,34 @@ internal class GuidePageRenderer(private val activity: MainActivity) {
       if (!anim.isStarted) anim.start()
     } else {
       statusPulse?.cancel()
+      statusPulse = null
       chrome.statusDot.alpha = 1f
     }
   }
 
+  /** 引导页就绪后调用一次，订阅动效开关翻转；重复调用安全。 */
+  fun startMotionWatch() {
+    if (motionUnsubscribe != null) return
+    motionUnsubscribe = DsUi.registerMotionListener(activity) { setStatusPulse(statusPulseWanted) }
+  }
+
+  fun stopMotionWatch() {
+    motionUnsubscribe?.invoke()
+    motionUnsubscribe = null
+  }
+
   /** 取消状态点脉冲动画（onDestroy 兜底，自 MainActivity.onDestroy 迁入）。 */
   fun cancelPulse() {
+    stopMotionWatch()
     statusPulse?.cancel()
     statusPulse = null
+    statusPulseWanted = false
+    management.destroy()
   }
 
   fun refreshGuideMeta() {
     if (!::chrome.isInitialized) return
+    management.refreshStorage()
     val runtimeReady = try { activity.engineManager.engineReady } catch (_: Exception) { false }
     chrome.runtimeChip.text = if (runtimeReady) {
       activity.getString(R.string.ds_runtime_ready)
@@ -597,7 +878,23 @@ internal class GuidePageRenderer(private val activity: MainActivity) {
       if (action == StorageChipAction.NONE) null
       else { _ -> runStorageChipAction(action) },
     )
+    // 功能 B（0.14.6）B1/B3：分享入口的可见性判据。
+    //
+    // 为什么**不是**「有 Error 相位才有」：功能 D 的现场（引擎起来了、otel 条目没激活）根本不
+    // 会进 Error 相位，而它的 engine.log 正是最需要分享的那一份；反过来，日志缺失的失败
+    // （engine.log absent）恰恰最需要诊断包。故判据取「任一类可诊断证据成立」：
+    //   boot-fail.log 非空 / boot-diag.log 非空 / 当前相位为 Error 或 Closed。
+    // 常态（Idle/Info/Starting 且无失败记录）不显示——不在正常启动页上多摆一个入口。
+    chrome.shareLog.visibility = if (LogShare.shouldOffer(activity.filesDir, phaseIsFailed())) {
+      View.VISIBLE
+    } else {
+      View.GONE
+    }
   }
+
+  /** 当前相位是否属于「已出事」（分享入口的证据之一）。 */
+  private fun phaseIsFailed(): Boolean =
+    lastGuidePhase == GuidePhase.Error || lastGuidePhase == GuidePhase.Closed
 
   /** 存储 chip 的状态相关动作（S1-8/S1-9）：不再一律弹授权页。 */
   private fun runStorageChipAction(action: StorageChipAction) {
@@ -622,16 +919,44 @@ internal class GuidePageRenderer(private val activity: MainActivity) {
     }
   }
 
-  /** 测试界面「检查更新」按钮：手动检查 APK 自更新（用户拍板：不自动检查）。
-   *  同按钮三态 = 检查 → （发现新版）二次确认 → 下载安装；已有下载好的包则直接续继安装。 */
-  private fun onUpdateButton() {
-    if (apkBusy) return
-    apkReadyToInstall?.let { continueInstall(); return }
-    apkPending?.let { downloadAndInstall(it); return }
-    checkApkUpdate()
+  /** 更新块「检查更新」按钮：只发检查（用户拍板：不自动检查，只在点击时查）。
+   *  下载 / 续继安装归另一枚按钮——拆开之后「检查」不会再顺手把已确认的新版丢掉。 */
+  private fun onCheckButton() {
+    activity.apkUpdate.onCheckPressed()
   }
 
-  private fun setUpdateButton(label: String, enabled: Boolean) {
+  /**
+   * 状态行：版本号 / 进度 / 失败原文都写这里，不再借按钮文案或提示行承载。
+   *
+   * 控件构建期是 GONE（它由管理中心认领后才进视图树），这里每次渲染都显式点亮：
+   * 状态行在任何状态下都有话要说（没有更新动作时也要如实说「尚未检查」）。
+   */
+  private fun setApkStatus(text: String) {
+    chrome.apkStatus.visibility = View.VISIBLE
+    chrome.apkStatus.text = text
+  }
+
+  /**
+   * 次入口（文字链接）：label 为 null 表示本状态没有次要动作，整枚隐藏。
+   *
+   * 与 [setDownloadButton] 同一条判据：没有目标也没有动作的入口必须消失，否则用户点了没反应，
+   * 只会以为功能坏了。
+   */
+  private fun setSecondaryLink(label: String?, enabled: Boolean) {
+    val link = chrome.apkSecondaryLink
+    if (label == null) {
+      link.visibility = View.GONE
+      return
+    }
+    link.visibility = View.VISIBLE
+    link.text = label
+    link.contentDescription = label
+    link.isEnabled = enabled
+    link.alpha = if (enabled) 1f else 0.55f
+  }
+
+  /** 检查按钮：文案与可点性分开设，状态表逐行对照时不会串。 */
+  private fun setCheckButton(label: String, enabled: Boolean) {
     // 固定高按钮 + 长版本号（v0.13.7fx-1）会换行截断（device 实测）——单行 + 省略号
     chrome.updateButton.maxLines = 1
     chrome.updateButton.ellipsize = android.text.TextUtils.TruncateAt.END
@@ -640,161 +965,195 @@ internal class GuidePageRenderer(private val activity: MainActivity) {
     chrome.updateButton.alpha = if (enabled) 1f else 0.55f
   }
 
-  private fun apkHint(msg: String) = pushHint(msg, HintSource.SIDE)
+  /**
+   * 下载按钮：label 为 null 表示本状态没有可下载或可续继的东西，整枚隐藏。
+   *
+   * 为什么隐藏而不是留着禁用：在「尚未检查」「已是最新」这些态里它既没有目标也没有动作，
+   * 留一枚点了必然没反应的按钮，只会让用户以为功能坏了。
+   */
+  private fun setDownloadButton(label: String?, enabled: Boolean) {
+    val button = chrome.apkDownload
+    if (label == null) {
+      button.visibility = View.GONE
+      return
+    }
+    button.visibility = View.VISIBLE
+    button.maxLines = 1
+    button.ellipsize = android.text.TextUtils.TruncateAt.END
+    button.text = label
+    // 无障碍描述随文案复位：否则「发现新版」那句会一直挂在这枚按钮上，跨状态后描述与事实不符。
+    button.contentDescription = label
+    button.isEnabled = enabled
+    button.alpha = if (enabled) 1f else 0.55f
+  }
 
   private fun sizeText(bytes: Long): String =
     if (bytes <= 0) "" else "%.1f MB".format(bytes / 1048576.0)
 
-  /** 手动检查（不自动检查）：失败如实报原因，且不阻断既有引擎快照更新检查。
-   *  发现新版时不自动进入下载——由用户再点同一按钮二次确认（169MB 下载不做误触启动）。 */
-  private fun checkApkUpdate() {
-    apkBusy = true
-    setUpdateButton(activity.getString(R.string.ds_apk_checking), enabled = false)
-    Thread {
-      val r = UpdateChecker.checkLatest()
-      activity.runOnUiThread {
-        if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
-        apkBusy = false
-        when (r) {
-          is UpdateChecker.CheckResult.UpToDate -> {
-            val v = "v" + UpdateChecker.currentVersion()
-            setUpdateButton(activity.getString(R.string.ds_check_update), enabled = true)
-            apkHint(activity.getString(R.string.ds_apk_latest, v))
-            toast(activity.getString(R.string.ds_apk_latest, v))
-            // 外层的壳已是最新 → 继续既有引擎快照检查（保持本按钮原有语义不失）
-            activity.engineFlow.startUpdateCheck()
-          }
-          is UpdateChecker.CheckResult.Available -> {
-            apkPending = r
-            setUpdateButton(activity.getString(R.string.ds_apk_confirm, r.tag), enabled = true)
-            apkHint(activity.getString(R.string.ds_apk_available, r.tag, "v" + UpdateChecker.currentVersion(), sizeText(r.sizeBytes)))
-          }
-          is UpdateChecker.CheckResult.Failed -> {
-            setUpdateButton(activity.getString(R.string.ds_check_update), enabled = true)
-            apkHint(r.reason)
-            toast(r.reason)
-            activity.engineFlow.startUpdateCheck()
-          }
-        }
+  /**
+   * 更新块的**唯一渲染点**：状态来自 [ApkUpdateController]，本类不再持有任何更新状态。
+   *
+   * 三个控件各管各的事，取代旧形态「一枚按钮承载检查 / 确认下载 / 续继安装三种语义」：
+   *  - 状态行写版本号、进度或失败原文（长版本号不再挤进固定高按钮，真机截断问题随之消失）；
+   *  - 检查按钮只发检查，下载按钮只发下载 / 续继安装，二者由 [GuideChrome] 各自绑定回调。
+   *
+   * **结构性保证**（用户硬判据：「更新失败不影响正常启动，启动页下方按钮是启动而不是别的」）：
+   * 本渲染只碰更新块内的这三枚控件——相位与主按钮的锁态、文案、可点性一概不参与，「更新中」
+   * 这一相位在 APK 路径上根本不会出现（旧实现占用相位 => 主按钮变「更新中」且被锁 => 用户
+   * 更新失败后连启动都点不到，这正是用户截图里的形态）。
+   */
+  internal fun renderApkUpdate() {
+    if (!::chrome.isInitialized) return
+    val s = activity.apkUpdate.stateName()
+    val tag = activity.apkUpdate.tag()
+    val check = activity.getString(R.string.ds_check_update)
+    val size = sizeText(activity.apkUpdate.sizeBytes())
+    when (s) {
+      ApkUpdateState.STATE_IDLE -> {
+        setApkStatus(activity.getString(R.string.ds_apk_not_checked))
+        setCheckButton(check, enabled = true)
+        setDownloadButton(null, enabled = false)
       }
-    }.start()
-  }
-
-  /** 二次确认后的下载：镜像链 + .tmp→rename 原子落盘（有 .sha256 资产则校验）；完成后自动拉起安装。 */
-  private fun downloadAndInstall(r: UpdateChecker.CheckResult.Available) {
-    apkBusy = true
-    val dest = File(UpdateChecker.updatesDir(activity), r.name)
-    setUpdateButton(activity.getString(R.string.ds_apk_downloading, 0), enabled = false)
-    apkHint(activity.getString(R.string.ds_apk_download_hint, r.name, sizeText(r.sizeBytes)))
-    Thread {
-      var fail: String? = null
-      var ok = false
-      try {
-        val expected = r.sha256Url?.let { UpdateChecker.downloadText(it) }
-        // FX-209.E1（E-12 第二处）：缓存复用分支与新下载分支**共用同一份**产物校验。
-        // 旧实现两边各写一套：缓存分支比 sizeBytes（有 sha 还校验 sha），下载分支只判
-        // 「HTTP 200 且写盘成功」——同一份截断/半包产物在两条路径上判定相反。判定强度现在
-        // 只由 verifyApkArtifact（ApkArtifactCheck.kt）决定，两分支用同形参数调用。
-        fun artifactVerdict(): ApkArtifactVerdict = verifyApkArtifact(
-          fileExists = dest.exists(),
-          actualBytes = dest.length(),
-          expectedBytes = r.sizeBytes,
-          expectedSha256 = expected,
-          sha256Matches = { UpdateChecker.verifySha256(dest, it) },
+      ApkUpdateState.STATE_CHECKING -> {
+        setApkStatus(activity.getString(R.string.ds_apk_checking))
+        setCheckButton(activity.getString(R.string.ds_apk_checking), enabled = false)
+        setDownloadButton(null, enabled = false)
+      }
+      ApkUpdateState.STATE_UP_TO_DATE -> {
+        val v = activity.apkUpdate.version() ?: ("v" + UpdateChecker.displayVersion())
+        // 0.14.6：**不再链式调用引擎快照更新**（那条链已下线：UpdateManager.DEFAULT_MANIFEST_URL 为空、
+        // 零生产覆盖点 ⇒ 必然只回「本版不提供在线更新」）。留着只会让用户以为在更新应用。
+        setApkStatus(activity.getString(R.string.ds_apk_latest, v))
+        setCheckButton(check, enabled = true)
+        setDownloadButton(null, enabled = false)
+      }
+      ApkUpdateState.STATE_AVAILABLE -> {
+        // 状态行只留「能下什么」：用户口径 `v0.14.10 可用 · 152 MB`。
+        // 「当前版本」不再挤进这一行（与卡片标题重复，也把句子撑长）；它改挂在下载按钮的
+        // contentDescription 上（见下方），读屏用户仍能判断点下去会装哪一版。
+        // 文案仍走资源串（中英成对的唯一真源），由 UpdateCardLayout 决定怎么用：
+        // 老串是「新版本 X（当前 Y，Z MB）」——把「能下什么」和「现在是什么」塞进一句，
+        // 用户口径要的是 `v0.14.10 可用 · 152 MB`。
+        setApkStatus(
+          UpdateCardLayout.availableLine(
+            tag = tag ?: "",
+            size = size,
+            template = activity.getString(R.string.ds_apk_version_available, tag ?: "", size),
+          ),
         )
-        // 上次下载完成但未安装（授权中断/安装取消）→ 复用已验证的包，不重复拉 169MB
-        if (artifactVerdict() is ApkArtifactVerdict.Accept) {
-          ok = true
-        } else {
-          val used = UpdateChecker.download(r.apkUrl, dest) { pct ->
-            activity.runOnUiThread {
-              if (apkBusy && !activity.isFinishing && !activity.isDestroyed) {
-                setUpdateButton(activity.getString(R.string.ds_apk_downloading, pct), enabled = false)
-              }
-            }
-          }
-          if (used == null) {
-            fail = "下载失败：镜像链全部不可用（直连/GitHub 加速镜像均失败）"
-          } else {
-            when (val verdict = artifactVerdict()) {
-              is ApkArtifactVerdict.Accept -> ok = true
-              is ApkArtifactVerdict.Reject -> {
-                dest.delete()
-                fail = "下载失败：" + verdict.reason + "（文件已删除，请重试）"
-              }
-            }
-          }
-        }
-      } catch (e: Exception) {
-        fail = "下载失败：" + (e.message ?: e.javaClass.simpleName)
+        // 检查按钮在此**禁用**：重新检查会把已确认的新版载荷作废（beginCheck 会清掉它），
+        // 用户误点一次就得重新联网再查一遍——禁用是保护载荷，不是限制操作。
+        setCheckButton(check, enabled = false)
+        setDownloadButton(activity.getString(R.string.ds_apk_download), enabled = true)
+        // 读屏用户拿不到「版本号在上、按钮在下」的版面关系：把这句「下的是什么版本」挂到下载按钮上，
+        // 否则它只会被念成「下载」，用户无从判断点下去会装哪一版。
+        chrome.apkDownload.contentDescription = activity.getString(
+          R.string.ds_apk_available, tag ?: "", "v" + UpdateChecker.displayVersion(), size,
+        )
       }
-      val result = fail
-      activity.runOnUiThread {
-        if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
-        apkBusy = false
-        if (ok) {
-          apkReadyToInstall = dest
-          continueInstall()
+      ApkUpdateState.STATE_DOWNLOADING -> {
+        val pct = activity.apkUpdate.percent()
+        val label = activity.getString(R.string.ds_apk_downloading, pct)
+        setApkStatus(label)
+        setCheckButton(check, enabled = false)
+        setDownloadButton(label, enabled = false)
+      }
+      ApkUpdateState.STATE_NEED_PERMISSION -> {
+        // S1-10：授权页是否真的拉起由控制器如实判定；这里只按事实渲染可点按钮。
+        setApkStatus(activity.getString(R.string.ds_apk_need_permission))
+        setCheckButton(check, enabled = false)
+        setDownloadButton(activity.getString(R.string.ds_apk_grant_install), enabled = true)
+      }
+      ApkUpdateState.STATE_INSTALLING -> {
+        // 装载器已接手，载荷也已消费完：这里恢复可检查（再查一轮不会丢任何东西）。
+        setApkStatus(activity.getString(R.string.ds_apk_installing))
+        setCheckButton(check, enabled = true)
+        setDownloadButton(null, enabled = false)
+      }
+      ApkUpdateState.STATE_FAILED -> {
+        // 失败原因**原样**展示：翻译或截断都会把「哪一步坏了、下一步做什么」这两条信息弄丢，
+        // 而这些原因本来就是给人看的（分类说明由控制器落盘，这里不二次加工）。
+        setApkStatus(activity.apkUpdate.reason() ?: UiText.t(activity, "检查更新未完成——可重试，或复制日志反馈", "The update check did not finish. Retry, or copy the log and report it."))
+        setCheckButton(check, enabled = true)
+        // 只有手里还攥着一个已下载校验过的包时，失败态才有第二个动作可给（重试安装）；
+        // 否则「下载」按下去也算不出该做什么，绝不摆一枚点了没反应的按钮。
+        if (activity.apkUpdate.hasReadyArtifact()) {
+          setDownloadButton(activity.getString(R.string.ds_apk_retry_install), enabled = true)
         } else {
-          // 保持二次确认态：同一按钮变「重试下载并安装」，再点即重试
-          setUpdateButton(activity.getString(R.string.ds_apk_retry, r.tag), enabled = true)
-          apkHint(result ?: "下载失败")
-          toast(result ?: "下载失败")
+          setDownloadButton(null, enabled = false)
         }
       }
-    }.start()
+      else -> {
+        // 未知状态不猜语义：回到「尚未检查」并只留检查这一个动作。
+        setApkStatus(activity.getString(R.string.ds_apk_not_checked))
+        setCheckButton(check, enabled = true)
+        setDownloadButton(null, enabled = false)
+      }
+    }
+    // 主/次摆放统一在**所有分支之后**做一次，不在每个分支里各写一遍。
+    //
+    // 为什么：分支里只该回答「这个状态有什么文案、可不可点」；「谁是主按钮、次入口要不要出现」
+    // 是同一张表的事（[UpdateCardLayout.layoutFor]）。分散写必然会漂移成「某个态两枚都在、
+    // 某个态两枚都藏了」，而那种漂移在截图里不明显、在用户手里就是点错东西。
+    applyActionLayout(s)
   }
 
-  /** 已下载完成：权限不足先拉「安装未知应用」授权页（onResume 结算续继），否则直接唤起系统安装器。 */
-  private fun continueInstall() {
-    val apk = apkReadyToInstall ?: return
-    if (!apk.exists()) {
-      apkReadyToInstall = null
-      setUpdateButton(activity.getString(R.string.ds_check_update), enabled = true)
-      apkHint("安装包已不存在，请重新检查更新")
-      return
-    }
-    if (!UpdateChecker.canInstall(activity)) {
-      // P0-3：此前这里只改 hint，而按钮还停在「下载中 100%」且 `enabled=false`——文案让用户
-      // 「再点按钮」而按钮收不到点击，唯一出路是杀应用重来（且内存里的 apkReadyToInstall 会丢）。
-      // 现在把按钮复原成**可点**的「授权后继续安装」：onUpdateButton 见到 apkReadyToInstall 即走
-      // continueInstall，所以「再点按钮」这句文案从此是事实。
-      // S1-10：授权页**是否真的拉起**必须如实回报——旧实现两级 catch 都失败也不吭声，
-      // 而 hint 已经写着「已打开授权页」（一句不保证为真的承诺）。
-      val opened = UpdateChecker.requestInstallPermission(activity)
-      if (opened) {
-        apkHint(activity.getString(R.string.ds_apk_need_permission))
-      } else {
-        apkHint(activity.getString(R.string.ds_apk_permission_page_failed))
-        toast(activity.getString(R.string.ds_apk_permission_page_failed))
-      }
-      setUpdateButton(activity.getString(R.string.ds_apk_grant_install), enabled = true)
-      return
-    }
-    if (UpdateChecker.invokeInstaller(activity, apk)) {
-      apkHint(activity.getString(R.string.ds_apk_installing))
-      apkPending = null
-      apkReadyToInstall = null
-      setUpdateButton(activity.getString(R.string.ds_check_update), enabled = true)
+  /**
+   * 按 [UpdateCardLayout] 摆放主/次动作。
+   *
+   * 「谁可下载」不在这里重新判断：它由分支已经设过的可见性决定（[setDownloadButton] 传 null 即
+   * 该态没有可下的目标）。这样表只有一个输入，也不需要第二份「哪些状态能下载」的清单。
+   */
+  private fun applyActionLayout(stateName: String) {
+    val canDownload = chrome.apkDownload.visibility == View.VISIBLE
+    val layout = UpdateCardLayout.layoutFor(stateName, canDownload)
+    val downloadPrimary = layout.primary == UpdateCardLayout.PRIMARY_DOWNLOAD
+    // 主按钮 = 下载时，检查那枚降为文字链接；反之亦然。
+    // 两枚按钮里同一时刻只有一枚可见（另一枚的语义由文字链接承担），所以不会出现两枚并列。
+    if (downloadPrimary) {
+      // 下载当主：下载那枚必须**真的可见**（分支里只在有目标时才点亮它，这里是同一件事的确认），
+      // 检查让位成文字链接，并沿用它在分支里算好的可点性（AVAILABLE 态是禁用的）。
+      chrome.apkDownload.visibility = View.VISIBLE
+      val checkEnabled = chrome.updateButton.isEnabled
+      chrome.updateButton.visibility = View.GONE
+      setSecondaryLink(
+        if (layout.secondaryLabel == UpdateCardLayout.SECONDARY_CHECK) {
+          activity.getString(R.string.ds_check_update)
+        } else {
+          null
+        },
+        enabled = checkEnabled,
+      )
     } else {
-      setUpdateButton(activity.getString(R.string.ds_apk_retry_install), enabled = true)
-      apkHint("安装器拉起失败，请再点按钮重试")
-    }
-  }
-
-  /** 从「安装未知应用」授权页返回（MainActivity.onResume 调用）：已授权则自动续继安装。 */
-  fun settlePendingInstall() {
-    if (apkReadyToInstall == null || apkBusy) return
-    if (UpdateChecker.canInstall(activity)) continueInstall()
-    else {
-      // 拒绝并返回：文案说清「还能怎么办」，按钮保持可点（P0-3）——用户可直接再点，或去授权页。
-      apkHint(activity.getString(R.string.ds_apk_permission_denied))
-      setUpdateButton(activity.getString(R.string.ds_apk_grant_install), enabled = true)
+      // 检查当主：检查那枚必须可见，下载那枚让位（分支已把它设成 GONE 或保持 GONE）。
+      chrome.updateButton.visibility = View.VISIBLE
+      chrome.apkDownload.visibility = View.GONE
+      setSecondaryLink(null, enabled = false)
     }
   }
 
   private fun toast(msg: String) {
     android.widget.Toast.makeText(activity, msg, android.widget.Toast.LENGTH_LONG).show()
+  }
+
+  /**
+   * 功能 B（0.14.6）：点「分享诊断包」——打包必要日志与诊断为 ZIP 并拉起系统分享面板。
+   *
+   * 与 [copyGuideLog] 的分工：复制走剪贴板（文本、随手粘贴），分享走文件（ZIP 附件、能带多份日志
+   * 与设备信息）。两者都是**用户显式点击**才发生，没有任何自动发送路径（B5）。
+   *
+   * 打包在后台线程（读多份日志 + logcat + 压缩），回执走 SIDE 优先级（不抢占相位文案）。
+   * 失败**如实回执**：打包失败、没有可接收应用、生命周期已结束都不假装成功。
+   */
+  private fun shareGuideLog() {
+    pushHint(activity.getString(R.string.ds_share_log_working), HintSource.SIDE)
+    LogShare.shareFromGuide(activity) { ok, message ->
+      if (activity.isDestroyed || activity.isFinishing) return@shareFromGuide
+      val text = if (ok) activity.getString(R.string.ds_share_log_done, message)
+      else activity.getString(R.string.ds_share_log_failed, message)
+      pushHint(text, HintSource.SIDE)
+      toast(text)
+    }
   }
 
   private fun copyGuideLog() {
@@ -829,6 +1188,7 @@ internal class GuidePageRenderer(private val activity: MainActivity) {
   }
 
   fun showWeb() {
+    if (management.isOpen) return
     activity.guideView.visibility = View.GONE
     // 不直接置 VISIBLE：露出时机要与首帧提交对齐（#242 反色闪），
     // 但由 revealWebView() 保证「最迟 WEB_REVEAL_FALLBACK_MS 后一定显形」。
@@ -837,6 +1197,7 @@ internal class GuidePageRenderer(private val activity: MainActivity) {
     // a documented engine-origin load error requires a fresh navigation.
     if (activity.enginePageFailed) {
       activity.enginePageFailed = false
+      activity.legacyWebDocument.navigationRequested()
       activity.webView.reload()
     }
   }
@@ -844,13 +1205,14 @@ internal class GuidePageRenderer(private val activity: MainActivity) {
   /** 进入测试界面（引擎失败/未就绪回退）：状态 + 崩溃横幅 + engine.log 摘要。 */
   fun showGuide() {
     val becomingVisible = activity.guideView.visibility != View.VISIBLE
+    activity.legacyWebDocument.presented = false
     activity.webView.visibility = View.GONE
     activity.guideView.visibility = View.VISIBLE
     if (becomingVisible) animateGuideReveal()
     val crash = activity.crashInfo
     if (crash != null) {
       crashBanner.visibility = View.VISIBLE
-      crashBanner.text = "上次异常退出：$crash"
+      crashBanner.text = UiText.t(activity, "上次异常退出：", "Last crash: ") + crash
     } else {
       crashBanner.visibility = View.GONE
     }
@@ -886,4 +1248,15 @@ internal class GuidePageRenderer(private val activity: MainActivity) {
       ""
     }
   }
+}
+
+internal fun startupPluginFailure(logTail: String): Boolean = logTail.lineSequence().any {
+  it.contains("required plugins did not activate", ignoreCase = true) ||
+    (it.contains("disabling profile plugin", ignoreCase = true) &&
+      it.contains("incompatible with dsh", ignoreCase = true))
+}
+
+/** Survives Activity recreation only. No Activity, clipboard text or log content is retained. */
+internal class SafeModePreparation : androidx.lifecycle.ViewModel() {
+  var pending: java.util.concurrent.CompletableFuture<Boolean>? = null
 }

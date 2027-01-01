@@ -1,27 +1,37 @@
 // build-snapshot-013.mjs — 0.13.0 运行时快照构建器（主机侧，双 ABI；PRD F1.1/M3.1）
 //
 // 输入：base-usr-<abi>.tar.xz（设备基座：0.12.5-fx-1 完整运行时 = 引擎 0.1.1-rc.2 + 原生模块 + 既有工具）
-// 流程：① 基座解压（WSL，保 symlink）② 预装工具集（Termux 源 binary-<abi>，镜像回退链：清华 Tuna → 官方）
-//        依赖闭包 BFS，.deb 下载 + SHA256 校验 + 提取 ③ dpkg 数据库初始化（status=安装清单）
+// 流程：① 基座解压（WSL，保 symlink）② 预装工具集（Termux 源 binary-<abi>，优先使用索引来源）
+//        限并发下载，按本轮索引核验全部 .deb 后依 BFS 顺序提取 ③ dpkg 数据库初始化（status=安装清单）
 //        ④ shebang/RUNPATH 重写（com.termux → com.dsharnessmobile.shell，termux-elf-cleaner）
 //        ⑤ 三缺陷固化：tar 包装（调用侧剔除遗留变量）/git safe.directory+模板目录/rg 平台包补齐
 //        ⑥ 归档 snapshot-<abi>.tar.xz（usr + home/.dsh + home/.gitconfig）
 // 输出：.deploy-tmp/snapshot-013/<abi>/snapshot.tar.xz（插件注入与装配由 inject-snapshot.py 在归档后执行）
 //
 // 用法：node scripts/build-snapshot-013.mjs <arm64|x86_64>   （基座缺省 .deploy-tmp/{arm64,x64}-base/base-usr.tar.xz）
+import './lib/apk-node-runtime.cjs'
 import { execSync, spawnSync } from 'node:child_process'
 import { mkdirSync, existsSync, writeFileSync, readFileSync, readdirSync, rmSync, statSync, renameSync, copyFileSync, lstatSync, readlinkSync, symlinkSync } from 'node:fs'
 import { join, dirname, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createHash } from 'node:crypto'
-import { wslPath, sh as wsl, XZ_THREADS } from './lib/shell.mjs'
+import { patchPnpmPreviousGraph } from './patches/data/plugin-pnpm-platform.mjs'
+import { wslPath, sh as wsl, shStatus, XZ_THREADS, wslNodeCommand } from './lib/shell.mjs'
 import { sanitizeSymlinks } from './lib/symlink-sanitize.mjs'
+import { overlayForAbi } from './lib/overlay-abi.mjs'
+import { assertOverlayDigest } from './lib/overlay-integrity.mjs'
+import { overlayCacheHit, overlayCacheStore } from './lib/overlay-cache.mjs'
+import { checkOverlay } from './source-build/check-build-pin.mjs'
+import { checkBaseInputs, checkStagedNode } from './build-snapshot-inputs.mjs'
+import { prepareTermuxRepository } from './lib/termux-packages.mjs'
 import { relocateGitShellPath } from './lib/git-shell-path.mjs'
-
+import { stageOverrideError, stageRemovalCommand } from './lib/snapshot-stage.mjs'
+import { installAndroidSessionFlock } from './source-build/install-android-session-flock.mjs'
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
 const ABI = process.argv[2] ?? 'arm64'
 if (!['arm64', 'x86_64'].includes(ABI)) { console.error('用法: node build-snapshot-013.mjs <arm64|x86_64>'); process.exit(1) }
-
+const previewCua = (await import('./source-build/preview-cua-stage.mjs')).previewCuaStage(ROOT, ABI)
+const code95Cua = (process.env.DSH_RC2_CUA_LOCAL === 'true' || process.env.DSH_RC2_CUA95 === 'true') && (await import('./source-build/harness-candidate.mjs')).localCuaStage(ROOT, ABI)
 // ── 0. Windows 宿主自动转入 WSL 内执行（0.13.5 W5）────────────────────────
 // 依据（2026-09-10 实测）：同一 125 MB 基座解压在 ext4 是 3.5 s、在 9p(/mnt/d) 是 86.8 s
 // （CPU 时间相同，差 25 倍）；而 Windows 经 \\wsl.localhost 访问 ext4 的小文件 I/O 反而比
@@ -30,30 +40,24 @@ if (!['arm64', 'x86_64'].includes(ABI)) { console.error('用法: node build-snap
 // 只有最终 tar.xz 写回 D:。故 Windows 上直接把自己重新执行进 WSL。
 // DSH_NO_WSL_REEXEC=1 跳过（调试/无 WSL 环境回退到旧的 D: 工作区）。
 if (process.platform === 'win32' && process.env.DSH_NO_WSL_REEXEC !== '1') {
-  const forwarded = ['DSH_SNAPSHOT_STAGE', 'SOURCE_DATE_EPOCH', 'DSH_INJECT_PRESET']
-    .filter((key) => process.env[key])
-    .map((key) => `${key}=${JSON.stringify(process.env[key])}`)
-    .join(' ')
-  const inner = `cd ${wslPath(ROOT)} && node scripts/build-snapshot-013.mjs ${ABI}`
-  const command = forwarded ? `${forwarded} ${inner}` : inner
-  log0(`Windows 宿主 → 转入 WSL 内执行（工作区落 ext4）：${inner}`)
-  try {
-    execSync(`wsl.exe -e bash -lc ${JSON.stringify(command)}`, { stdio: 'inherit' })
-    process.exit(0)
-  } catch (error) {
-    process.exit(typeof error.status === 'number' ? error.status : 1)
-  }
+  const forwarded = Object.fromEntries(['DSH_SNAPSHOT_STAGE', 'SOURCE_DATE_EPOCH', 'DSH_INJECT_PRESET', 'DSH_ANDROID_SESSION_FLOCK', 'DSH_RC2_CUA_LOCAL', 'DSH_CANDIDATE_VERSION']
+    .filter((key) => process.env[key]).map((key) => [key, process.env[key]]))
+  const command = wslNodeCommand(wslPath(ROOT), 'scripts/build-snapshot-013.mjs', [ABI], forwarded)
+  log0('Windows 宿主 → 转入 WSL 内执行（工作区落 ext4）')
+  const child = spawnSync('wsl.exe', ['-e', 'bash', '-lc', command], { stdio: 'inherit' })
+  if (child.error) console.error(child.error.message)
+  process.exit(child.status ?? 1)
 }
 function log0(msg) { console.log(`[build-013/${ABI}] ${msg}`) }
 
 /** Python 命令名：Windows 用 python，Linux/WSL 用 python3（0.13.5 W5 起构建在 WSL 内跑）。 */
 const PYTHON = process.platform === 'win32' ? 'python' : 'python3'
 
-// ── 数据模块（Phase 2b 外置：scripts/snapshot-config/，双仓同版——雷点 10）──
-// 清单/模板与编排逻辑分离：预装包、镜像链、剥离清单、瘦身清单、seed 模板、apt.conf、
-// install-clang.sh 均在本目录维护；编排器只读数据 + 走流程。@@PREFIX@@ 为模板占位
-// （构建期替换为设备端前缀，本地 stage 路径不可烧入）。
-import { checkShippedProfileManifests } from './lib/profile-seed.mjs'
+// ── 数据模块：scripts/snapshot-config/ ──
+// 本目录维护预装包、镜像、裁剪清单和配置模板。构建期把 @@PREFIX@@ 替换为设备端前缀，
+// 不得写入本地 stage 路径。
+import { checkShippedProfileManifests, pruneHoistedDuplicates, pruneRetiredWebSeed } from './lib/profile-seed.mjs'
+import { pruneReviewedPackages } from './lib/snapshot-slim.mjs'
 const CFG_DIR = join(ROOT, 'scripts', 'snapshot-config')
 const readCfg = (f) => readFileSync(join(CFG_DIR, f), 'utf8')
 const PREINSTALL = JSON.parse(readCfg('preinstall.json'))
@@ -88,10 +92,10 @@ const STAGE_DEFAULT_LINUX = `${process.env.HOME ?? '/root'}/.dsh-stage/${ABI}`
 const STAGE = (() => {
   const override = process.env.DSH_SNAPSHOT_STAGE
   if (override) {
-    if (!override.startsWith('/')) {
-      console.error('DSH_SNAPSHOT_STAGE 必须是 Linux 绝对路径（例如 /root/.dsh-stage/x86_64）')
-      process.exit(2)
-    }
+    // issue #1602：旧校验只有 startsWith('/')，/root 与 $(...) 都能通过，最终交给 rm -rf；
+    // 地板与引号两道判据见 scripts/lib/snapshot-stage.mjs（同一份实现，测试直接跑它）。
+    const bad = stageOverrideError(override)
+    if (bad !== null) { console.error(bad); process.exit(2) }
     return override
   }
   if (IN_WSL) return STAGE_DEFAULT_LINUX
@@ -105,11 +109,10 @@ const RGPKG = `@vscode/ripgrep-android-${ABI === 'arm64' ? 'arm64' : 'x64'}`
 function log(msg) { console.log(`[build-013/${ABI}] ${msg}`) }
 
 // ── 0. 基座 ────────────────────────────────────────────────────────────
-const baseTar = join(BASE_DIR, 'base-usr.tar.xz')
-if (!existsSync(baseTar)) { console.error(`基座缺失: ${baseTar}`); process.exit(1) }
+const { baseTar, baseDsh, sourceOverlay } = await checkBaseInputs({ root: ROOT, abi: ABI, baseDir: BASE_DIR })
 if (existsSync(STAGE)) {
   // Windows rmSync 可被 WSL 侧句柄/9p 语义挡住；清场一律走 WSL（Linux 侧删除）。
-  try { wsl(`rm -rf "${wslPath(STAGE)}"`) } catch { rmSync(STAGE, { recursive: true, force: true }) }
+  try { wsl(stageRemovalCommand(wslPath(STAGE))) } catch { rmSync(STAGE, { recursive: true, force: true }) }
 }
 mkdirSync(join(STAGE, 'root'), { recursive: true })
 // WSL 解压保 symlink（Windows bsdtar 需特权）
@@ -118,12 +121,14 @@ mkdirSync(join(STAGE, 'root'), { recursive: true })
 // **并发上限 8（0.14.1 用户拍板，系统级约束）**：此处原为 `-dT0`（吃满 16 逻辑核），会把开发机
 // 撑满 → 同时运行的 MuMu 模拟器卡顿/系统不稳；「模拟器优先」是铁律 2。统一用 shell.mjs 的 XZ_THREADS。
 log('解压基座（WSL）…')
-wsl(`set -o pipefail; mkdir -p "${wslPath(join(STAGE, 'root'))}" && xz -dT${XZ_THREADS} -c "${wslPath(baseTar)}" | tar -x -C "${wslPath(join(STAGE, 'root'))}" && du -sh ${wslPath(join(STAGE, 'root', 'usr'))} | cut -f1`)
-// home/.dsh 配置层在独立基座包（架构无关），一并合并
-const baseDsh = join(BASE_DIR, 'base-dsh.tar.xz')
-if (existsSync(baseDsh)) {
-  wsl(`set -o pipefail; xz -dT${XZ_THREADS} -c "${wslPath(baseDsh)}" | tar -x -C "${wslPath(join(STAGE, 'root'))}"`)
+wsl(`mkdir -p "${wslPath(join(STAGE, 'root'))}" && xz -dT${XZ_THREADS} -c "${wslPath(baseTar)}" | tar -x -C "${wslPath(join(STAGE, 'root'))}" && du -sh ${wslPath(join(STAGE, 'root', 'usr'))} | cut -f1`)
+// 源码基座内含出厂配置，其余渠道必须合并匹配的独立配置层。
+if (baseDsh) {
+  wsl(`xz -dT${XZ_THREADS} -c "${wslPath(baseDsh)}" | tar -x -C "${wslPath(join(STAGE, 'root'))}"`)
   log('合并 base-dsh（home/.dsh 配置层）')
+  const pruned = pruneRetiredWebSeed(join(STAGE, 'root'), baseDsh, SLIM.retiredWebSeed)
+  if (pruned === null) throw new Error('base-dsh 摘要与审计输入不同')
+  log(`Web 出厂退役包裁剪：${pruned} 个路径`)
 }
 // 🔒 机密剥离（安全审计 C1，2026-08-23）：base-dsh 是从运行中设备提取的配置层，
 // 可能携带运行期真实凭据/会话/用户数据。分发快照只应含配置与依赖（等价 make-snapshot.sh 67-73 的剥离面）：
@@ -137,11 +142,26 @@ for (const leaf of STRIP.secretLeaves) {
   const p = join(DH, leaf)
   if (existsSync(p)) { rmSync(p, { force: true }); log(`strip secret: ${leaf}`) }
 }
-// seed 非机密 settings.yaml 模板（Q14；零机密：deepseek 官方段骨架，key 由壳私有文件注入）
-// 模板内容外置 snapshot-config/seed-settings.yaml（verbatim 写入）
+// Factory archives always replace device-derived YAML, even if that device already imported it.
+// Runtime upgrades suppress this seed from the stage when the LIVE installation has an import marker.
+const seedSettingsBody = SEED_SETTINGS.split(/\r?\n/).map((line) => line.replace(/#.*$/, '').trimEnd())
+  .filter((line) => line.trim()).join('\n')
+if (seedSettingsBody !== 'llm-deepseek: {}\nllm-pi-ai:\n  providers: {}') {
+  throw new Error('Factory settings seed must contain only the reviewed empty provider skeleton')
+}
 const seedSettingsPath = join(DH, 'settings.yaml')
-writeFileSync(seedSettingsPath, SEED_SETTINGS)
-log(`settings.yaml seed template written (zero-secret): ${seedSettingsPath}`)
+try {
+  if (!lstatSync(DH).isDirectory()) throw new Error('Factory DSH home must be a real directory')
+} catch (error) {
+  if (error.code !== 'ENOENT') throw error
+}
+// Remove the extracted entry itself before writing: never follow a base-device settings symlink.
+for (const leaf of ['settings.yaml', 'settings.yaml.imported']) {
+  rmSync(join(DH, leaf), { recursive: true, force: true })
+}
+mkdirSync(DH, { recursive: true })
+writeFileSync(seedSettingsPath, seedSettingsBody + '\n', { flag: 'wx', mode: 0o600 })
+log(`settings.yaml factory seed written (empty providers): ${seedSettingsPath}`)
 // 出厂 profile 清单体检（0.14.2 起）：剥掉上游已不读的死键并断言 bundles 非空。历史上的
 // 性能 A1 seed（dsh.profile.patchReload=startup，实测冷启动 24.9s -> 16.6s）随 0.1.7-rc.1 失效：
 // 上游删掉了整个 patchReload 机制，reload 链改为常驻但空转的 dsh-client-hmr 一行 ⇒ 启动收益由
@@ -167,7 +187,7 @@ for (const dir of STRIP.runtimeDirs) {
 // （基座里命中的条目必须在输出里消失）——防「清单键名/前缀漂移导致剥离静默 no-op」而无人知。
 {
   const stripArgs = [join(ROOT, 'scripts', 'check-strip-noop.mjs'), '--stage', join(STAGE, 'root')]
-  if (existsSync(baseDsh)) stripArgs.push('--base', baseDsh)
+  if (baseDsh) stripArgs.push('--base', baseDsh)
   const r = spawnSync(process.execPath, stripArgs, { cwd: ROOT, encoding: 'utf8' })
   if (r.stdout) process.stdout.write(r.stdout)
   if (r.stderr) process.stderr.write(r.stderr)
@@ -188,11 +208,12 @@ const U = join(STAGE, 'root', 'usr')
 //   pins        = @earendil-works/pi-ai 精确 pin（P2 目录漂移防护，升级须跑 pi-catalog-diff）
 //   keepUnpublished = 未重发布包（树内保留旧版原样）
 // tgz 经 npm 镜像链拉取 + sha512 校验，缓存 .deploy-tmp/engine-overlay/（幂等）。
-// ⚠️ 双份构建脚本（协调仓 + apk 仓云端副本）必须同改，禁止单边演进（AGENTS.md 雷点 10）。
 /* 0.14.2 rc.2 追版实修：此处原为硬编码 '0.1.2-rc.1'——追版三次都没人改，构建日志里永远打印
  * 一个与本次构建无关的版本号（rc.2 构建时日志仍写 0.1.2-rc.1），排查时会把归因带错。
  * 版本号一律取登记表，不写死。 */
-const OVERLAY = JSON.parse(readCfg('engine-overlay.json'))
+const inventory = sourceOverlay ?? JSON.parse(readCfg('engine-overlay.json'))
+if (!sourceOverlay) checkOverlay(inventory, ABI)
+const OVERLAY = overlayForAbi(inventory, ABI)
 log('引擎 overlay：' + OVERLAY.engineVersion + ' 逐包覆盖…')
 const ENGINE_ROOT_STAGE = join(STAGE, 'root', 'usr/lib/node_modules/@deepseek-ai/dsh')
 const ENGINE_NM_STAGE = join(ENGINE_ROOT_STAGE, 'node_modules')
@@ -201,7 +222,9 @@ const OVERLAY_MIRRORS = PREINSTALL.npmMirrors
 let overlayOk = 0
 const overlayTgz = async (name, version) => {
   const dest = join(OVERLAY_CACHE, `${name.replace('@', '').replace('/', '-')}-${version}.tgz`)
-  if (existsSync(dest)) return dest
+  // issue #1414：命中也要校验（sidecar 摘要）；残档/无摘要的旧缓存会被清掉并重下。
+  const cached = overlayCacheHit(dest)
+  if (cached !== null) return cached
   mkdirSync(OVERLAY_CACHE, { recursive: true })
   let meta = null
   for (const m of OVERLAY_MIRRORS) {
@@ -215,11 +238,11 @@ const overlayTgz = async (name, version) => {
   const dist = meta?.versions?.[version]?.dist
   if (!dist) throw new Error(`overlay 元数据不可得: ${name}@${version}`)
   const buf = Buffer.from(await (await fetch(dist.tarball, { signal: AbortSignal.timeout(300000) })).arrayBuffer())
-  if (dist.sha512 && createHash('sha512').update(buf).digest('base64') !== dist.sha512) {
-    throw new Error(`overlay sha512 不匹配: ${name}@${version}`)
-  }
-  writeFileSync(dest, buf)
-  return dest
+  // issue #1415：旧写法 `if (dist.sha512 && …)` 在镜像不返回 sha512 时静默放行远端字节。
+  // 判据收口在 lib/overlay-integrity.mjs（缺摘要即拒，integrity=sha512-… 也能比）。
+  assertOverlayDigest(dist, buf, `${name}@${version}`)
+  // issue #1414：临时文件 + rename 原子落盘，并写 sidecar 供下次命中校验。
+  return overlayCacheStore(dest, buf)
 }
 // 树内路径：scoped 包落在 node_modules/<scope>/<name>（基座实证 @deepseek-ai 域有嵌套 scope 目录）
 const overlayPkgDir = (name, base = ENGINE_NM_STAGE) => {
@@ -290,29 +313,46 @@ for (const entry of OVERLAY.keepUnpublished ?? []) {
 // build-apk-013.ps1（vendor 目录），两处 scope 互不越界。
 // 0.13.5 起复查改为**登记表驱动**：每个 engine 补丁的 marker 都必须在其 target 文件内
 // （防「exit 0 但补丁缺席」的半成品，也防新增补丁被漏检）。
-// ⚠️ 双份构建脚本必须同改（雷点 10）。
+// 本仓维护此构建器，本地和云端共用。
 {
   const stageRoot = join(STAGE, 'root')
   const registry = JSON.parse(readFileSync(join(ROOT, 'scripts', 'patches', 'registry.json'), 'utf8'))
   const enginePatches = registry.patches.filter((p) => p.scope === 'engine')
   log(`施加引擎树补丁（${enginePatches.map((p) => p.id).join(', ')}，apply-patches --scope engine）…`)
+  // Capture unmodified cache bytes for external regression inputs; this does not execute tests.
+  //
+  // 来源链必须给「摘除前的完整 overlay」：探针的包归属表（owners）是从 overlay 的
+  // packages/vendorTop/pins/nested 建的，而来源链的保护性删除会把**全部** @deepseek-ai/*
+  // 从 packages 摘掉（它们改由源码构建的 deploy 树注入）⇒ 用被摘过的 overlay 调用探针，
+  // 每一条第一方补丁目标都认不出归属（实测 16 条全中，只有第三方目标能活）。
+  // 上游在 build-apk-source.yml:705-707 的失败诊断段已写明正确口径——注释原文
+  // "The full pre-omission overlay is required"，并显式带上 --overlay 与 --source-manifest；
+  // 但快照步内这一处漏了这两个参数，故来源链自该调用引入起必然判红（0.2.0-rc.2 前该调用不存在）。
+  // 摘除前副本在场即说明是来源链，按同一条口径补上；普通链没有该文件，行为逐字节不变。
+  const captureScript = join(ROOT, 'scripts', 'probe-engine-anchors.mjs')
+  const fullOverlay = join(ROOT, '.deploy-tmp', 'source-build', 'engine-overlay.original.json')
+  const captureArgs = ['--fixtures', '--capture-only']
+  if (existsSync(fullOverlay)) captureArgs.push('--overlay', `"${fullOverlay}"`)
+  const sourceManifestFile = join(ROOT, '.deploy-tmp', 'engine-overlay', 'source-build-manifest.json')
+  if (existsSync(sourceManifestFile)) captureArgs.push('--source-manifest', `"${sourceManifestFile}"`)
+  const captured = execSync(`node "${captureScript}" ${captureArgs.join(' ')}`, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+  process.stdout.write(captured)
   const script = join(ROOT, 'scripts', 'patches', 'apply-patches.mjs')
   const out = execSync(`node "${script}" "${stageRoot}" --apply --scope engine`, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
   process.stdout.write(out)
-  // 施加后复查（防 exit 0 但补丁缺席的半成品）
-  for (const patch of enginePatches) {
-    const marker = String(patch.marker ?? '').replace(/（.*$/, '').trim()
-    const target = join(stageRoot, patch.target)
-    if (marker.length === 0) {
-      console.error(`[引擎树补丁断言失败] ${patch.id} 登记表缺 marker——无法验证`)
-      process.exit(1)
-    }
-    if (!existsSync(target) || !readFileSync(target, 'utf8').includes(marker)) {
-      console.error(`[引擎树补丁断言失败] ${patch.id} marker「${marker}」不在场（${patch.target}）——快照不可发布`)
-      process.exit(1)
-    }
+  // 施加后复查（防 exit 0 但补丁缺席的半成品；包含精确多文件 verifier）
+  const checked = execSync(`node "${script}" "${stageRoot}" --check --scope engine`, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+  process.stdout.write(checked)
+  if (process.env.DSH_RC2_CUA92 === 'true' || process.env.DSH_RC2_CUA93 === 'true' || code95Cua || previewCua) {
+    const { patchManagedAgentLoop } = await import('../plugins/dsh-android-phone-control/cua-rc2/stage.mjs')
+    patchManagedAgentLoop(stageRoot)
+    log('managed Android CUA pre-capture lifecycle seam verified')
   }
-  log(`引擎树补丁就位（${enginePatches.length} 项 marker 在场）`)
+  if (process.env.DSH_ANDROID_SESSION_FLOCK === '1') {
+    installAndroidSessionFlock(stageRoot)
+    log('Android 会话原生写锁加载器就位')
+  }
+  log(`引擎树补丁就位（${enginePatches.length} 项，包含全部 companion 文件与精确上游 verifier）`)
   // 行为回归（0.13.7）：G1/G2 这类补丁光有 marker 不足以证明「改完还能跑」——marker 只证文本被替换。
   // 两个测试直接驱动刚打过补丁的产物（不联网、不花额度），缺目标文件时自行 skip（裸 clone 正常）。
   for (const [label, script, flag, target] of [
@@ -356,10 +396,10 @@ for (const entry of OVERLAY.keepUnpublished ?? []) {
   log('引擎树补丁行为回归 external-draft-conversation-seam-J1: PASS')
 }
 
-// ── 0f-1b. 浏览器语法下限降级（0.14.1 块C）：把已下载的 dist 与全部 client.js 降到 chrome87 ──
-// 真因（产物级实证，详档 docs/0.14.1-preview-LEGACY-AND-PERF.md §1.2）：上游 dsh-web-frontend 的
-// 入口 chunk 含 ES2022 类静态块 static{}（Chromium 94+ 才有），WebView <94 解析期抛 SyntaxError →
-// 整个入口模块一行不执行 → 纯白、无报错、引擎健康。自 0.13.3 起每个发布版本都有。
+// ── 0f-1b. 浏览器语法下限降级：dist 和 client.js 与最终注入共用一个目标 ──
+import { BROWSER_TARGET } from './lib/browser-syntax-target.mjs'
+// 上游 dsh-web-frontend 入口含 ES2022 类静态块时，WebView <94 会在解析时抛错，导致引擎健康但界面空白。
+// 产物级复现见 docs/0.14.1-preview-LEGACY-AND-PERF.md §1.2。
 // 为什么在构建链而不是改上游 target：我们**从不构建上游前端**，dsh-web-frontend/dist 是从 npm 下载的
 // tarball（engine-overlay.json:287 / overlayTgz:196-217），vite.config.ts 根本不在快照里。上游 3 个
 // dist 产物 + 上游各包自带 client.js 的构建配置都不在我们手里 → 唯一合法落点就是构建期对已下载产物降级。
@@ -369,13 +409,13 @@ for (const entry of OVERLAY.keepUnpublished ?? []) {
 // 见 scripts/patches/README.md 的撤销段）。本步现在只剩**降级**一件事，不存在与预计算的顺序耦合；
 // 留此更正只为防止后人照旧注释去恢复一个已被实测证伪的预计算面。
 // 覆盖范围与门禁 check-browser-syntax-floor --scan **同一清单**（防口径分裂），由同一实现执行：
-//   任一 `dsh-web-frontend/dist/**/*.js`（上游前端 dist，全部）+ 任一 `lib/client.js`（含引擎树内
+//   任一 `dsh-web-frontend/dist/**/*.js` + `lib/client.js` 及其浏览器分片（含引擎树内
 //   上游包与 home/.dsh/profiles/** 下的 profile 级副本）。清单规则只此一处（门禁脚本内）。
 // 降级原语由门禁脚本自带（--degrade）：单一实现，避免构建链与门禁各写一份口径。
-// ⚠️ 双份构建脚本必须同改（雷点 10）。
+// 本仓维护此构建器，本地和云端共用。
 {
   // 覆盖口径必须与门禁 check-browser-syntax-floor **逐字相同**（防两处各写一份清单而分裂）：
-  // 门禁的清单规则是「dsh-web-frontend/dist/**/*.js + 任一 lib/client.js」，故这里直接把 **stage 根**
+  // 门禁的清单规则是「前端 dist + lib/client.js + 浏览器分片」，故这里直接把 **stage 根**
   // 交给同一实现去遍历（它只收集命中该规则的文件，非浏览器面 .js 不会被读/改）。
   // 实测（built x86_64 快照）：88 个浏览器面文件里 57 个在引擎树、13 个在 home/.dsh、
   // 1 个在 usr/lib/node_modules/npm/node_modules/proggy —— 只传前两棵树会漏掉最后 1 个，
@@ -394,9 +434,12 @@ for (const entry of OVERLAY.keepUnpublished ?? []) {
   if (r.stdout) process.stdout.write(r.stdout)
   if (r.stderr) process.stderr.write(r.stderr)
   if (r.status !== 0) {
-    console.error('[语法下限降级失败] chrome87 降级未成功（exit ' + r.status + '）——快照不可发布')
+    console.error(`[语法下限降级失败] ${BROWSER_TARGET} 降级未成功（exit ${r.status}）——快照不可发布`)
     process.exit(1)
   }
+  // 契约字段：`files=` 清单条数、`changed=` 真正被改写的条数。
+  // 降级门自己会追加 `lowered=` / `skipped=`（skipped = 两臂输出相同、无需改写），本处不依赖它们；
+  // 但改这两个字段的名字会打断这里，所以它们属于跨脚本契约，改名必须先改本处。
   const m = /files=(\d+) changed=(\d+)/.exec(r.stdout ?? '')
   if (!m) {
     console.error('[语法下限降级失败] 无法从 --degrade 输出解析文件数（files=/changed= 缺席）')
@@ -419,96 +462,17 @@ for (const entry of OVERLAY.keepUnpublished ?? []) {
     console.error('[语法下限降级失败] 降级后复扫未全绿（exit ' + scan.status + '）——快照不可发布')
     process.exit(1)
   }
-  log(`浏览器语法下限降级就位（chrome87；扫描 ${scannedFiles} 个浏览器面文件，改写 ${degradedFiles} 个，降级后复扫全绿）`)
+  log(`浏览器语法下限降级就位（${BROWSER_TARGET}，扫描 ${scannedFiles} 个浏览器面文件，改写 ${degradedFiles} 个，降级后复扫全绿）`)
 }
 
-// ── 0g. 能力发现目录快照（0.13.5 W3）：从 stage 引擎树生成 dsh-model-capability 的厂商目录索引 ──
-// 数据必须与本次构建的引擎树同源（精确模型 id → thinkingLevelMap/input/compat），
-// 生成物落在插件 lib/（随注入进快照），因此必须在注入步骤之前完成；引擎升级后自动跟随。
-{
-  const pluginDir = join(ROOT, 'plugins', 'dsh-model-capability')
-  if (existsSync(join(pluginDir, 'package.json'))) {
-    const generator = join(ROOT, 'scripts', 'gen-model-catalog.mjs')
-    const outFile = join(pluginDir, 'lib', 'catalog-snapshot.json')
-    execSync(`node "${generator}" --engine-root "${join(STAGE, 'root')}" --out "${outFile}"`, { encoding: 'utf8', stdio: 'inherit' })
-    log('能力目录快照已生成（plugins/dsh-model-capability/lib/catalog-snapshot.json）')
-  }
-}
 
-// ── 1. Termux 索引（镜像回退链 + 404/超时快速失败）──
-async function fetchMirror(path, timeoutMs = 20000) {
-  let lastErr
-  for (const m of MIRRORS) {
-    try {
-      const r = await fetch(m + path, { signal: AbortSignal.timeout(timeoutMs) })
-      if (!r.ok) throw new Error('HTTP ' + r.status)
-      return { mirror: m, buf: Buffer.from(await r.arrayBuffer()) }
-    } catch (e) {
-      lastErr = `${m}: ${e.name === 'AbortError' ? 'timeout' : e.message}`
-      console.warn(`  降级: ${lastErr}`)
-    }
-  }
-  throw new Error('全部镜像失败: ' + lastErr)
-}
-
-log('解析 Termux 索引（binary-' + TERMUX_PKG + '）…')
-const gz = await fetchMirror(`/dists/stable/main/binary-${TERMUX_PKG}/Packages.gz`)
-const { gunzipSync } = await import('node:zlib') // 动态加载避免顶层依赖
-writeFileSync(INDEX_BODY, gunzipSync(gz.buf))
-const indexText = readFileSync(INDEX_BODY, 'utf8')
-
-const pkgs = new Map()
-// 包名 → 索引里的**原始块**（逐字保留，供 dpkg/available 使用）
-const rawBlocks = new Map()
-for (const block of indexText.split('\n\n')) {
-  const name = block.match(/^Package: (.+)$/m)?.[1]
-  if (!name) continue
-  rawBlocks.set(name, block)
-  const get = (k) => block.match(new RegExp(`^${k}: (.+)$`, 'm'))?.[1]?.trim() ?? ''
-  pkgs.set(name, {
-    version: get('Version'),
-    depends: get('Depends').split(',').map((s) => s.trim().split(' ')[0]).filter((s) => s && !s.includes('|') ? s : '').filter(Boolean),
-    filename: get('Filename'),
-    sha256: get('SHA256').toLowerCase(),
-    size: Number(get('Size') || 0),
-    arch: get('Architecture'),
-    maintainer: get('Maintainer'),
-    description: get('Description'),
-  })
-}
-log('索引包数: ' + pkgs.size)
-
-// ── 2. 依赖闭包（预装清单 → BFS）──
-const needed = new Set()
-const queue = [...TARGETS]
-while (queue.length) {
-  const n = queue.shift()
-  if (needed.has(n)) continue
-  const p = pkgs.get(n)
-  if (!p) { console.warn(`  (索引缺失: ${n})`); continue }
-  needed.add(n)
-  for (const d of p.depends) if (!needed.has(d) && pkgs.has(d)) queue.push(d)
-}
-log(`依赖闭包: ${needed.size} 包（${[...needed].filter((n) => TARGETS.includes(n)).sort().join(' ')}）`)
-
-// ── 3. 下载 .deb + SHA256 校验（幂等缓存）──
-mkdirSync(DEBPOOL, { recursive: true })
-let ok = 0
-for (const n of needed) {
-  const p = pkgs.get(n)
-  if (!p.filename) continue
-  const file = join(DEBPOOL, n + '.deb')
-  if (existsSync(file) && statSync(file).size === p.size) { ok++; continue }
-  try {
-    const r = await fetchMirror('/' + p.filename, 60000)
-    if (p.sha256 && createHash('sha256').update(r.buf).digest('hex') !== p.sha256) { console.warn(`  SHA256 不匹配: ${n}（重下将被拒绝，跳过）`); continue }
-    writeFileSync(file, r.buf)
-    ok++
-  } catch (e) {
-    console.warn(`  下载失败 ${n}: ${e.message}`)
-  }
-}
-log(`下载就绪: ${ok}/${needed.size}`)
+// ── 1–3. 单轮索引、BFS 依赖闭包、校验缓存与下载。整套通过后才提取。──
+mkdirSync(OUT_DIR, { recursive: true })
+const { indexText, verifiedDebs, status: dpkgStatus, available: dpkgAvailable } = await prepareTermuxRepository({
+  directory: DEBPOOL, arch: TERMUX_PKG, mirrors: MIRRORS, targets: TARGETS, log,
+})
+writeFileSync(INDEX_BODY, indexText)
+log('下载就绪: ' + verifiedDebs.size + ' 包')
 
 // ── 4. 提取 .deb → usr（.deb 为 ar 归档：WSL dpkg-deb --fsys-tarfile 输出 data.tar 流，
 //     直接 --strip-components=6（Termux deb 内部 data/data/com.termux/files/usr/…）──
@@ -517,9 +481,7 @@ log(`下载就绪: ${ok}/${needed.size}`)
 log('提取预装包…')
 let extracted = 0
 const ALTLINK_RE = /--install\s+"([^"]+)"\s+\S+\s+"([^"]+)"/g
-for (const n of needed) {
-  const file = join(DEBPOOL, n + '.deb')
-  if (!existsSync(file)) continue
+for (const [n, file] of verifiedDebs) {
   try {
     const u = wslPath(U)
     wsl(`cd "${wslPath(dirname(file))}" && dpkg-deb --fsys-tarfile "${wslPath(file)}" | tar -xf - --strip-components=6 -C "${u}"`)
@@ -552,7 +514,7 @@ for (const n of needed) {
       // postinst 处理失败不阻断（链接可能由其它包提供）
     }
   } catch (e) {
-    console.warn(`  提取失败 ${n}: ${e.message.split('\n')[0]}`)
+    throw new Error(`Failed to extract Termux package ${n}`, { cause: e })
   }
 }
 log(`已提取: ${extracted}`)
@@ -579,48 +541,155 @@ try {
 
 // ── 5. dpkg 数据库初始化（PRD F1.1：包清单非空、pkg/apt/dpkg 可用）──
 log('初始化 dpkg 数据库…')
-const dpkgStatus = []
-for (const n of [...needed].sort()) {
-  const p = pkgs.get(n)
-  if (!p.version) continue
-  dpkgStatus.push(`Package: ${n}\nVersion: ${p.version}\nArchitecture: ${p.arch || TERMUX_PKG}\nMaintainer: ${p.maintainer || 'Termux'}\nDescription: ${p.description || ''}\nStatus: install ok installed\n`)
-}
 const dpkgDir = join(U, 'var/lib/dpkg')
 mkdirSync(join(dpkgDir, 'info'), { recursive: true })
 mkdirSync(join(dpkgDir, 'parts'), { recursive: true })
-writeFileSync(join(dpkgDir, 'status'), dpkgStatus.join('\n'))
-writeFileSync(join(dpkgDir, 'status-old'), dpkgStatus.join('\n'))
-// dpkg/available：由**整份活上游索引**改为「本链实际安装的那些包」（坑 210）。
-// 旧实现把 3000+ 条全倒进去，于是上游动一个与本链毫无关系的包（实测相隔 90 分钟两次构建，
-// 上游掉了 codon / ecl 两个包）快照哈希就变一次——而产物**不是逐字节可复现**这件事，
-// 会让「重跑比哈希」这个最廉价的完整性判据永远失效：恒亮的警报灯等于没有警报灯。
-// 本链真正需要的是「装了什么」，那由 needed 定义，与无关包的 churn 无关。
-// 按名排序：索引自身的块顺序不保证稳定，不排序等于把不确定性从「包集合」挪到「块顺序」；
-// status 也是 [...needed].sort()，两者口径一致。块逐字取自索引，不改写内容。
-const availableBlocks = [...needed].sort().map((n) => rawBlocks.get(n)).filter(Boolean)
-writeFileSync(join(dpkgDir, 'available'), availableBlocks.join('\n\n') + '\n')
-log('dpkg status: ' + dpkgStatus.length + ' 包，available: ' + availableBlocks.length + ' 包')
+// 坑 210：只写最终验证并成功提取的包，available 沿用同一索引的原始块。
+writeFileSync(join(dpkgDir, 'status'), dpkgStatus)
+writeFileSync(join(dpkgDir, 'status-old'), dpkgStatus)
+writeFileSync(join(dpkgDir, 'available'), dpkgAvailable)
+log('dpkg status/available: ' + verifiedDebs.size + ' 包')
 
 // ── 6. shebang 与 ELF RUNPATH 重写（com.termux → com.dsharnessmobile.shell）──
 log('重写 shebang/RUNPATH…')
-execSync(`${PYTHON} scripts/fix-shebang.py "${U}" ${NEW_PREFIX}`, { encoding: 'utf8', stdio: 'inherit' })
-// termux-elf-cleaner：清理 ELF 中残留 com.termux RUNPATH（幂等：已清理的无操作）
+// issue #1234：这里写进 shebang 的前缀**仍然是构建期的**，而且**无法**改成自定位——
+// shebang 是内核 execve 直接解析的绝对路径，没有 $0 可言，也没有任何 sh 语法可用。
+// 处置分两半（都不放宽判据）：
+//   ① 可执行 shim（tar / git / pnpm / npm / PTC dsh-node）**一律自定位**（见 7a/7d/7e/7c1），
+//      它们是多用户设备上真正会被 exec 的那批；
+//   ② 由本步改写 shebang 的**文本脚本**（node 包 bin 脚本等）保留构建期前缀，由壳侧
+//      **首次解压后的一次性重写**（app/src/main/java/.../SnapshotPrefixRewrite.kt）换成实机 usrDir。
+// 换句话说：构建期写死不是"修好了"，而是"有运行期补丁兜住"，且只在首次解压跑一次。
+// 第三参数输出「确实是文本脚本」的相对路径清单：壳侧首启重写据此只校验清单，
+// 不再遍历整棵树（慢文件系统上 4.2 万条目的 lstat 要十几分钟，见
+// docs/NATIVE-PREFIX-REWRITE-COST-2026-11-11.md）。
+//
+// 落点必须与壳侧读点逐字一致：SnapshotPrefixRewrite.SCRIPT_MANIFEST_REL =
+// ".dsh-shebang-scripts.txt"，相对的是 **归档树里的 usr**（即 <stage>/root/usr），
+// 因为解压后它就是 <files>/usr。此前写成 join(STAGE, 'shebang-scripts.txt')：
+// 文件既在归档之外（stage 根不进 tar），名字也不对，壳侧永远读不到 ⇒ 清单静默失效、
+// 回落全树遍历，收益为 0 而构建日志照样打印「清单已生成」。
+// 归档段的自检（见下）会在成员缺席时直接判红，防止同类问题再次静默通过。
+const SHEBANG_MANIFEST = join(U, '.dsh-shebang-scripts.txt')
+execSync(`${PYTHON} scripts/fix-shebang.py "${U}" ${NEW_PREFIX} "${SHEBANG_MANIFEST}"`, { encoding: 'utf8', stdio: 'inherit' })
+// termux-elf-cleaner：清理 ELF 中残留 com.termux RUNPATH。
+//
+// 【issue #1147】它是 **Android 目标**的 ELF，不是宿主 ELF：
+//   $ file usr/bin/termux-elf-cleaner
+//   ELF 64-bit LSB shared object, x86-64, ... interpreter /system/bin/linker64, stripped
+//   NEEDED: libc++_shared.so, libdl.so, libc.so     ← bionic，不是 glibc
+// CPU 架构与 WSL 相同（都是 x86-64），但**解释器是 Android 的 /system/bin/linker64**，
+// 宿主上没有它，内核无法加载该映像，bash 报
+//   "cannot execute: required file not found"
+// 并返回 **127**。所以这不是路径写错、也不是缺可执行位，是**平台不匹配**——
+// 在 Windows/WSL/macOS/Linux 构建机上它永远跑不起来。
+//
+// 判据（为什么跳过不改变产物，而不是「掩盖错误」）：
+//   实测基座 x64-base 的 usr/bin 有 361 个 ELF，**361 个**的 RUNPATH 都含
+//   /data/data/com.termux/files/usr/lib；而**已发布的 v0.14.10 官方快照**里 usr/bin
+//   有 393 个 ELF，**393 个仍是原样**（同样含 com.termux，不含的 0 个）。
+//   即：这一步在历史所有发布产物里**从未真正生效过**。#1121 之前它被 `| tail -3` 吞掉
+//   退出码（管道状态取末尾 tail=0），构建照样「成功」，产物带着原 RUNPATH 发布并正常使用
+//   ——设备侧靠 LD_LIBRARY_PATH 解析库。是 #1121 给 sh() 加 pipefail 后才暴露成硬失败。
+//   因此宿主上跳过它**不改变产物**：与历史发布件在这一项上逐项相同。
+//   也没有任何门禁断言 RUNPATH 必须干净（elf-check.mjs 只看 ELF 头 machine 字段）。
+//
+// 处置：用**平台探测**决定是否执行，而不是无条件跳过、也不是掩盖退出码。
+//   - 宿主有 Android linker（Termux/Android 上构建）→ 照旧真跑；跑失败即中止（不静默）。
+//   - 宿主没有 → 显式跳过并打印原因。
+// 真要清理 com.termux RUNPATH，正确做法是在宿主侧用 glibc 工具改写（如 patchelf），
+// 而不是在宿主上执行 Android 二进制；那是独立改动，见 #1147。
 const cleaner = join(U, 'bin', 'termux-elf-cleaner')
 if (existsSync(cleaner)) {
-  wsl(`cd "${wslPath(U)}" && chmod +x bin/termux-elf-cleaner && LD_LIBRARY_PATH=lib bin/termux-elf-cleaner bin/* 2>/dev/null | tail -3`)
+  const androidLinker = shStatus('test -x /system/bin/linker64')
+  if (androidLinker.status === 0) {
+    // 去掉原来的 `2>/dev/null | tail -3`：它把 stderr 现场和退出码都丢了。
+    const run = shStatus(`cd "${wslPath(U)}" && chmod +x bin/termux-elf-cleaner && LD_LIBRARY_PATH=lib bin/termux-elf-cleaner bin/*`)
+    if (run.status !== 0) {
+      console.error(`termux-elf-cleaner 执行失败（退出码 ${run.status}）：`)
+      console.error((run.stderr || run.stdout || '').trim().split('\n').slice(-20).join('\n'))
+      process.exit(1)
+    }
+    log('termux-elf-cleaner 已执行（宿主具备 Android linker）')
+  } else {
+    log('跳过 termux-elf-cleaner：宿主无 /system/bin/linker64，Android 目标 ELF 无法加载'
+      + '（issue #1147；历史发布件同样是原样 RUNPATH，本步骤不改变产物）')
+  }
 }
 
 // ── 7. 三缺陷固化 ──────────────────────────────────────────────────────
 log('固化三缺陷（tar/git/ripgrep）…')
+
+/**
+ * 快照内可执行 shim 的**自定位前导**（issue #1234；tar / git / PTC node wrapper 共用）。
+ *
+ * 为什么不能烧 `NEW_PREFIX`：那是**构建期**的事实，不是运行期事实。Android 应用数据目录随用户变化
+ * （user 0 = /data/user/0/<pkg>，user 10 = /data/user/10/<pkg>），而 FUSE 跨用户隔离让 user 10 的
+ * 进程读不到 user 0 的那份安装 ⇒ shim 里的 `exec /data/user/0/...` 直接 `inaccessible or not found`
+ * （真机实测：pnpm 装插件全 exit 127）。故前缀一律在设备上由 `$0` 反推。
+ *
+ * 算法：`$0` 可能是裸命令名（PATH 命中）→ `command -v` 归一成路径；有 readlink 就解析软链
+ * （没有或解析失败都退化为原路径）；取上一级目录 = `usr`。此后 `$prefix` 就是本机的 usr 根。
+ *
+ * @param {string} label 写进注释行的用途说明（便于设备上 head -3 认出来）。
+ * @returns {string[]} 前导行（调用方追加自己的 exec 行）。
+ */
+const SELF_LOCATE_PREAMBLE = (label) => [
+  '#!/system/bin/sh',
+  '# dsh-mobile: ' + label + '（自定位：前缀由 $0 推导，不烧构建期设备路径 —— issue #1234）',
+  'self=$0',
+  'case "$self" in /*) ;; *) self=$(command -v "$self") ;; esac',
+  'if command -v readlink >/dev/null 2>&1; then',
+  '  resolved=$(readlink -f "$self" 2>/dev/null) || resolved=',
+  '  [ -n "$resolved" ] && self=$resolved',
+  'fi',
+  'prefix=$(cd "$(dirname "$self")/.." && pwd)',
+]
+// 自定位要素：门禁与写后自检都按这两条判「真的会自定位」，不是只看「没烧前缀」。
+const SELF_LOCATE_LINE = 'prefix=$(cd "$(dirname "$self")/.." && pwd)'
+// 写后自检判据（7a/7d/7c1/7e 尾部逐条断言）：
+//   ① shim 文本不得含构建期设备前缀字面量（/data/user/<n>/ 或旧 Termux 前缀）——多用户设备上必 127；
+//   ② 自定位行必须在场——只证明「没烧前缀」不够，还要证明「会自定位」。
+const SHIM_BUILTIN_PREFIX_RE = /\/data\/(user\/\d+|data\/com\.termux)\//
+
+/**
+ * 写完一个 shim 后立刻自检；不满足即拒绝出快照（不静默）。
+ *
+ * 为什么把这段抽出来：7e 里原本只对 pnpm/npm 做了这两条断言，tar/git/PTC 三个 shim 一个都没有——
+ * 这正是「同类缺陷只修了报障的那两个」的形态（issue #1234）。判据一份，四个 shim 都过它。
+ *
+ * @param {string} rel usr 树内相对路径（报告用）。
+ * @param {string} text shim 全文。
+ */
+const assertSelfLocatingShim = (rel, text) => {
+  const hit = SHIM_BUILTIN_PREFIX_RE.exec(text)
+  if (hit) {
+    console.error('  [shim 自检失败] usr/' + rel + ' 含构建期设备前缀字面量 ' + hit[0]
+      + '——多用户设备（/data/user/<n>）上 exec 必失败（exit 127）')
+    process.exit(1)
+  }
+  if (!text.includes(SELF_LOCATE_LINE)) {
+    console.error('  [shim 自检失败] usr/' + rel + ' 缺自定位行: ' + SELF_LOCATE_LINE)
+    process.exit(1)
+  }
+  log('  shim 自检通过: usr/' + rel + '（无构建期前缀字面量 + 自定位行在场）')
+}
+
 // 7a. tar 压缩冲突：调用侧局部剔除遗留变量（PRD：严禁全局剔除；包装脚本内部 unset）
-// 注意：包装脚本必须使用设备端路径（NEW_PREFIX），构建期本地 stage 路径不可烧入（实测泄漏）。
+// issue #1234：exec 目标原先烧 NEW_PREFIX（构建期设备路径），多用户设备上同样 exit 127；改自定位。
 const tarReal = join(U, 'bin', 'tar.real')
 if (existsSync(join(U, 'bin', 'tar'))) {
   rmSync(tarReal, { force: true })
   renameSync(join(U, 'bin', 'tar'), tarReal)
-  const wrapPath = `${NEW_PREFIX}/bin/tar.real`
-  writeFileSync(join(U, 'bin', 'tar'), `#!/system/bin/sh\n# dsh-mobile 0.13.0: GNU tar 压缩与执行拦截冲突修复（调用侧局部剔除，见 PRD F1.1）\nunset -v TERMUX_APP__LEGACY_DATA_DIR\nexec "${wrapPath}" "$@"\n`, { mode: 0o755 })
-  log('tar 包装就位（tar.real + 包装脚本，设备路径 ' + wrapPath + '）')
+  const tarShimText = [
+    ...SELF_LOCATE_PREAMBLE('GNU tar 压缩与执行拦截冲突修复（调用侧局部剔除，见 PRD F1.1）'),
+    'unset -v TERMUX_APP__LEGACY_DATA_DIR',
+    'exec "$prefix/bin/tar.real" "$@"',
+    '',
+  ].join('\n')
+  writeFileSync(join(U, 'bin', 'tar'), tarShimText, { mode: 0o755 })
+  assertSelfLocatingShim('bin/tar', tarShimText)
+  log('tar 包装就位（tar.real + 包装脚本，exec 目标运行期自定位）')
 }
 // 7b. git 属主与模板：home/.gitconfig + 模板目录（快照内 home/，基座已有模板 usr/share/git-core/templates）
 const homeDir = join(STAGE, 'root', 'home')
@@ -642,14 +711,21 @@ if (existsSync(cordisTpl)) {
   console.error('[cordis 模板缺失] scripts/profile-web.cordis.patch.yml 不存在——装配清单不完整，快照不可发布')
   process.exit(1)
 }
-// 7c. ripgrep 平台包：Termux 动态 rg 复制进 @vscode/ripgrep-android-<abi>/bin/rg + 最小包清单（require.resolve 路径机制）
+// 7c. ripgrep 平台包：保留 require.resolve 的入口，复用 Termux 的动态 rg。
 const rgBin = join(U, 'bin', 'rg')
 const platformDir = join(STAGE, 'root', npmDshRoot, RGPKG)
 if (existsSync(rgBin)) {
   mkdirSync(join(platformDir, 'bin'), { recursive: true })
-  copyFileSync(rgBin, join(platformDir, 'bin', 'rg'))
+  const platformBin = join(platformDir, 'bin', 'rg')
+  rmSync(platformBin, { force: true })
+  const rgTarget = relative(dirname(platformBin), rgBin).replaceAll('\\', '/')
+  if (process.platform === 'win32') {
+    wsl(`ln -s -- "${rgTarget}" "${wslPath(platformBin)}"`)
+  } else {
+    symlinkSync(rgTarget, platformBin)
+  }
   writeFileSync(join(platformDir, 'package.json'), JSON.stringify({ name: RGPKG, version: '1.18.0', bin: { rg: 'bin/rg' } }, null, 2))
-  wsl(`chmod +x "${wslPath(join(platformDir, 'bin', 'rg'))}"`)
+  wsl(`chmod +x "${wslPath(rgBin)}"`)
   log(`ripgrep 平台包就位: node_modules/${RGPKG}/bin/rg`)
 } else {
   console.warn('警告: 预装 rg 缺失（ripgrep 平台包未补齐）')
@@ -664,12 +740,18 @@ const gitReal = join(U, 'bin', 'git.real')
 if (existsSync(join(U, 'bin', 'git')) && existsSync(join(U, 'libexec', 'git-core'))) {
   rmSync(gitReal, { force: true })
   renameSync(join(U, 'bin', 'git'), gitReal)
-  const gitExecPath = `${NEW_PREFIX}/libexec/git-core`
-  // 设备路径烧写（同 tar wrapper）：exec 目标必须是设备端 ${NEW_PREFIX}/bin/git.real，
-  // 绝不可用本地 stage 路径（gitReal 是构建期本地路径，烧入后真机 exec 失败——v2 抽验实锤）。
-  const gitRealDevice = `${NEW_PREFIX}/bin/git.real`
-  writeFileSync(join(U, 'bin', 'git'), `#!/system/bin/sh\n# dsh-mobile 0.13.0: git exec-path 重定位（issue apk#87；编译期 --exec-path 写死 com.termux）\nexport GIT_EXEC_PATH="${gitExecPath}"\nexec "${gitRealDevice}" "$@"\n`, { mode: 0o755 })
-  log('git 包装就位（git.real + GIT_EXEC_PATH=' + gitExecPath + '）')
+  // issue #1234：这里原先烧 ${NEW_PREFIX}/bin/git.real 与 GIT_EXEC_PATH。前缀**随 Android 用户变化**
+  // （user 10 = /data/user/10/<pkg>/files/usr），构建期烧死 ⇒ 多用户设备上 exec 直接 exit 127。
+  // 与 pnpm/npm 同一套自定位模板：前缀在设备上由 $0 反推，构建期零字面量。
+  const gitShimText = [
+    ...SELF_LOCATE_PREAMBLE('git exec-path 重定位（issue apk#87；编译期 --exec-path 写死 com.termux）'),
+    'export GIT_EXEC_PATH="$prefix/libexec/git-core"',
+    'exec "$prefix/bin/git.real" "$@"',
+    '',
+  ].join('\n')
+  writeFileSync(join(U, 'bin', 'git'), gitShimText, { mode: 0o755 })
+  assertSelfLocatingShim('bin/git', gitShimText)
+  log('git 包装就位（git.real + GIT_EXEC_PATH 运行期自定位）')
 } else {
   console.warn('警告: git 或 git-core 缺失（#87 包装未装配）')
 }
@@ -696,10 +778,66 @@ if (shellPath.hits > 0) {
   console.warn('警告: git SHELL_PATH 白名单为空（git.real / libexec/git-core 缺失，apk#247 未施加）')
 }
 
-// ── 7e. pnpm standalone（F4 市场安装的运行时依赖——`dsh plugin add` 走 pnpm，见 apps/cli plugin.ts）──
+// ── 7e. pnpm / npm standalone shim（F4 市场安装的运行时依赖——`dsh plugin add` 走 pnpm，见 apps/cli plugin.ts）──
 // 快照无 pnpm 时市场一键安装失败（实测 "pnpm not found on PATH"）：从 npm registry 拉 standalone 包
 // （自包含，bundledDependencies），解到 usr/lib/node_modules/pnpm + usr/bin/pnpm shim（node 执行）。
 // 镜像链（与 termux MIRRORS 同思路）：registry.npmjs.org → registry.npmmirror.com（下载失败回退）。
+//
+// 真机实证（小米12 / HyperOS2 / Android14，实例跑在 Android 多用户 user 10 上）：早先的 shim 把
+// 构建期 NEW_PREFIX（/data/user/0/<pkg>/files/usr）**烧死在 exec 行**里，而该设备的真实前缀是
+// /data/user/10/<pkg>/files/usr ⇒ exec 的 node 路径不存在 ⇒ exit 127，所有 pnpm 安装链
+// （插件市场 / 普通插件 / subagent）全废。同类风险还有第 6 步 fix-shebang.py 的 A/B 类重写——
+// 它会把 usr/bin、usr/lib 下的裸 env shebang 一并钉到同一个构建期前缀。
+// 结论：**shim 必须自定位**——前缀在设备上由 $0 反推（解析软链后取上一级目录 = usr），构建期一个字面量都不烧。
+//
+// 落点两个，共用同一份模板：
+//   usr/bin/pnpm -> lib/node_modules/pnpm/bin/pnpm.cjs（standalone 包，本段下载）
+//   usr/bin/npm  -> lib/node_modules/npm/bin/npm-cli.js（基座自带 npm payload）
+//
+// 写前必须先删旧条目：基座里的 usr/bin/npm 是**指向 ../lib/node_modules/npm/bin/npm-cli.js 的软链**，
+// 而 writeFileSync 默认 flag='w' 会**跟随软链**写——直接把 npm-cli.js 本体写坏（pnpm 落点同样防御）。
+const NPM_CLI_REL = 'lib/node_modules/npm/bin/npm-cli.js'
+
+/**
+ * 生成自定位 shim 文本（pnpm / npm 共用；逐字节模板只替换 <LABEL> / <PKG> / <CLI>）。
+ *
+ * 运行时算法：$0 可能是裸命令名（PATH 命中）也可能是路径 -> command -v 归一成路径；有 readlink
+ * 就解析软链（无 readlink 或解析失败均退化为原路径）；取上一级目录 = usr，此后 node 与包体相对它拼。
+ */
+const selfLocatingShim = (label, pkg, cli) => [
+  // issue #1234：前导抽到 SELF_LOCATE_PREAMBLE，与 tar / git / PTC wrapper 共用**同一份**算法。
+  // 三处各写一遍是本缺陷的成因之一（pnpm/npm 在 #1243 里修了，tar/git/PTC 漏了）。
+  ...SELF_LOCATE_PREAMBLE(label + ' shim (self-locating; prefix is derived from $0 so a non-user-0 install prefix still finds node)'),
+  'export LD_LIBRARY_PATH="$prefix/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"',
+  'exec "$prefix/bin/node" "$prefix/lib/node_modules/' + pkg + '/bin/' + cli + '" "$@"',
+  '',
+].join('\n')
+
+/**
+ * 落一个 shim（usr 树内相对路径）：先 lstat 判定，已存在（含软链）就删，再以 0755 重建普通文件。
+ * 不删就写会跟随软链写到目标本体上（基座 usr/bin/npm 正是这种形态），把 npm-cli.js 写坏。
+ */
+const writeShim = (rel, text) => {
+  const dest = join(U, rel)
+  let st = null
+  try {
+    st = lstatSync(dest)
+  } catch (e) {
+    if (e?.code !== 'ENOENT') throw e
+  }
+  if (st) {
+    let kind = 'file'
+    if (st.isSymbolicLink()) {
+      let target = '?'
+      try { target = readlinkSync(dest) } catch { /* 悬空链：按软链处理即可 */ }
+      kind = 'symlink -> ' + target
+    }
+    rmSync(dest, { force: true })
+    log('  替换已存在的 usr/' + rel + '（' + kind + '）——不删旧条目会跟随软链写坏目标本体')
+  }
+  writeFileSync(dest, text, { mode: 0o755 })
+}
+
 log('装配 pnpm（standalone，F4 安装链）…')
 const PNPM_VERSION = PREINSTALL.pnpm.version
 const NPM_MIRRORS = PREINSTALL.npmMirrors
@@ -732,12 +870,25 @@ try {
     log(`  pnpm ${PNPM_VERSION} downloaded from ${mirror} (${(buf.length / 1024 / 1024).toFixed(1)} MB)`)
   }
   wsl(`mkdir -p "${wslPath(join(U, 'lib/node_modules/pnpm'))}" && tar -xzf "${wslPath(pnpmTgz)}" -C "${wslPath(join(U, 'lib/node_modules/pnpm'))}" --strip-components=1 && chmod -R a+rX "${wslPath(join(U, 'lib/node_modules/pnpm'))}"`)
-  writeFileSync(
-    join(U, 'bin/pnpm'),
-    `#!/system/bin/sh\n# dsh-mobile: pnpm standalone shim（npm registry 打包，自包含；node 由快照提供）\nexec "${NEW_PREFIX}/bin/node" "${NEW_PREFIX}/lib/node_modules/pnpm/bin/pnpm.cjs" "$@"\n`,
-    { mode: 0o755 },
-  )
-  log('  pnpm shim 就位: usr/bin/pnpm -> lib/node_modules/pnpm/bin/pnpm.cjs')
+  const pnpmBundle = join(U, 'lib/node_modules/pnpm/dist/pnpm.cjs')
+  writeFileSync(pnpmBundle, patchPnpmPreviousGraph(readFileSync(pnpmBundle, 'utf8')))
+  const pnpmShimText = selfLocatingShim('pnpm standalone', 'pnpm', 'pnpm.cjs')
+  writeShim('bin/pnpm', pnpmShimText)
+  log('  pnpm shim 就位: usr/bin/pnpm -> lib/node_modules/pnpm/bin/pnpm.cjs（前缀运行时自定位）')
+
+  // npm 落点：payload 必须在场——缺失说明基座 npm 树没装配，shim 装了也是死链，必须可见失败。
+  if (!existsSync(join(U, NPM_CLI_REL))) {
+    console.error('  [npm shim 装配失败] 缺 usr/' + NPM_CLI_REL + '（基座 npm payload 未装配）——拒绝出快照')
+    process.exit(1)
+  }
+  const npmShimText = selfLocatingShim('npm CLI', 'npm', 'npm-cli.js')
+  writeShim('bin/npm', npmShimText)
+  log('  npm shim 就位: usr/bin/npm -> ' + NPM_CLI_REL + '（前缀运行时自定位）')
+
+  // 写后自检：判据已抽成 assertSelfLocatingShim（tar/git/PTC 三个 shim 也过同一条）。
+  for (const [rel, text] of [['bin/pnpm', pnpmShimText], ['bin/npm', npmShimText]]) {
+    assertSelfLocatingShim(rel, text)
+  }
 } catch (e) {
   // 不静默：市场安装是本里程碑验收项，装配失败必须可见（build-apk 门禁会因此拒绝打包）
   console.error(`  [pnpm 装配失败] ${e?.stack ?? String(e)}`)
@@ -768,17 +919,43 @@ const PTC_NODE_WRAPPER_REL = 'libexec/dsh-node'
 try {
   const wrapperDir = join(U, 'libexec')
   mkdirSync(wrapperDir, { recursive: true })
-  // 设备路径烧写（同 git wrapper / pnpm shim）：执行目标必须是设备端路径，绝不可用本地 stage 路径。
+  // issue #1234：exec 目标与 LD_LIBRARY_PATH 原先烧 NEW_PREFIX（构建期设备路径）——多用户设备上
+  // wrapper 自己就先 127。改为与 pnpm/git 同一套自定位前导：`$prefix` 由 $0 反推，构建期零字面量。
   writeFileSync(
     join(U, PTC_NODE_WRAPPER_REL),
-    '#!/system/bin/sh\n'
-      + '# dsh-mobile: PTC node launcher (C1) - app-data ELF cannot be exec\'d under untrusted_app,\n'
+    SELF_LOCATE_PREAMBLE('PTC node launcher (C1) - app-data ELF cannot be exec\'d under untrusted_app').join('\n')
+      + '\n'
       + '# so hand it to the system linker with the snapshot library path exported here.\n'
-      + 'export LD_LIBRARY_PATH="' + NEW_PREFIX + '/lib"\n'
-      + 'exec /system/bin/linker64 "' + NEW_PREFIX + '/bin/node" "$@"\n',
+      + 'export LD_LIBRARY_PATH="$prefix/lib"\n'
+      // ── 引擎/子进程 V8 堆下限（0.14.8）────────────────────────────────────────
+      // 为什么放在**启动器**而不是只靠壳侧 env：本 wrapper 是快照内 node 的唯一启动器，
+      // 而有些调用方给子进程的是**过滤后的 env**（PTC 只放 6 个名字，见上方真因），
+      // 壳侧 shellEnv() 注入的 NODE_OPTIONS 到不了那种路径。把下限写在启动器里，
+      // 任何「经由 libexec/dsh-node 启动」的路径都拿到同一个底线。
+      // 自适应在**设备上**算而不是构建期写死：MemTotal 只有运行时才准确。
+      // 语义 = clamp(MemTotal/2, 512, 4096)MB，与壳侧 EngineManager.engineHeapMb 同口径
+      // （两处必须同值；任何一方改了，另一方由门禁 check-engine-heap-floor.mjs 判红）。
+      // ⚠️ 上限 1024 会让 /2 分支在**所有真机**上被截断（0.14.8 缺陷：自适应下限形同虚设，
+      // 用户只能自己提上限）。上限必须显著大于 V8 自然导出的 1024 标志档，见 ENGINE_HEAP_CAP_MB。
+      // 仅在 NODE_OPTIONS **未被调用方设置**时才填：调用方显式给的值（例如 PTC 的
+      // maxOldGenerationSizeMb、用户自定义 --max-old-space-size）必须优先，不得被启动器覆盖。
+      // 纯 sh 读 /proc/meminfo，不依赖 sed/awk/busybox 子命令（缺工具也不至于副作用）。
+      + 'if [ -z "$NODE_OPTIONS" ]; then\n'
+      + '  __dsh_mem_kb=0\n'
+      + '  while read -r __dsh_key __dsh_val __dsh_rest; do\n'
+      + '    if [ "$__dsh_key" = "MemTotal:" ]; then __dsh_mem_kb=$__dsh_val; break; fi\n'
+      + '  done < /proc/meminfo\n'
+      + '  __dsh_heap=$(( __dsh_mem_kb / 2048 ))\n'
+      + '  [ "$__dsh_heap" -lt 512 ] && __dsh_heap=512\n'
+      + '  [ "$__dsh_heap" -gt 4096 ] && __dsh_heap=4096\n'
+      + '  export NODE_OPTIONS="--max-old-space-size=$__dsh_heap"\n'
+      + 'fi\n'
+      + 'exec /system/bin/linker64 "$prefix/bin/node" "$@"\n',
     { mode: 0o755 },
   )
-  log('PTC node wrapper 就位: usr/' + PTC_NODE_WRAPPER_REL + ' -> linker64 + bin/node（LD_LIBRARY_PATH 在 wrapper 内 export）')
+  // 写后自检：PTC wrapper 与 tar/git/pnpm/npm 过同一条判据（无构建期前缀 + 自定位行在场）。
+  assertSelfLocatingShim(PTC_NODE_WRAPPER_REL, readFileSync(join(U, PTC_NODE_WRAPPER_REL), 'utf8'))
+  log('PTC node wrapper 就位: usr/' + PTC_NODE_WRAPPER_REL + ' -> linker64 + bin/node（LD_LIBRARY_PATH + 堆下限在 wrapper 内）')
 } catch (e) {
   // 不静默：PTC 是本里程碑验收项（`code run` 是模型的主要执行手段），装配失败必须可见。
   console.error('  [PTC wrapper 装配失败] ' + (e?.stack ?? String(e)))
@@ -791,7 +968,6 @@ try {
 // binding 是 N-API/Bionic 预编译，真机实测可用（#96 报告人 createCanvas 绘制 OK）。
 // 手工装配（ripgrep 同款）：拉 npm tarball 解入 profiles/web/node_modules + package.json 登记
 // dependencies——manifest 可达后，设备端 pnpm 操作不再把它当孤儿清除。
-// ⚠️ 双份构建脚本（协调仓 + apk 仓云端副本）必须同改，禁止单边演进（AGENTS.md 雷点）。
 if (ABI === 'arm64') {
   const CANVAS_VERSION = PREINSTALL.canvas.version
   const canvasPkgs = PREINSTALL.canvas.pkgs.map((name) => ({ name, tgz: `${name.split('/')[1]}-${CANVAS_VERSION}.tgz` }))
@@ -1071,6 +1247,70 @@ for (const entry of SLIM.platformDeadPackages ?? []) {
 //   ④ 其它越界绝对链：删除并计数（不删也必然被设备丢弃，留着只会让归档与设备不一致）。
 // 判据不是「链接看起来对不对」，而是**归档里不得存在任何设备必然丢弃的条目**（见本步之后的产物自检）。
 const STAGE_ROOT = join(STAGE, 'root')
+// ── 8a3b. profile 共享农场补齐（0.15.x，订阅 provider 引入）───────────────────
+//
+// 为什么要这一步：vendored 的 dsh-plugin-subscriptions 注入在 profiles/web|headless/node_modules/，
+// 它的 `import 'undici'` 由 Node 沿祖先目录向上解析 —— 能到达的只有 <profile>/node_modules 与
+// profiles/node_modules（共享农场），**到不了引擎树** usr/lib/node_modules/@deepseek-ai/dsh/node_modules/。
+// 基座 bootstrap 的农场只为「基座自己的依赖」建链，undici 不在其中，于是插件在设备上
+// ERR_MODULE_NOT_FOUND（实测：未补齐时 IMPORT FAIL）。不补齐就得把 undici 复制进 profile（+1.5MB）。
+//
+// 做法：为每个「引擎树有、农场没有」的共享依赖建一条**相对链**指向引擎树。幂等 + 可重建：
+// 目标路径每次按 ENGINE_NM_STAGE 现算，引擎目录换代自动跟着变；已存在且解析正确则跳过，指错则重指。
+// 清单为空时本步是 no-op。
+const PROFILE_SHARED_LINKS = [
+  // 插件把 undici 声明为 peer（见 vendor/dsh-plugin-subscriptions/PROVENANCE.md），由引擎提供。
+  'undici',
+]
+const ANDROID_CUA_PROFILE = /^ *androidCuaProfile: (?:virtual|managed)-rc2$/m.test(readFileSync(cordisTpl, 'utf8'))
+const ANDROID_CUA_VERSION = '0.4.0-rc.1'
+const ANDROID_CUA_PEERS = ['@deepseek-ai/dsh-cua', '@deepseek-ai/dsh-computer-use']
+if (ANDROID_CUA_PROFILE) {
+  const contract = JSON.parse(readFileSync(join(ROOT, 'scripts/contract.json'), 'utf8'))
+  if (contract.baseline !== ANDROID_CUA_VERSION || contract.upstream.rootVersion !== ANDROID_CUA_VERSION) {
+    throw new Error('Android CUA requires Harness ' + ANDROID_CUA_VERSION)
+  }
+  PROFILE_SHARED_LINKS.push(...ANDROID_CUA_PEERS)
+}
+{
+  const farm = join(STAGE_ROOT, 'home', '.dsh', 'profiles', 'node_modules')
+  if (existsSync(farm)) {
+    let made = 0
+    let kept = 0
+    for (const name of PROFILE_SHARED_LINKS) {
+      const target = join(ENGINE_NM_STAGE, name)
+      if (ANDROID_CUA_PROFILE && ANDROID_CUA_PEERS.includes(name)) {
+        const pkg = JSON.parse(readFileSync(join(target, 'package.json'), 'utf8'))
+        if (pkg.name !== name || pkg.version !== ANDROID_CUA_VERSION) throw new Error('Wrong Android CUA peer: ' + name)
+      }
+      if (!existsSync(join(target, 'package.json'))) {
+        console.warn('  警告: 共享农场依赖在引擎树缺席: ' + name + '（' + target + '）')
+        continue
+      }
+      const link = join(farm, name)
+      if (ANDROID_CUA_PROFILE && ANDROID_CUA_PEERS.includes(name)) {
+        if (lstatSync(farm).isSymbolicLink()) throw new Error('Android CUA profile farm must be a directory')
+        mkdirSync(dirname(link), { recursive: true })
+        if (!lstatSync(dirname(link)).isDirectory()) throw new Error('Android CUA scoped farm must be a directory')
+        if (existsSync(link) && !lstatSync(link).isSymbolicLink()) throw new Error('Conflicting Android CUA peer: ' + name)
+      }
+      const want = relative(dirname(link), target)
+      let ok = false
+      try { ok = readlinkSync(link) === want } catch { /* 缺席或非链接 */ }
+      if (ok) { kept++; continue }
+      // 目标必须写**相对路径**（want），不是宿主 stage 绝对路径：
+      // 旧写法把 /root/.dsh-stage/<abi>/root/usr/... 烘进归档 → 设备上该路径不存在 →
+      // 插件 import 'undici' 得 ERR_MODULE_NOT_FOUND（subscriptions 整条不激活）；
+      // 且 ok 判据比的是 want（相对），与绝对目标永不相等 → 每次构建都重建、kept 恒 0。
+      wsl('rm -rf "' + wslPath(link) + '" && ln -sfn "' + want + '" "' + wslPath(link) + '"')
+      made++
+    }
+    log('profile 共享农场: 建链 ' + made + ' 条 / 已就位 ' + kept + ' 条（' + PROFILE_SHARED_LINKS.join(', ') + '）')
+  } else {
+    if (ANDROID_CUA_PROFILE) throw new Error('Android CUA profile dependency farm missing')
+    console.warn('  警告: profiles/node_modules 农场不在场，共享依赖链未建（' + farm + '）')
+  }
+}
 {
   const stats = sanitizeSymlinks(STAGE_ROOT, ['usr', 'home/.dsh'])
   log(`软链自净化: 共 ${stats.links} 条；相对化 ${stats.rewrote}；删除残留 ${stats.dropped}；保留 App 绝对链 ${stats.keptAppAbsolute}；其它绝对链 ${stats.keptOtherAbsolute}`)
@@ -1094,8 +1334,7 @@ const STAGE_ROOT = join(STAGE, 'root')
 //   ① 每条 root/path 都必须是**相对 stage/root 的相对路径**，且不得含 '..'——防止清单写错把树外删掉；
 //   ② treeDelete 的 rm -rf 目标必须真实存在才删（不存在只告警，不静默）；
 //   ③ extensionDelete 用 find -print 先计数再 -delete，日志给出实测删除数（防「清单写了但没命中」）；
-//   ④ 本步在**软链自净化与归档之前**：删完才归档，故产物里不会留下已删树的空目录或悬空链接。
-//      （usr/share/man 内含 913 符号链接，整树删掉即一并消失，不会留悬空。）
+//   ④ 在软链自净化后、脚本清单刷新前，仅从审核过的包移除生产路径不读取的开发文件。
 log('清单驱动裁剪：treeDelete + extensionDelete…')
 {
   const rootDir = join(STAGE, 'root')
@@ -1132,87 +1371,42 @@ log('清单驱动裁剪：treeDelete + extensionDelete…')
     const n = String(counted).trim().split(/\s+/).pop()
     log(`  extensionDelete 已删 ${entry.root} 下的 *${entry.ext}：${n} 个`)
   }
+  const deduped = pruneHoistedDuplicates(rootDir, SLIM.hoistedDedup ?? [])
+  if (deduped > 0) log(`  hoistedDedup 已移除冗余嵌套包：${deduped} 个`)
+  log('  reviewedPackages ' + JSON.stringify(pruneReviewedPackages(rootDir, SLIM.reviewedPackages)))
+}
+// 只匹配两种 macOS helper 的已知载荷文件，保留同目录中的许可。
+for (const platform of ['darwin-arm64', 'darwin-x64']) {
+  const dir = join(STAGE, 'root', npmDshRoot, '@deepseek-ai/dsh-experimental-cua-macos', 'native', 'bin', platform)
+  if (existsSync(dir)) {
+    const payloadNames = ['current.json', 'Info.plist', 'DSHComputerUse.icns', 'dsh-cua-native', 'CodeResources']
+    const match = payloadNames.map((name) => `-name '${name}'`).join(' -o ')
+    wsl(`find "${wslPath(dir)}" -type f \\( ${match} \\) -delete`)
+  }
 }
 log('清单驱动裁剪完成（treeDelete + extensionDelete）')
 
+// 归档前刷新脚本清单：第 6 步之后还会往 usr/bin 写 shim（pnpm/npm/dsh-node 等），
+// 并做上面的清单驱动裁剪。清单若停在第 6 步的时点，壳侧就会漏掉这些脚本——
+// 它们在「构建期前缀 == 本机前缀」的设备上本来就无事可做，但在 user 10 / 换包名的
+// 设备上必须被改写。这里只重扫与写清单，不改任何文件（--manifest-only）。
+execSync(`${PYTHON} scripts/fix-shebang.py "${U}" ${NEW_PREFIX} "${SHEBANG_MANIFEST}" --manifest-only`, { encoding: 'utf8', stdio: 'inherit' })
+
 // ── 8. 归档 ────────────────────────────────────────────────────────────
+import { writeSnapshotArchive } from './lib/snapshot-archive.mjs'
+await checkStagedNode(join(STAGE, 'root'), ABI)
 log('归档 snapshot.tar.xz…')
 const archive = join(OUT_DIR, 'snapshot.tar.xz')
-rmSync(archive, { force: true })
-// 输出结构对齐既有快照：usr/ + home/.dsh/ + home/.gitconfig（home 其余目录不随快照）
-// 2c 提速（2026-09-05 实测）：tar -cJf 单线程 xz → tar -c | xz -T<n> 多线程（同 preset 档，
-// 743MB tar 380s 级 → 48s；产物字节因分块并行而不同，sha256 由下游重算，一致性门禁不受影响）。
-// **并发上限 8（0.14.1 用户拍板，系统级约束）**：原为 `-T0`（吃满 16 逻辑核），会把开发机撑满，
-// 导致同时运行的 MuMu 模拟器卡顿/系统不稳——而「模拟器优先」是铁律 2，构建与模拟器实测常并行。
-// 改为 8（= 物理核数）；出处与理由见 `scripts/lib/shell.mjs` 的 XZ_THREADS（单一常量，禁各处再写死）。
-// 可复现性（2026-09-08）：tar 记录的是 stage 树的 mtime（= 每次构建的解压时刻），会让**内容
-// 完全相同的两次构建**产出不同 sha256 → 设备每次都判定「快照变了」并重解压（模拟器实测每次
-// 多花 3-5 分钟）。统一 `--mtime=@<固定纪元>`（GNU tar）后，同一输入的产物字节稳定；inject-all.py
-// 新增文件同样取固定 mtime（SOURCE_DATE_EPOCH 可覆写）。
-const SOURCE_DATE_EPOCH = process.env.SOURCE_DATE_EPOCH ?? '1704067200'
-wsl(`
-  cd "${wslPath(join(STAGE, 'root'))}" && \
-  tar -c --mtime=@${SOURCE_DATE_EPOCH} usr home/.dsh home/.gitconfig 2>/dev/null | xz -T${XZ_THREADS} -6 > "${wslPath(archive)}" && \
-  ls -lh "${wslPath(archive)}"
-`)
-const sha = createHash('sha256').update(readFileSync(archive)).digest('hex')
-writeFileSync(join(OUT_DIR, 'snapshot.sha256'), sha)
-// 归档后自检（2026-08-23：x86 曾出现「stage 有、归档无」的 LICENSES 目录怪癖——防再犯）。
-// 2026-08-24 修复（两次实锤，三个错误方案依次排除）：
-//   1) wsl tar -tf | grep -c 经 execSync 捕获时：localhost 代理噪音行混入 → Number(整串) NaN；
-//   2) 正则 /(\d+)/ 提取 → WSL 输出经 execSync 的编码畸变（UTF-16 字节穿插）→ 匹配为 0/null；
-//   3) 直接读归档字节匹配路径 → xz 为压缩流，路径名非明文 → 0。
-// 结论：必须**流式解压 tar** 再数条目——构建环境已有 Python（inject-snapshot.py 用 lzma/tarfile
-// 流式处理快照），自检改用 Python 一行（无 WSL、无编码畸变、无压缩明文问题）。
-let licCount = 0
-try {
-  // 结论：必须**流式解压 tar** 再数条目——用构建环境的 Python（Windows 本地 python / WSL 内 python3；
-  // 0.13.5 W5 起整个构建在 WSL 内跑，命令名必须按平台选择，否则 exit 127）直接开归档流式统计。
-  const archiveWin = archive.replace(/\\/g, '/')
-  const py = `import lzma,tarfile; t=tarfile.open(${JSON.stringify(archiveWin)},'r'); n=[x for x in t.getnames() if x.startswith('usr/share/LICENSES/') and x.endswith('.txt')]; print(len(n))`
-  licCount = Number(execSync(PYTHON + ' -c ' + JSON.stringify(py), { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 }).trim())
-} catch (e) {
-  console.error(`  [LICENSES 归档自检执行失败] ${String(e)}`)
-}
-if (!(licCount >= 4)) {
-  console.error(`归档内缺 GNU 标准许可文本（LICENSES/*.txt 仅 ${licCount} 个）——快照不可发布`)
-  process.exit(1)
-}
-log(`归档内 LICENSES 自检通过（${licCount} 个标准文本）`)
-// 归档内软链自检（0.14.1 P0，与「LICENSES 归档缺件」同型：stage 对而归档错）：
-// 归档里**不得存在**任何指向旧 Termux 前缀的软链 —— 设备侧提取器必然丢弃它们
-// （SnapshotExtractor.isLinkTargetAllowed 的沙箱边界），留着就是「构建机看得见、设备上没有」的
-// 幽灵缺失。撤掉 8a4 的净化后再构建 → 此处必红（实测 arm64 111 / x86_64 113 条）。
-let termuxLinks = 0
-let termuxSamples = []
-try {
-  const pyLink = `import tarfile; t=tarfile.open(${JSON.stringify(archive.replace(/\\/g, '/'))},'r');`
-    + ` b=[m.name for m in t if m.issym() and m.linkname.startswith('/data/data/com.termux')];`
-    + ` print(len(b)); print('\\n'.join(b[:5]))`
-  const out = execSync(PYTHON + ' -c ' + JSON.stringify(pyLink), { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 }).trim().split('\n')
-  termuxLinks = Number(out[0] || 0)
-  termuxSamples = out.slice(1).filter((l) => l !== '')
-} catch (e) {
-  console.error(`  [软链归档自检执行失败] ${String(e)}`)
-  termuxLinks = -1
-}
-if (termuxLinks !== 0) {
-  console.error(`归档内仍有 ${termuxLinks} 条旧 Termux 前缀软链（设备侧必然丢弃）——快照不可发布`)
-  for (const s of termuxSamples) console.error('  ' + s)
-  process.exit(1)
-}
-log('归档内软链自检通过（0 条旧 Termux 前缀软链）')
-// 出厂 profile 清单对账（P-AC-01，--require 严格档）：归档内 profiles/{web,headless}/package.json 必须
-// bundles 非空且无死键。stage 段已体检过，此处是对**产物**的复核——stage 正确而归档缺件
-// 的同型缺陷此前在 LICENSES 上实锤过一次。
-const perfGate = spawnSync(process.execPath,
-  [join(ROOT, 'scripts', 'check-perf-instrumentation.mjs'), '--require', '--snapshot', archive, '--abi', ABI],
-  { encoding: 'utf8' })
-if (perfGate.status !== 0) {
-  console.error('出厂 profile 清单对账失败（归档内 profile 缺 bundles 或带上游已不读的死键）——拒绝出快照')
-  console.error((perfGate.stdout + perfGate.stderr).split('\n').filter((l) => l.startsWith('FAIL')).join('\n'))
-  process.exit(1)
-}
-log('A1 出厂 profile 清单对账通过（归档内 profiles/{web,headless} bundles 非空、无死键）')
+// 归档命令和三项内容校验由同一入口执行。A1 也只核对实际压缩文件，失败时撤销临时输出。
+const sha = await writeSnapshotArchive(join(STAGE, 'root'), archive, (part) => {
+  const perfGate = spawnSync(process.execPath,
+    [join(ROOT, 'scripts', 'check-perf-instrumentation.mjs'), '--require', '--snapshot', part, '--abi', ABI],
+    { encoding: 'utf8' })
+  if (perfGate.status !== 0) {
+    throw new Error('出厂 profile 清单对账失败，拒绝出快照\n' +
+      [perfGate.error, perfGate.signal, perfGate.stdout, perfGate.stderr].filter(Boolean).join('\n'))
+  }
+  log('A1 出厂 profile 清单对账通过（归档内 profiles/{web,headless} bundles 非空、无死键）')
+}, log)
 log(`完成: ${archive} (${(statSync(archive).size / 1024 / 1024).toFixed(1)} MB, sha256=${sha.slice(0, 12)}…)`)
 log('后续步骤：注入插件（inject-snapshot.py）→ 门禁（elf-check/ci-verify-snapshot 语义）→ 打包装入 APK')

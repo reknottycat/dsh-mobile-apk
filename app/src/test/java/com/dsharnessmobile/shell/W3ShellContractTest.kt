@@ -75,7 +75,7 @@ class W3ShellContractTest {
     val code = codeOnly(source("EngineStartFlow.kt"))
     assertTrue("预算常量必须存在", code.contains("internal const val ENGINE_BOOT_BUDGET_MS = 90_000L"))
     assertTrue("轮询必须读该常量", code.contains("val pollBudgetMs = ENGINE_BOOT_BUDGET_MS"))
-    assertTrue("文案必须由同源时钟派生", code.contains("engineBootProgressText(clock)"))
+    assertTrue("文案必须由同源时钟派生", code.contains("engineBootProgressText(clock"))
     assertFalse("E-9：不得再出现 60 - s 的硬编码换算", code.contains("60 - s"))
     assertFalse("不得再出现字面量预算秒数", code.contains("\${60"))
   }
@@ -84,7 +84,10 @@ class W3ShellContractTest {
 
   @Test
   fun bothDownloadPathsShareOneArtifactVerification() {
-    val body = memberBody(codeOnly(source("GuidePageRenderer.kt")), "private fun downloadAndInstall(")
+    // 0.14.6 单一真源重构：下载推进逻辑从 GuidePageRenderer 迁到 ApkUpdateController
+    // （原因见该文件顶部：状态机长在视图里 => 健康态无入口 + 两入口会打架）。
+    // 本用例守的不变量**没变**：缓存复用分支与新下载分支必须共用同一份产物判定。
+    val body = memberBody(codeOnly(source("ApkUpdateAction.kt")), "private fun downloadAndInstall(")
     assertTrue("必须调用统一的 verifyApkArtifact", body.contains("verifyApkArtifact("))
     assertTrue("缓存复用分支必须走该判定", body.contains("artifactVerdict()"))
     assertFalse(
@@ -145,7 +148,7 @@ class W3ShellContractTest {
   @Test
   fun bridgeExposesTheImmersiveGetterBackedByTheShellSource() {
     val code = codeOnly(source("AndroidBridge.kt"))
-    assertTrue("ST-10：桥必须有 getter", code.contains("fun getImmersiveMode(): Boolean = onGetImmersiveMode()"))
+    assertTrue("ST-10：桥必须有 getter（#686 起入口先过顶层帧门禁，真源委托不变）", code.contains("fun getImmersiveMode(): Boolean = trusted { onGetImmersiveMode() }"))
     assertTrue("getter 默认读壳侧单一真源", code.contains("onGetImmersiveMode: () -> Boolean = { ImmersiveMode.current() }"))
   }
 
@@ -192,6 +195,59 @@ class W3ShellContractTest {
       code.contains("\"UV_THREADPOOL_SIZE\" to uvThreadPoolSize(Runtime.getRuntime().availableProcessors())"),
     )
     assertTrue("取值函数必须封顶 8 且下探 1", code.contains("internal fun uvThreadPoolSize(cores: Int): Int = minOf(8, cores.coerceAtLeast(1))"))
+  }
+
+  // ── 0.14.8 堆下限：引擎 V8 老生代上限必须由壳注入 ────────────────────────────
+
+  @Test
+  fun shellEnvInjectsTheAdaptiveEngineHeap() {
+    // 「能力在、入口无 = 未完成」：engineHeapMb/heapOptionFrom 两个纯函数由 JVM 边界测试锁住「值」，
+    // 本判据锁「真的接进了 shellEnv()」这一半——否则函数写得再对，引擎也拿不到任何标志。
+    val code = codeOnly(source("EngineManager.kt"))
+    assertTrue(
+      "堆下限：shellEnv() 必须注入 NODE_OPTIONS = --max-old-space-size=<自适应值>",
+      code.contains("\"NODE_OPTIONS\" to heapOptionFrom(engineHeapMb(deviceTotalRamMb()))"),
+    )
+    assertTrue(
+      "必须有下限常量（低于它引擎可能起不来）",
+      code.contains("internal const val ENGINE_HEAP_FLOOR_MB: Int = 512"),
+    )
+    assertTrue(
+      "必须有上限常量，且必须**大于** V8 自然标志档（等于它就会把自适应截成常量——0.14.8 缺陷）",
+      code.contains("internal const val ENGINE_HEAP_CAP_MB: Int = 4096"),
+    )
+    assertTrue(
+      "必须有自然标志档常量（上限是否向下覆盖 V8 自然推导的唯一真源）",
+      code.contains("internal const val ENGINE_HEAP_NATURAL_MAX_FLAG_MB: Int = 1024"),
+    )
+    assertTrue(
+      "取值必须 clamp 到上下限，不得只做除法（小内存设备会推出危险值）",
+      code.contains("(totalRamMb / 2).coerceIn(ENGINE_HEAP_FLOOR_MB, ENGINE_HEAP_CAP_MB)"),
+    )
+    assertTrue(
+      "读不到设备内存时必须退回下限，不得编造",
+      code.contains("if (totalRamMb <= 0) return ENGINE_HEAP_FLOOR_MB"),
+    )
+  }
+
+  @Test
+  fun engineHeapIsNotExpressedThroughArgv() {
+    // argv 会**覆盖** NODE_OPTIONS（实测：argv 2048 + env 512 ⇒ 2240），二者表达同一件事必冲突。
+    // 引擎 argv 只保留 --expose-internals 与该 CLI 自身的参数；堆一律走 env 单一来源。
+    val code = codeOnly(source("EngineManager.kt"))
+    assertFalse(
+      "引擎 argv 不得出现 max-old-space-size（否则与 NODE_OPTIONS 双重来源，行为取决于谁覆盖谁）",
+      code.contains("--max-old-space-size=") && code.contains("\"nodeBin.absolutePath, \"--max-old-space-size="),
+    )
+    // 判据按**结构**而不是整行字面量：字面量断言会被无意义的换行/引号差异打破，
+    // 而这里真正要守的是「引擎 argv 里的 node 与 bin.js 相邻且带 --expose-internals」。
+    val argvStart = code.indexOf("val args = arrayOf(")
+    assertTrue("引擎 argv 必须仍在（锚点存在）", argvStart > 0)
+    val argvBody = code.substring(argvStart, minOf(argvStart + 260, code.length))
+    assertTrue("argv 首个元素必须是快照 node", argvBody.contains("nodeBin.absolutePath"))
+    assertTrue("argv 必须保留 --expose-internals（引擎 CLI 既有语义）", argvBody.contains("--expose-internals"))
+    assertTrue("argv 必须指向 bin.js 与 web 子命令", argvBody.contains("dshBin.absolutePath") && argvBody.contains("web"))
+    assertFalse("argv 内不得出现堆标志（堆只走 NODE_OPTIONS 单一来源）", argvBody.contains("max-old-space-size"))
   }
 
   // ── 0.14.1 块K ③（反馈三）：pnpm store 路径别名 ──────────────────────────────
@@ -244,6 +300,35 @@ class W3ShellContractTest {
     )
   }
 
+  // ── profile 的 node_modules/.bin 必须真的进 PATH（子智能体插件的 codex 只能从这里找到） ──
+
+  @Test
+  fun shellEnvInjectsTheProfileBinDir() {
+    val code = codeOnly(source("EngineManager.kt"))
+    // 判据（注入这一半）：值那一半由 EnginePathTest 锁死；这里锁「真的接进了 shellEnv()」。
+    // 只写对 enginePath() 而 shellEnv() 仍自己拼字面量，引擎进程就永远拿不到这条 PATH——
+    // 这正是本缺陷的形态（插件装好、二进制在设备上，bash 里却 which 不到）。
+    assertTrue(
+      "PATH 必须由 enginePath(usrDir, activeProfileBinDir()) 产出，不得在 shellEnv() 里另拼字面量",
+      code.contains("\"PATH\" to enginePath(usrDir, activeProfileBinDir())"),
+    )
+    assertFalse(
+      "shellEnv() 不得残留旧的硬编码 PATH 字面量（会绕开 enginePath 的追加与顺序判据）",
+      code.contains("\"PATH\" to (usrDir.absolutePath + \"/bin:/system/bin\")"),
+    )
+    // profile 名必须从壳侧唯一真源推导，不得在这个解析器里写死 "web"。
+    assertTrue(
+      "profile bin 目录必须由 PluginMounts.PROFILE 推导（壳侧当前 profile 的唯一真源）",
+      code.contains("\"profiles/\" + PluginMounts.PROFILE"),
+    )
+    // 反证**只看解析器自己的函数体**：本文件别处（快照事务、Hard bundle 修复）本来就有
+    // ".dsh/profiles/web" 的历史字面量，对全文件断言会给出与该解析器无关的假红。
+    val resolver = memberBody(code, "private fun activeProfileBinDir()")
+    assertFalse("activeProfileBinDir 不得写死 profiles/web", resolver.contains("profiles/web"))
+    assertFalse("activeProfileBinDir 不得写死 .dsh/profiles/", resolver.contains(".dsh/profiles/"))
+    assertTrue("解析器必须落在 node_modules/.bin", resolver.contains("node_modules/.bin"))
+  }
+
   @Test
   fun bootSegmentsInstrumentationIsWiredOnBothEnds() {
     val collector = codeOnly(source("LogCollector.kt"))
@@ -251,7 +336,10 @@ class W3ShellContractTest {
       assertTrue("P-AC-04：三字段之一缺失：" + field, collector.contains(field))
     }
     val manager = codeOnly(source("EngineManager.kt"))
-    assertTrue("引擎启动时刻必须由 spawn 点标记", manager.contains("LogCollector.markBootStart(context)"))
+    assertTrue(
+      "引擎启动时刻必须由 spawn 点标记，并带上本次生效的堆值（0.14.8 堆下限）",
+      manager.contains("LogCollector.markBootStart(context, engineHeapMb(deviceTotalRamMb()))"),
+    )
     assertTrue("监听时刻必须由 spawn 起的观察线程标记", manager.contains("LogCollector.markListen(context)"))
     assertTrue("启动主路径必须兜底补一次 listen 标记", codeOnly(source("EngineStartFlow.kt")).contains("LogCollector.markListen(activity)"))
     assertTrue(
@@ -265,7 +353,11 @@ class W3ShellContractTest {
     )
     assertTrue(
       "启动即落一行（引擎没起来时三字段仍在场）",
-      collector.contains("emitBootSegments(context, \"note=boot-start\")"),
+      collector.contains("emitBootSegments(context, \"note=boot-start engineHeapMb=\""),
+    )
+    assertTrue(
+      "该行必须带本次生效的堆值（否则堆相关问题只能靠猜）",
+      collector.contains("note=boot-start engineHeapMb=") && collector.contains("engineHeapMb: Int = -1"),
     )
     assertTrue(
       "compose 口径必须来自探针 TOTAL totalMs=（同源，判据差 <5%）",
@@ -307,13 +399,32 @@ class W3ShellContractTest {
   fun incomingGuardCoversDeliveryAndRetry() {
     val code = codeOnly(source("FileIncoming.kt"))
     val pipeline = code.substringAfter("fun processIncomingIntent")
-    val inc = pipeline.indexOf("activeDeliveries.incrementAndGet()")
-    val enqueue = pipeline.indexOf("enqueuePending(context, target.absolutePath)")
-    val retry = pipeline.indexOf("while (System.currentTimeMillis() < deadline)")
-    val dec = pipeline.indexOf("activeDeliveries.decrementAndGet()")
-    assertTrue("守卫必须在投递前起跳", inc in 0 until enqueue)
-    assertTrue("入待发清单必须在守卫内", enqueue in 0 until dec)
-    assertTrue("20s 重试循环必须在守卫内（划掉应用不再丢件）", retry in 0 until dec)
+    val reservation = pipeline.indexOf("withIncomingDeliveryAfterSweep(pendingLock, activeDeliveries, { sweepExpired(context) })")
+    // 入队现在还要带上来源（缺陷 1：external = 外部分享强制新会话 / camera = 壳侧拍照并入
+    // 当前会话）。断言只钉**入队这一动作**及其参数前缀，不钉第三参数的具体值——来源取值由
+    // FileIncomingOriginTest 的行为判据守，这里守的是「入队仍在预留包装内」这条 FX-211.2 契约。
+    val enqueue = pipeline.indexOf("enqueuePending(context, target.absolutePath,")
+    // 延迟期间由持久清单保护文件；每次真正投递都要先持有预留并在 finally 释放。
+    val retry = pipeline.indexOf("retryDelivery(context, deliveryRetryBudgetMs, target.absolutePath)")
+    val retryBody = memberBody(code, "internal fun flushLedgers(")
+    val retryInc = retryBody.indexOf("activeDeliveries.incrementAndGet()")
+    val retryLoop = retryBody.indexOf("for (entry in snapshot.distinct())")
+    val retryDec = retryBody.indexOf("activeDeliveries.decrementAndGet()")
+    assertTrue("调度器应执行清单投递", memberBody(code, "private fun runRetry(").contains("flushPending(context)"))
+    assertTrue("重试期必须先持有投递预留计数", retryInc >= 0 && retryLoop > retryInc)
+    assertTrue("投递预留必须在 finally 中归还", retryDec > retryLoop && retryBody.contains("finally"))
+    val reservationBody = memberBody(code, "internal fun <T> withIncomingDeliveryAfterSweep(")
+    val sweep = reservationBody.indexOf("sweep()")
+    val inc = reservationBody.indexOf("deliveries.incrementAndGet()")
+    val body = reservationBody.indexOf("return body()")
+    val release = reservationBody.indexOf("finally")
+    val dec = reservationBody.indexOf("deliveries.decrementAndGet()")
+    assertTrue("清扫与预留必须共用清单锁", reservationBody.contains("synchronized(lock)"))
+    assertTrue("清扫必须先于预留，不能被自身计数挡住", sweep in 0 until inc)
+    assertTrue("守卫必须先预留再执行投递", inc in 0 until body)
+    assertTrue("投递预留必须在 finally 中归还", release > body && dec > release)
+    assertTrue("入待发清单必须经预留包装执行", reservation in 0 until enqueue)
+    assertTrue("入待发清单必须先于发起重试", retry > enqueue)
     val cleanup = code.substringAfter("fun cleanupTmp(context: Context)")
     assertTrue(
       "全清必须同时看「拷贝」与「投递/重试」两个计数",
@@ -321,9 +432,12 @@ class W3ShellContractTest {
     )
     assertTrue(
       "仍有 pending 或未 claim 草稿队列引用的来件与元数据条目不得随全清删除",
-      cleanup.contains("cleanupDeletions(entries, pendingPaths(context), queuedSessionPaths(context))"),
+      cleanup.contains("val pending = pendingPaths(context)") &&
+        cleanup.contains("val queued = queuedSessionPaths(context)") &&
+        cleanup.contains("cleanupDeletions(entries, pending, queued)"),
     )
-    assertTrue(".sessions 的既有豁免必须保留", code.contains("if (f.name == SESSIONS_ENTRY) continue"))
+    val policy = code.substringAfter("fun cleanupDeletions(").substringBefore("fun ttlDeletions(")
+    assertTrue(".sessions 的既有豁免必须保留", policy.contains("it != SESSIONS_ENTRY"))
   }
 
   @Test
@@ -331,6 +445,32 @@ class W3ShellContractTest {
     val code = codeOnly(source("FileIncoming.kt"))
     assertTrue("content URI 必须原样 Uri.parse，保留 DocumentsProvider 的 %2F document id", code.contains("Uri.parse(uriString)"))
     assertFalse("不得对整个 content URI 做 URLDecoder（会把 document id 的 %2F 变路径分隔符）", code.contains("Uri.parse(URLDecoder.decode(uriString"))
+  }
+
+  // ── #1353：外部来件白名单不得含本应用私有目录 ───────────────────────────
+  //
+  // 缺陷形态：MainActivity 是 exported 的 VIEW/SEND 入口，file:// 方案下壳侧拿不到调用方身份，
+  // 于是「白名单里出现 /data/data/<pkg>/」= 任意应用都能让 DSH 把私有凭据拷进来件工作区。
+  // 这条断言守的是外部入口的白名单面，不是某段写法：把私有前缀加回来即红。
+  @Test
+  fun incomingExternalWhitelistExcludesPrivateDirs() {
+    val code = codeOnly(source("FileIncoming.kt"))
+    val whitelist = code
+      .substringAfter("private val SAFE_PREFIXES = listOf(")
+      .substringBefore(")")
+    assertTrue("系统分享的主路径 content:// 必须保留", whitelist.contains("\"content://\""))
+    assertTrue("共享存储 file:// 必须保留（外部真实路径）", whitelist.contains("\"file:///storage/emulated/0/\""))
+    assertFalse("私有目录不得进外部来件白名单（issue #1353）", whitelist.contains("/data/data/"))
+    assertFalse("私有目录不得进外部来件白名单（issue #1353）", whitelist.contains("/data/user/0/"))
+    // 壳侧自产来件入口。0.22 起该入口多了一个**带缺省值**的 origin 参数（缺陷 1：声明来源
+    // 才能让拍照成品并入当前会话），签名因此跨行书写；断言只钉「入口存在 + 前三个参数不变」，
+    // 不钉行内排版，也不钉第四参数——来源取值由 FileIncomingOriginTest 的行为判据守。
+    assertTrue(
+      "壳侧自产来件必须走 File 入口（不经过 URI 白名单）",
+      code.contains("fun processIncomingPath(") &&
+        Regex("fun processIncomingPath\\(\\s*context: Context,\\s*copied: File,\\s*notify: \\(title: String, text: String\\) -> Unit,")
+          .containsMatchIn(code),
+    )
   }
 
   @Test

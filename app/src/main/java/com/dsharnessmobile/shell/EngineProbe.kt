@@ -7,10 +7,12 @@ import java.net.Proxy
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.net.URL
+import android.content.Context
 import org.json.JSONObject
 
 /**
- * Probes the local dsh web engine (127.0.0.1:3080) from the shell side.
+ * Probes the local dsh web engine at the endpoint selected at spawn time
+ * (EngineEndpoint; default 127.0.0.1:4145) from the shell side.
  *
  * #118 (2026-09): every connection to the local engine port must bypass the
  * system HTTP proxy. `URL.openConnection()` defaults to the `ProxySelector`
@@ -23,9 +25,9 @@ import org.json.JSONObject
  *
  * ── M.1（apk issue #272）：本文件同时持有「引擎可用性」的两条语义判据 ────────────────
  *
- * 3080 端口上「有东西在听」与「这是我们的引擎」是两件事。旧实现 `EngineManager.startEngine`
+ * 引擎端口上「有东西在听」与「这是我们的引擎」是两件事。旧实现 `EngineManager.startEngine`
  * 只要 `portReachable()` 为真就**静默 return true**（当作「已有引擎可用」），不启动、不报错；
- * 任何占用 3080 的非本引擎进程都会让壳层永久停在假象里，用户永远进不去且无任何提示。
+ * 任何占用该端口的非本引擎进程都会让壳层永久停在假象里，用户永远进不去且无任何提示。
  *
  * 另一条同族缺陷：`check()` 把 401 与 200/303 一律算 `running=true`。无 cookie 时 GET /
  * **本来就返回 401**（引擎的鉴权栅栏），所以「需要重新认证」被当成「健康」⇒ 壳侧自愈链
@@ -54,7 +56,7 @@ object EngineProbe {
     OUR_PROCESS,
     /** HTTP 应答且可佐证是我们自己的引擎（200 已认证 / 303 令牌交换 / 401+本代 token 行）。 */
     OUR_HTTP,
-    /** 端口能连、但既非本进程托管、日志/指纹也对不上 ⇒ 有别的进程占着 3080。 */
+    /** 端口能连、但既非本进程托管、日志/指纹也对不上 ⇒ 有别的进程占着引擎端口。 */
     PORT_FOREIGN,
     /** 端口不可连。 */
     DOWN,
@@ -64,21 +66,8 @@ object EngineProbe {
   enum class EngineAuthState { OK, REQUIRED, UNKNOWN }
 
   /**
-   * 纯判据：把「端口/HTTP/托管进程/日志」四个观测合成为一个可辨状态（JVM 单测）。
-   *
-   * @param httpCode GET / 的响应码；**-1 = 没有拿到任何 HTTP 应答**（连接被拒/超时/非 HTTP 服务）。
-   * @param managedAlive 本进程持有的 engineProcess 是否存活。
-   * @param logHasTokenLine 当前 engine.log 代次里是否有引擎的 `dsh web: ...?token=` 行。
-   * @param portReachable TCP 层是否能连上 3080。
-   *
-   * 规则（顺序即优先级）：
-   *  1. 托管进程活着 ⇒ [EngineAvailability.OUR_PROCESS]（句柄是比端口强的证据）。
-   *  2. 200 或 303 ⇒ [EngineAvailability.OUR_HTTP]：303 只可能是我们引擎的令牌交换重定向，
-   *     而 200 需要带上我们自己铸造的 cookie 才会出现，两者都足够具体。
-   *  3. 401 **且**本代日志里有 token 行 ⇒ [EngineAvailability.OUR_HTTP]：401 单独不够具体
-   *     （任何拒绝匿名请求的服务都会回 401），必须由「引擎自己的 token 行」佐证。
-   *  4. 端口可连但以上都不成立 ⇒ [EngineAvailability.PORT_FOREIGN]（**不得再当健康**）。
-   *  5. 其余 ⇒ [EngineAvailability.DOWN]。
+   * Classify observed listener evidence. HTTP status is never an ownership proof by itself:
+   * only a tracked child or a current-generation shell token line can establish ownership.
    */
   internal fun classifyEngineAvailability(
     httpCode: Int,
@@ -87,11 +76,45 @@ object EngineProbe {
     portReachable: Boolean,
   ): EngineAvailability {
     if (managedAlive) return EngineAvailability.OUR_PROCESS
-    if (httpCode == 200 || httpCode == 303) return EngineAvailability.OUR_HTTP
-    if (httpCode == 401 && logHasTokenLine) return EngineAvailability.OUR_HTTP
-    if (portReachable) return EngineAvailability.PORT_FOREIGN
+    if (logHasTokenLine && httpCode in setOf(200, 303, 401, 403)) return EngineAvailability.OUR_HTTP
+    if (portReachable || httpCode >= 0) return EngineAvailability.PORT_FOREIGN
     return EngineAvailability.DOWN
   }
+
+  /** The second port observation immediately before spawn is authoritative for this attempt. */
+  internal fun classifyPreSpawnPort(portReachable: Boolean): EngineAvailability =
+    if (portReachable) EngineAvailability.PORT_FOREIGN else EngineAvailability.DOWN
+
+  /** A forced restart may stop only the exact managed child, never an inferred listener. */
+  internal fun canStopTrackedEngine(availability: EngineAvailability, managedAlive: Boolean): Boolean =
+    managedAlive && availability != EngineAvailability.PORT_FOREIGN
+
+  /** Exact local engine origin comparison, independent of Android Uri for JVM policy tests. */
+  internal fun isEngineOrigin(url: String): Boolean = try {
+    val uri = java.net.URI(url)
+    ENGINE_PORT > 0 && uri.scheme.equals("http", ignoreCase = true) &&
+      uri.host.equals(ENGINE_HOST, ignoreCase = true) && uri.port == ENGINE_PORT && uri.rawUserInfo == null
+  } catch (_: Exception) {
+    false
+  }
+
+  /** Automatic cookie recovery is narrowly limited to owned main-frame engine 401 responses. */
+  internal fun shouldAutoRecoverAuth(
+    statusCode: Int,
+    isMainFrame: Boolean,
+    url: String,
+    availability: EngineAvailability,
+  ): Boolean = statusCode == 401 && isMainFrame && isEngineOrigin(url) &&
+    (availability == EngineAvailability.OUR_PROCESS || availability == EngineAvailability.OUR_HTTP)
+
+  /** 403 is reportable for an owned engine, but never an auth-refresh trigger. */
+  internal fun isOwnedEngineForbidden(
+    statusCode: Int,
+    isMainFrame: Boolean,
+    url: String,
+    availability: EngineAvailability,
+  ): Boolean = statusCode == 403 && isMainFrame && isEngineOrigin(url) &&
+    (availability == EngineAvailability.OUR_PROCESS || availability == EngineAvailability.OUR_HTTP)
 
   /**
    * 纯判据：401 的语义化（JVM 单测）。
@@ -107,10 +130,17 @@ object EngineProbe {
 
 
 
-  const val ENGINE_URL = "http://127.0.0.1:3080"
-
-  private const val ENGINE_HOST = "127.0.0.1"
-  private const val ENGINE_PORT = 3080
+  /**
+   * 引擎端点的兼容读口：唯一真源是 [EngineEndpoint]（启动期选定并持久化）。
+   *
+   * 这些必须是 getter：绑定期间端口为 0，publish 后才变成实际端口。缓存成 val/const
+   * 会让探活、WebView、cookie 各拿各的旧值。调用方不得把返回值再存进字段。
+   */
+  val ENGINE_PORT: Int get() = EngineEndpoint.port
+  val ENGINE_HOST: String get() = EngineEndpoint.HOST
+  val ENGINE_URL: String get() = EngineEndpoint.url
+  /** HTTP Host / cookie authority 形态（host:port）。 */
+  val ENGINE_AUTHORITY: String get() = EngineEndpoint.authority
 
   /**
    * One-shot reachability probe. Safe on any thread (never the main thread).
@@ -122,7 +152,12 @@ object EngineProbe {
    *   engine) from "refused" (port not open — engine actually down).
    */
   fun check(timeoutMs: Int = 800): JSONObject {
-    val start = System.currentTimeMillis()
+    // 主线程实现：只读内存里的上报端点；绑定期不得发请求（端口 0 不是可连地址）。
+    EngineAuth.refreshReportedEndpoint()
+    if (EngineEndpoint.awaitingBind || EngineEndpoint.port <= 0) return JSONObject()
+      .put("running", false).put("listening", false).put("auth", "unknown")
+      .put("error", "awaiting-endpoint")
+    val start = android.os.SystemClock.elapsedRealtime()
     return try {
       // Proxy.NO_PROXY: bypass the system proxy selector (see class doc, #118).
       val conn = URL(ENGINE_URL).openConnection(Proxy.NO_PROXY) as HttpURLConnection
@@ -159,7 +194,7 @@ object EngineProbe {
             EngineAuthState.UNKNOWN -> "unknown"
           })
           .put("listening", true)
-          .put("latencyMs", System.currentTimeMillis() - start)
+          .put("latencyMs", android.os.SystemClock.elapsedRealtime() - start)
       } finally {
         conn.disconnect()
       }
@@ -175,6 +210,113 @@ object EngineProbe {
   }
 
   /**
+   * Full, read-only health evidence for Soft promotion. A public HTTP 200 alone is deliberately
+   * insufficient: require authenticated Cordis inventory, every enabled Loader fiber ACTIVE,
+   * enabled preset composition fibers ACTIVE, and working
+   * session/list plus model catalog APIs. Provider-specific execution remains outside this proof.
+   */
+  fun completeSoftHealth(context: Context, hard: PluginMounts.HardManifest): Boolean {
+    return try {
+      val inventory = rpc(context, "pluginInventory/list", JSONObject()) ?: return false
+      val sessions = rpc(context, "session/list", JSONObject().put("_request", JSONObject())) ?: return false
+      val catalog = modelCatalogForHealth { method -> rpcResponse(context, method, JSONObject(), 1_500) } ?: return false
+      if (inventory.optJSONObject("result")?.opt("ok") != true || sessions.optJSONObject("result")?.opt("ok") != true) return false
+      completeSoftHealthEvidence(inventory, sessions, catalog, hard)
+    } catch (_: Throwable) { false }
+  }
+
+  /** DSH 0.3 moved the catalog out of sessionController. Only a missing route permits a 0.2 lookup. */
+  internal fun modelCatalogForHealth(fetch: (String) -> Pair<Int, JSONObject?>?): JSONObject? {
+    val primary = fetch("models/catalog") ?: return null
+    val response = if (primary.first == 404) fetch("session/modelCatalog") ?: return null else primary
+    if (response.first != 200) return null
+    return response.second?.takeIf { it.optJSONObject("result")?.opt("ok") == true }
+  }
+
+  internal fun completeSoftHealthEvidence(
+    inventory: JSONObject,
+    sessions: JSONObject,
+    catalog: JSONObject,
+    hard: PluginMounts.HardManifest,
+  ): Boolean {
+    return try {
+    if (hard.entries.isEmpty() || hard.entries.any { it.id.isNullOrBlank() || it.name.isBlank() } ||
+      !hard.fingerprint.matches(Regex("[0-9a-f]{64}"))) return false
+    val value = inventory.optJSONObject("result")?.optJSONObject("value") ?: return false
+    val rows = value.optJSONArray("entries") ?: return false
+    if (rows.length() == 0) return false
+    val seenHard = HashSet<PluginMounts.HardEntry>()
+    for (i in 0 until rows.length()) {
+      val row = rows.optJSONObject(i) ?: return false
+      val id = row.optString("entryId", "")
+      val name = row.optString("moduleName", "")
+      if (id.isBlank() || name.isBlank()) return false
+      if (row.opt("enabled") !is Boolean) return false
+      val enabled = row.optBoolean("enabled", false)
+      val phase = row.optString("fiberPhase", "")
+      // Loader inventory prefixes root rows with `include:` while the embedded manifest stores
+      // the bare row id. Match by module name and either spelling; a renamed module still fails.
+      hard.entries.firstOrNull {
+        it.name == name && (it.id == id || (it.id != null && id == "include:" + it.id))
+      }?.let { seenHard.add(it) }
+      if (enabled && phase != "active") return false
+    }
+    if (!seenHard.containsAll(hard.entries)) return false
+    val presets = value.optJSONArray("agentPresets") ?: return false
+    for (i in 0 until presets.length()) {
+      val preset = presets.optJSONObject(i) ?: return false
+      if (!preset.isNull("broken")) return false
+      val rows = preset.optJSONArray("rows") ?: return false
+      for (j in 0 until rows.length()) {
+        val row = rows.optJSONObject(j) ?: return false
+        when (row.opt("enabled")) {
+          true -> if (row.optString("fiberPhase") != "active") return false
+          false -> Unit
+          "conditional" -> return false
+          else -> return false
+        }
+      }
+    }
+    if (sessions.optJSONObject("result")?.optJSONObject("value")?.optJSONArray("items") == null) return false
+    val catalogValue = catalog.optJSONObject("result")?.optJSONObject("value") ?: return false
+    val default = catalogValue.optJSONObject("default") ?: return false
+    if (default.optString("provider").isBlank() || default.optString("model").isBlank()) return false
+    catalogValue.optJSONArray("routableProviders") != null &&
+      catalogValue.optJSONArray("groups") != null && catalogValue.optJSONArray("failures") != null
+    } catch (_: Throwable) { false }
+  }
+
+  internal fun rpc(context: Context, method: String, args: JSONObject, readTimeoutMs: Int = 1_500): JSONObject? =
+    rpcResponse(context, method, args, readTimeoutMs)?.second
+
+  private fun rpcResponse(context: Context, method: String, args: JSONObject, readTimeoutMs: Int): Pair<Int, JSONObject?>? {
+    return try {
+      val conn = URL("$ENGINE_URL/api/$method").openConnection(Proxy.NO_PROXY) as HttpURLConnection
+      try {
+        conn.requestMethod = "POST"
+        conn.connectTimeout = 1_000
+        conn.readTimeout = readTimeoutMs
+        conn.doOutput = true
+        conn.setRequestProperty("content-type", "application/json")
+        EngineAuth.attach(context, conn)
+        val rpcId = "soft-health-" + java.util.UUID.randomUUID()
+        val envelope = JSONObject().put("type", "client-request")
+          .put("rpcId", rpcId)
+          .put("method", method)
+          .put("payload", JSONObject().put("args", args))
+        conn.outputStream.use { it.write(envelope.toString().toByteArray(Charsets.UTF_8)) }
+        val status = conn.responseCode
+        if (status != 200) return status to null
+        val reply = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
+        if (reply.opt("type") != "server-response" || reply.opt("rpcId") != rpcId) return null
+        status to reply
+      } finally {
+        conn.disconnect()
+      }
+    } catch (_: Throwable) { null }
+  }
+
+  /**
    * Port-level reachability: a TCP connect to the engine port succeeds means
    * the engine process is alive — independent of HTTP readiness. Used by the
    * cooldown window and the engineProcessAlive() fallback so a slow engine
@@ -183,10 +325,16 @@ object EngineProbe {
    * @return true when the port accepts connections.
    */
   fun portReachable(timeoutMs: Int = 1000): Boolean {
+    // 端口 0 是「尚未绑定」哨兵，绝不能拿去 Socket 连接（会误连 0 或被系统改写）。
+    return localPortReachable(EngineEndpoint.port, timeoutMs)
+  }
+
+  internal fun localPortReachable(port: Int, timeoutMs: Int): Boolean {
+    if (port !in 1..65535) return false
     return try {
       val sock = Socket(Proxy.NO_PROXY)
       try {
-        sock.connect(InetSocketAddress(ENGINE_HOST, ENGINE_PORT), timeoutMs)
+        sock.connect(InetSocketAddress(ENGINE_HOST, port), timeoutMs)
         true
       } finally {
         try { sock.close() } catch (_: Exception) {}

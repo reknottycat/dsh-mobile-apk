@@ -31,7 +31,8 @@ object LogCollector {
   private const val MAX_ENGINE_CHUNK = 256 * 1024
 
   private var executor: ScheduledExecutorService? = null
-  private var appContext: Context? = null
+  @Volatile private var appContext: Context? = null
+  private val events = LogEventBuffer()
 
   /** 事件写盘专用单线程执行器（0.13.8 #174：log() 曾同步 appendText——FileIncoming 来件
    *  管线与 MainActivity 通知链都在主线程调它，磁盘慢时直接卡首帧）。FIFO 保序；daemon。 */
@@ -88,7 +89,7 @@ object LogCollector {
   private const val SEGMENTS_FILE = "boot-segments.log"
 
   /** 判据文件上限：每次启动最多 3 行、单行 <200 B；超限轮转一代（.1）。 */
-  private const val SEGMENTS_MAX_BYTES = 64L * 1024
+  private const val SEGMENTS_MAX_BYTES = 64L * 1024; private val segmentsLock = Any()
 
   /**
    * 探针口径：`[perf] TOTAL calls=… totalMs=… instances=… firstAt=…ms singles=… loopP99Ms=… loopSamples=…`
@@ -177,6 +178,15 @@ object LogCollector {
     return null
   }
 
+  /** A TOTAL can precede the shell's LISTEN observation; cache it, but only emit once associated. */
+  internal data class ComposeTotalUpdate(val totalMs: Long, val shouldEmit: Boolean)
+
+  internal fun composeTotalUpdate(currentTotalMs: Long, listenMs: Long, engineText: String): ComposeTotalUpdate? {
+    val total = parseComposeTotalMs(engineText) ?: return null
+    if (total == currentTotalMs) return null
+    return ComposeTotalUpdate(total, shouldEmit = listenMs > 0L)
+  }
+
   /**
    * 纯函数：判定 compose 口径的来源标签。这是「未装探针」与「采样为 0」可区分的**判据面**
    * （-1 混过 42 个样本的教训 → 详档 §5.1 C6 要求 `t_compose_total != -1`）。
@@ -199,6 +209,52 @@ object LogCollector {
     COMBO_CACHE_RE.containsMatchIn(text) -> SOURCE_A3_ONLY
     else -> SOURCE_NONE
   }
+
+
+  /**
+   * 从引擎输出中解析 loader-settle 耗时（性能审计 #6）。
+   *
+   * ── 为什么是「解析」而不是「测量」────────────────────────────────────────────
+   * loader-settle 是**引擎进程内部**的量（上游激活全部 Loader entry 的模块编译/求值链）。
+   * 壳侧只能观测到「引擎 stdout 出现了哪一行」，造不出这个数值。既有 check-boot-budget.mjs
+   * 的头注已记录：该窗口是冷启动窗口的**支配项**（设备 n=24 实测 1532.5-7288.1 ms）。
+   *
+   * ── 为什么必须能返回 null ───────────────────────────────────────────────────
+   * 出厂引擎 argv 不装 phase 探针 ⇒ 绝大多数设备上这一行**不存在**。此时必须返回 null，
+   * 由调用方写 absent=probe-not-installed，**绝不写 0 冒充**（0 会让门禁误以为「瞬间完成」）。
+   * 这与既有 t_compose_total 的 -1 口径同源，理由相同。
+   *
+   * 期望行形态（phase 探针，见 scripts/check-perf-instrumentation.mjs 的 PHASE_PROBE_MARKERS）:
+   *   [perf] phase name=loader-settle ms=1234
+   * 兼容 name=loader-settle-ms / settleMs= 两种历史写法；取**最后一次**出现（汇总行 last-wins）。
+   */
+  internal fun loaderSettleMs(text: String): Long? {
+    if (text.isEmpty()) return null
+    // issue #1342 ②：取**文本位置最靠后**的那次出现，而不是「最后跑完的那个正则」。
+    // 三个正则依次跑，旧的 `last` 会被后跑的正则无条件覆盖 —— 于是日志里同时出现历史
+    // 写法与 phase 探针时，**较早**的那个值胜出（settleMs=999 在前、
+    // name=loader-settle ms=1234 在后 → 得到 999），与上面注释声明的「最后一次出现」
+    // 恰好相反。按 m.range.first 比位置，才与文档一致。
+    var bestIndex = -1
+    var best: Long? = null
+    for (regex in LOADER_SETTLE_RES) {
+      for (m in regex.findAll(text)) {
+        val value = m.groupValues[1].toLongOrNull() ?: continue
+        if (value < 0L) continue
+        if (m.range.first > bestIndex) {
+          bestIndex = m.range.first
+          best = value
+        }
+      }
+    }
+    return best
+  }
+
+  private val LOADER_SETTLE_RES = listOf(
+    Regex("name=loader-settle[^\\n]*?ms=(-?\\d+)"),
+    Regex("name=loader-settle-ms[^\\n]*?ms=(-?\\d+)"),
+    Regex("settleMs=(-?\\d+)"),
+  )
 
   /**
    * 单行判据格式（纯函数）。**字段恒在场、未知一律 -1、绝不省字段**（T2 定稿口径）：
@@ -242,14 +298,19 @@ object LogCollector {
   /**
    * 引擎启动请求（EngineManager.startWithArgs 的 spawn 点）：重置本世代并**立即落一行**
    * `note=boot-start`——引擎随后即使启动失败、端口从未应答，三字段也已经在判据文件里。
+   *
+   * @param engineHeapMb 本次生效的 V8 老生代上限（MB，见 EngineManager.engineHeapMb）。
+   *   默认 -1 = 未知/未注入，**如实显示**而不是编造一个值。它落进 boot-segments.log 的
+   *   boot-start 行，回答「这次启动到底给了引擎多大堆」——此前该事实**任何诊断面都取不到**，
+   *   于是堆相关问题只能靠猜（0.14.8 堆下限同批修）。
    */
-  fun markBootStart(context: Context) {
+  fun markBootStart(context: Context, engineHeapMb: Int = -1) {
     segBootStartMs = System.currentTimeMillis()
     segListenMs = 0L
     segComposeTotalMs = -1L
     segComposeSource = SOURCE_NONE
     segFirstHttpMs = 0L
-    emitBootSegments(context, "note=boot-start")
+    emitBootSegments(context, "note=boot-start engineHeapMb=" + engineHeapMb)
     // （乙）解析链必须与调试日志采集器**解耦**：采集器默认关闭，旧实现把探针解析只挂在 tick()
     // 里 ⇒ 默认设备上即使探针在场也永远落不出 t_compose_total（恒 -1 的第二半成因）。这里起一条
     // 有界轻量 tail，只在本次启动窗口内观察 engine.log，绝不依赖任何用户开关。
@@ -286,8 +347,12 @@ object LogCollector {
         val deadline = System.currentTimeMillis() + PROBE_WINDOW_MS
         var sawProbe = false
         var graceAfterProbe = 0
+        // 性能审计 #6：累积本窗口读到的引擎输出（有界），供 loader-settle 解析。
+        // 上限与单次读上限同量级，避免长时间窗口把整份 engine.log 攒进内存。
+        val seen = StringBuilder()
         while (System.currentTimeMillis() < deadline) {
           val text = readEngineLogFrom(ctx, probeThreshold = probeOffset, advanced = { probeOffset = it })
+          if (seen.length < MAX_ENGINE_CHUNK) seen.append(text)
           if (text.isNotEmpty()) {
             val source = composeProbeSource(text)
             if (source != SOURCE_NONE) segComposeSource = source
@@ -318,6 +383,18 @@ object LogCollector {
           val note = if (segComposeSource == SOURCE_NONE) "probe-absent" else "probe-no-total"
           emitBootSegments(ctx, note + " source=" + segComposeSource)
         }
+        // 性能审计 #6：loader-settle 分段。该量只能由引擎侧 phase 探针给出（壳侧造不出来），
+        // 因此**必须显式区分「拿到了」与「探针未装」**——后者如实写 absent，绝不写 0 冒充。
+        try {
+          val settle = loaderSettleMs(seen.toString())
+          BootPhaseTrace.mark(
+            ctx,
+            BootPhaseTrace.LOADER_SETTLE,
+            if (settle != null) "ms=" + settle else "absent=probe-not-installed",
+          )
+        } catch (_: Throwable) {
+          // 埋点失败不影响启动。
+        }
       } catch (t: Throwable) {
         Log.w(TAG, "probe tail failed: " + (t.message ?: t.javaClass.simpleName))
       } finally {
@@ -337,7 +414,7 @@ object LogCollector {
       RandomAccessFile(f, "r").use { raf ->
         val start = if (probeThreshold > raf.length()) 0L else probeThreshold
         raf.seek(start)
-        val size = (raf.length() - start).toInt().coerceAtMost(MAX_ENGINE_CHUNK)
+        val size = (raf.length() - start).coerceIn(0L, MAX_ENGINE_CHUNK.toLong()).toInt()
         if (size <= 0) return ""
         val buf = ByteArray(size)
         val n = raf.read(buf)
@@ -383,13 +460,11 @@ object LogCollector {
 
   /** 探针 TOTAL 出现/更新时补落一行（真实 t_compose_total）。 */
   private fun maybeEmitComposeTotal(ctx: Context, engineText: String) {
-    if (segListenMs <= 0L) return
     val source = composeProbeSource(engineText)
     if (source != SOURCE_NONE) segComposeSource = source
-    val total = parseComposeTotalMs(engineText) ?: return
-    if (total == segComposeTotalMs) return
-    segComposeTotalMs = total
-    emitBootSegments(ctx, "note=compose-total")
+    val update = composeTotalUpdate(segComposeTotalMs, segListenMs, engineText) ?: return
+    segComposeTotalMs = update.totalMs
+    if (update.shouldEmit) emitBootSegments(ctx, "note=compose-total")
   }
 
   private fun emitBootSegments(ctx: Context, note: String) {
@@ -407,9 +482,9 @@ object LogCollector {
 
   /**
    * 追加一行到壳侧判据文件（files/boot-segments.log，O_APPEND；超限轮转一代 .1）。
-   * 唯一写者就是壳自己 → 不存在「被别的进程从它自己的偏移覆盖」的窗口（engine.log 的教训）。
+   * 唯一**进程**写者是壳自己；但进程内两个线程（调用线程 / probe 尾线程）会同时进来，整段加锁（issue #1366）。
    */
-  private fun appendToSegmentsFile(ctx: Context, line: String) {
+  private fun appendToSegmentsFile(ctx: Context, line: String) = synchronized(segmentsLock) {
     try {
       val f = File(ctx.filesDir, SEGMENTS_FILE)
       if (f.length() > SEGMENTS_MAX_BYTES) {
@@ -462,11 +537,7 @@ object LogCollector {
     pageSideRuntime: String = PAGE_RUNTIME_UNAVAILABLE,
   ) {
     val ctx = context.applicationContext
-    val runtime = pageSideRuntime.replace('\n', ' ').replace('\r', ' ')
-    val line = BOOT_DIAG_MARK + " source=" + source +
-      " " + bootSegmentsSnapshot() +
-      " pageSideRuntime=" + runtime +
-      " detail=" + detail.replace('\n', ' ').replace('\r', ' ')
+    val line = bootDiagLine(source, detail, pageSideRuntime, bootSegmentsSnapshot())
     try {
       val f = File(ctx.filesDir, BOOT_DIAG_FILE)
       if (f.length() > BOOT_DIAG_MAX_BYTES) {
@@ -478,6 +549,17 @@ object LogCollector {
     } catch (t: Throwable) {
       Log.w(TAG, "boot diag write failed: " + (t.message ?: t.javaClass.simpleName))
     }
+  }
+
+  internal fun bootDiagLine(source: String, detail: String, pageSideRuntime: String, segments: String): String {
+    val runtime = pageSideRuntime.replace('\n', ' ').replace('\r', ' ')
+    val safeDetail = detail.replace('\n', ' ').replace('\r', ' ')
+    return EngineAuth.redact(
+      BOOT_DIAG_MARK + " source=" + source +
+        " " + segments +
+        " pageSideRuntime=" + runtime +
+        " detail=" + safeDetail,
+    )
   }
 
   /** 页面侧运行时装配状态**从壳侧不可得**时的显式标注（不得留空数组）。 */
@@ -515,11 +597,14 @@ object LogCollector {
    *
    * @param stage 失败阶段（可判别的短标识，如 `engine-start-false` / `process-died-during-boot` /
    *   `boot-budget-exceeded` / `start-flow-exception` / `snapshot-refresh-failed`）
-   * @param detail 人类可读的一句话补充（不含凭据）
-   * @param error 导致失败的异常（可为 null —— 多数失败分支是布尔判定而非异常）
+   * @param detail 人类可读的一句话补充（组装行时强制过 [EngineAuth.redact]，#673）
+   * @param error 导致失败的异常（可为 null —— 多数失败分支是布尔判定而非异常；栈同样过 redact）
    */
   fun writeBootFail(context: Context, stage: String, detail: String, error: Throwable? = null) {
-    writeBootFailTo(context.applicationContext.filesDir, stage, detail, error, System.currentTimeMillis())
+    writeBootFailTo(
+      context.applicationContext.filesDir, stage, detail, error, System.currentTimeMillis(),
+      embeddedAssetFingerprint(context),
+    )
     // 失败路径必须有 Log.e（用户反馈第 5 项：logcat 里连一行都没有）。
     Log.e(TAG, "boot failed: stage=" + stage + " detail=" + detail, error)
   }
@@ -533,6 +618,8 @@ object LogCollector {
    *
    * @param filesDir 应用私有目录（生产传 `context.applicationContext.filesDir`）
    * @param nowMs 时间戳（单测可注入固定值）
+   * @param embeddedSnapshot 内嵌资产指纹（0.14.7 / task-9），见 [writeBootFail] 的重载说明；
+   *   缺省 null 时按 live 指纹单列的**旧口径**渲染（既有单测与调用方不传即可）。
    */
   internal fun writeBootFailTo(
     filesDir: File,
@@ -540,8 +627,13 @@ object LogCollector {
     detail: String,
     error: Throwable?,
     nowMs: Long,
+    embeddedSnapshot: String? = null,
   ) {
-    appendBounded(filesDir, BOOT_FAIL_FILE, bootFailLine(filesDir, stage, detail, error, nowMs), BOOT_FAIL_MAX_BYTES)
+    appendBounded(
+      filesDir, BOOT_FAIL_FILE,
+      bootFailLine(filesDir, stage, detail, error, nowMs, embeddedSnapshot),
+      BOOT_FAIL_MAX_BYTES,
+    )
   }
 
   /**
@@ -557,6 +649,8 @@ object LogCollector {
    *
    * @param filesDir 用于取配置指纹
    * @param nowMs 时间戳
+   * @param embeddedSnapshot **内嵌**资产指纹（`assets/snapshot.sha256` 的声明值），与 live 指纹并列；
+   *   见 [bootConfigFingerprint] 的 `snapshotEmbedded=` 字段说明。
    * @return 完整的单行诊断（不含行尾换行）
    */
   internal fun bootFailLine(
@@ -565,13 +659,14 @@ object LogCollector {
     detail: String,
     error: Throwable?,
     nowMs: Long,
+    embeddedSnapshot: String? = null,
   ): String {
     val sb = StringBuilder()
     sb.append(BOOT_FAIL_MARK)
       .append(" stage=").append(stage)
       .append(" at=").append(nowMs)
       .append(" ").append(bootSegmentsSnapshot())
-      .append(" fingerprint=").append(bootConfigFingerprint(filesDir))
+      .append(" fingerprint=").append(bootConfigFingerprint(filesDir, embeddedSnapshot))
     if (error != null) {
       // 异常类名 + 栈：用户反馈的核心诉求就是「有没有栈可读」。栈必须有界（单条不得爆文件）。
       sb.append(" error=").append(error.javaClass.name)
@@ -580,12 +675,17 @@ object LogCollector {
         error.printStackTrace(java.io.PrintWriter(sw))
         sw.toString()
       } catch (_: Throwable) { "" }
-      sb.append(" stack=").append(stack.replace('\n', '|').replace('\r', '|').take(BOOT_FAIL_STACK_MAX_CHARS))
+      sb.append(" stack=").append(
+        EngineAuth.redact(stack).replace('\n', '|').replace('\r', '|').take(BOOT_FAIL_STACK_MAX_CHARS),
+      )
     } else {
       // 显式标注「本次失败无可读异常」——绝不留空（空字段会让读的人以为漏采）。
       sb.append(" error=none(boolean-failure-path) stack=none")
     }
-    sb.append(" detail=").append(detail.replace('\n', ' ').replace('\r', ' '))
+    // #673：detail 与 stack 都在组装行内强制过 EngineAuth.redact——拒启收口（#657）把 spawn
+    // 异常的 message 原样当 detail 传入，异常消息可能携带带 token 的引擎 URL；注释里那句
+    // 「detail 不含凭据」此前只是约定没有强制。诊断包会离开进程，token 绝不能跟着走。
+    sb.append(" detail=").append(EngineAuth.redact(detail).replace('\n', ' ').replace('\r', ' '))
     return sb.toString()
   }
 
@@ -604,6 +704,8 @@ object LogCollector {
       filesDir, BOOT_FAIL_FILE,
       BOOT_FAIL_MARK + " stage=ok at=" + System.currentTimeMillis() +
         " " + bootSegmentsSnapshot() +
+        // 无 Context 的 ok 标记取不到 assets：`snapshotEmbedded=na` 是**如实**的「本次未采到」，
+        // 与本文件「绝不留空」的纪律一致（空值会让读的人以为漏采）。
         " fingerprint=" + bootConfigFingerprint(filesDir) +
         " error=none stack=none detail=" + detail.replace('\n', ' ').replace('\r', ' '),
       BOOT_FAIL_MAX_BYTES,
@@ -623,7 +725,7 @@ object LogCollector {
    *
    * 任一取不到写 `na`，**绝不留空**（空字段正是「看起来正常」误导的同一族形态）。
    */
-  internal fun bootConfigFingerprint(files: File): String {
+  internal fun bootConfigFingerprint(files: File, embeddedSnapshot: String? = null): String {
     val snap = readTrimmed(File(files, ".snapshot-fingerprint")) ?: "na"
     val tx = if (File(files, ".snapshot-transaction").exists()) "present" else "absent"
     val repair = if (File(files, ".profile-patch-repair-" + BuildConfig.VERSION_NAME).exists()) "present" else "absent"
@@ -634,9 +736,32 @@ object LogCollector {
       engineLog.length() == 0L -> "empty"
       else -> "bytes=" + engineLog.length()
     }
-    return "snapshot=" + snap + ",vcode=" + BuildConfig.VERSION_CODE +
+    // 0.14.7 / task-9：**内嵌**资产指纹必须与 live 指纹并列出现，且字段名一眼可分。
+    // 为什么：`snapshot=` 读的是 live/已提交的 `.snapshot-fingerprint`，而真正被解码的是
+    // 安装包里的 `assets/snapshot.tar.xz`（声明值在 `assets/snapshot.sha256`）。
+    // 坏的是「内嵌资产」还是「live 提交值不一致」，此前在 boot-fail.log 里**无法区分**
+    // ——这正是本 issue 的日志误导来源。`snapshotEmbedded=` 是**声明值**（不改动既有字段名，
+    // 消费方与既有单测不受影响）；两者不相等即说明 live 与安装包不同源。
+    // 注意：这里刻意**不**写「实际字节摘要」——那属于刷新期预检的判据（见 EngineManager），
+    // 本字段的职责只是在失败现场摆出「安装包声称的是什么」。
+    val embedded = embeddedSnapshot?.takeIf { it.isNotBlank() } ?: "na"
+    return "snapshot=" + snap + ",snapshotEmbedded=" + embedded + ",vcode=" + BuildConfig.VERSION_CODE +
       ",transaction=" + tx + ",patchRepair=" + repair + ",home=" + home +
       ",engineLog=" + engineLogState
+  }
+
+  /**
+   * 读出**内嵌**资产指纹（`assets/snapshot.sha256` 的声明值）供 [bootConfigFingerprint] 使用。
+   *
+   * 为什么是一个独立的小函数：读取必须 fail-soft（诊断面绝不因取指纹失败而改变主流程），
+   * 且与 [EngineManager] 的读取**同一份文件**。这里只做「读 + 归一化」，不做任何判据
+   * ——判据在 EngineManager（预检）与 SnapshotFingerprintPolicy（声明值格式）里。
+   */
+  internal fun embeddedAssetFingerprint(context: Context): String? = try {
+    context.assets.open("snapshot.sha256").bufferedReader().use { it.readText().trim() }
+      .takeIf { it.isNotEmpty() }
+  } catch (_: Throwable) {
+    null
   }
 
   /** 读一个小文本文件并 trim；不存在/读失败返回 null（指纹面必须 fail-soft，绝不抛）。 */
@@ -697,7 +822,33 @@ object LogCollector {
         "unreadable"
       }
     }
-    return "engineLog=" + state + "," + gens + ",firstLine=" + firstLine
+    // 堆耗尽必须单独抓出来（0.14.8 堆下限）——**不能被首行遮蔽**：
+    // V8 的 FATAL ERROR: Reached heap limit / Ineffective mark-compacts near heap limit
+    // 往往不是第一行（引擎先打印若干 setup 行才进到分配密集段），而 firstLine 只取首个非空行，
+    // 于是一次堆 OOM 在 boot-fail.log 里会显示成一句无害的开场白，真因彻底不可见。
+    // 这正是「兜底码丢真因」的同型缺陷：诊断能力在，入口把它盖住了。
+    // 该字段与 firstLine **并存**（不替换），且只在真出现时写，不给每条失败加噪声。
+    val heapOom = when (state) {
+      "absent", "empty" -> "none"
+      else -> try {
+        base.useLines { seq ->
+          seq.firstOrNull { line ->
+            val l = line.lowercase()
+            // 逐条枚举原句会随 V8 版本过时（本条测试当场抓到漏了 MarkCompactCollector 一族）。
+            // 判据改为「FATAL 级 + 堆语义」，覆盖 V8 全部已知措辞且不误伤健康行：
+            //   Reached heap limit / Ineffective mark-compacts near heap limit
+            //   CALL_AND_RETRY_LAST Allocation failed - JavaScript heap out of memory
+            //   MarkCompactCollector: young object promotion failed（无 heap 字样）
+            val fatal = l.contains("fatal error") || l.contains("fatal:")
+            val heapish = l.contains("heap") || l.contains("markcompact") || l.contains("allocation failed")
+            (fatal && heapish) || l.contains("heap out of memory")
+          }?.let { EngineAuth.redact(it).replace('\n', ' ').take(600) } ?: "none"
+        } ?: "none"
+      } catch (_: Throwable) {
+        "unreadable"
+      }
+    }
+    return "engineLog=" + state + "," + gens + ",firstLine=" + firstLine + ",heapOom=" + heapOom
   }
 
   /** 有界追加 + 超限轮转一代（boot-diag / boot-fail 共用形态；唯一写者是壳）。 */
@@ -741,6 +892,28 @@ object LogCollector {
   /** 页面**就绪**前缀（L-1 的判据来源）：页面首次 rendered() 为真时报一条。 */
   const val PAGE_READY_PREFIX = "[dsh-boot-ready]"
 
+  /**
+   * 页面**插件装配失败**前缀（CONTRACT §1，与页面侧 BOOT_FAILED_PREFIX='[dsh-boot-failed]'
+   * 逐字一致）。页面注入层判定「终局失败」后经 **console.error** 发布契约行：
+   *
+   * ```
+   * [dsh-boot-failed] dsh-boot-diag source=page-plugin-fail detail=<折叠k=v> failedIds=<逗号分隔|-> pageSideRuntime=<JSON>
+   * ```
+   *
+   * 与 ready/stall 同族（同一条 console 通道），但语义相反：它宣告页面**不会**再自愈到就绪，
+   * 壳侧据此落失败终态并退出到引导页错误相位。两侧常量必须字节一致，改动须跨仓同步。
+   */
+  const val PAGE_PLUGIN_FAIL_PREFIX = "[dsh-boot-failed]"
+
+  /** failedIds= 里单条 id 的合法形状（CONTRACT §1 第 5 条，与页面侧过滤口径同源）。 */
+  private val CLIENT_FAILED_ID = Regex("^[@A-Za-z0-9][@A-Za-z0-9._/-]*\$")
+
+  /** failedIds= 最多保留的条目数（CONTRACT §1 第 5 条：页面侧最多 8 项）。 */
+  private const val MAX_CLIENT_FAILED_IDS = 8
+
+  /** 单条 id 的最大长度（CONTRACT §1 第 5 条：≤120）。 */
+  private const val MAX_CLIENT_FAILED_ID_CHARS = 120
+
   /** 页面控制台行的分流结果（`null` = 与本插件无关，直接透传原日志行为）。 */
   internal data class PageConsoleRoute(val source: String, val detail: String)
 
@@ -760,6 +933,9 @@ object LogCollector {
     val folded = text.replace('\n', ' ').replace('\r', ' ').trim()
     if (folded.startsWith(PAGE_STALL_PREFIX)) return PageConsoleRoute("page-console", folded)
     if (folded.startsWith(PAGE_READY_PREFIX)) return PageConsoleRoute("page-console", folded)
+    // 第三分支（CONTRACT §3）：页面宣告插件装配终局失败。source 仍是 page-console（同一条
+    // 控制台通道的家族），排在 ready/stall 之后——顺序即契约，前两条必须先生效。
+    if (folded.startsWith(PAGE_PLUGIN_FAIL_PREFIX)) return PageConsoleRoute("page-console", folded)
     return null
   }
 
@@ -770,6 +946,46 @@ object LogCollector {
   /** 该页面控制台行是否表示「页面自报卡住」（L-2 的诊断载荷）。 */
   internal fun isPageStallMessage(message: String): Boolean =
     (message ?: "").trimStart().startsWith(PAGE_STALL_PREFIX)
+
+  /**
+   * 该页面控制台行是否表示「客户端插件装配终局失败」（CONTRACT §1/§3）。
+   *
+   * 判据是**行首前缀**（trimStart 后 startsWith），与 ready/stall 同款：页面侧保证前缀在行首
+   * 且无前导空白。只认前缀，不做任何字段解析——解析交给 [clientFailedIdsOf]，两者各自可反证。
+   */
+  internal fun isClientPluginTreeFailureMessage(message: String): Boolean =
+    (message ?: "").trimStart().startsWith(PAGE_PLUGIN_FAIL_PREFIX)
+
+  /**
+   * 纯函数：从契约行取出 failedIds= 字段 → split(",") → 过滤 "-" / 空 / 不合法项（CONTRACT §3）。
+   *
+   * 合法性口径与页面侧发布时的过滤**同源**（CONTRACT §1 第 5 条）：id 必须匹配
+   * [@A-Za-z0-9] 起头、其余为 [@A-Za-z0-9._/-]，长度 ≤120，且最多 8 项。
+   * 页面侧已经把不合法的项滤掉了，壳侧**必须再滤一遍**——跨仓契约的任一侧都可能被单独改坏，
+   * 而把垃圾 id 传进外科拔除的代价是误删用户插件，宁可两边都严。
+   *
+   * 截断行为（fold 有 2048 字符上限）：字段缺失 / 被截断成半截 id / 写成 "-" 时，
+   * 解析结果是「更少的 id」或空列表，**绝不臆造**——空列表让上层退回「整份回滚或如实拒绝」。
+   *
+   * @param message 页面 console 原文（可能含换行）
+   * @return 合法 id 列表（最多 8 项；无字段/全不合法返回空列表）
+   */
+  internal fun clientFailedIdsOf(message: String): List<String> {
+    val text = message ?: return emptyList()
+    val key = "failedIds="
+    val at = text.indexOf(key)
+    if (at < 0) return emptyList()
+    val rest = text.substring(at + key.length)
+    // 字段值到下一个空白或行尾；契约保证值是「无引号无空格」的逗号分隔串。
+    // 被 fold 截断时 rest 里可能没有空白，整体即（半截）值——半截 id 会被下面的形状过滤掉。
+    val end = rest.indexOfFirst { it.isWhitespace() }
+    val value = (if (end < 0) rest else rest.substring(0, end)).trim()
+    if (value.isEmpty() || value == "-") return emptyList()
+    return value.split(",")
+      .map { it.trim() }
+      .filter { it.isNotEmpty() && it != "-" && it.length <= MAX_CLIENT_FAILED_ID_CHARS && CLIENT_FAILED_ID.matches(it) }
+      .take(MAX_CLIENT_FAILED_IDS)
+  }
 
   /** 当前分段判据快照（诊断行/自检面共用；未知一律 -1）。 */
   internal fun bootSegmentsSnapshot(): String =
@@ -783,12 +999,14 @@ object LogCollector {
    */
   fun log(tag: String, message: String) {
     val ctx = appContext ?: return
-    val ts = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(Date())
+    if (!events.offer(System.currentTimeMillis(), tag, message)) return
     logExecutor.execute {
-      try {
-        appendToDayFile(ctx, "$ts $tag: $message\n")
-      } catch (t: Throwable) {
-        Log.w(TAG, "event log write failed: " + (t.message ?: t.javaClass.simpleName))
+      events.drain { text ->
+        try {
+          appendToDayFile(ctx, text)
+        } catch (t: Throwable) {
+          Log.w(TAG, "event log write failed: " + (t.message ?: t.javaClass.simpleName))
+        }
       }
     }
   }
@@ -864,7 +1082,7 @@ object LogCollector {
       RandomAccessFile(f, "r").use { raf ->
         if (engineLogOffset > raf.length()) engineLogOffset = 0 // file was rotated/truncated
         raf.seek(engineLogOffset)
-        val size = (raf.length() - engineLogOffset).toInt().coerceAtMost(MAX_ENGINE_CHUNK)
+        val size = (raf.length() - engineLogOffset).coerceIn(0L, MAX_ENGINE_CHUNK.toLong()).toInt()
         val buf = ByteArray(size)
         val n = raf.read(buf)
         engineLogOffset = raf.filePointer
@@ -881,13 +1099,82 @@ object LogCollector {
    *  咽喉，写前过 EngineAuth.redact——engine.log 本体不动（鉴权链依赖），脱敏只作用于这份副本。 */
   private fun appendToDayFile(ctx: Context, text: String) {
     val day = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
-    val dir = currentDir(ctx)
-    val safe = EngineAuth.redact(text)
-    val file = File(dir, "dsh-$day.log")
-    if (file.exists() && file.length() > MAX_FILE_BYTES) {
+    appendDayFile(currentDir(ctx), day, EngineAuth.redact(text))
+  }
+
+  /**
+   * 按天日志的写锁（issue #1509）。
+   *
+   * 为什么必须加锁：这份文件有**多个写者**——[log] 的调用线程、[tick] 的调度线程、以及
+   * [emitBootSegments] 的调用线程与 probe 尾线程。它们都会进「查长度 → 可能轮转 → 追加」
+   * 这串**非原子**操作：两线程交错时，轮转窗口内的写入会落到刚被 rename 走的文件句柄上
+   * （内容写进 .1.log），长度判据也会读到别人半完成的状态。与 #1366 给分段日志加的
+   * [segmentsLock] 是同一类缺陷、同一口径。
+   */
+  private val dayFileLock = Any()
+
+  /**
+   * 「查长度 → 轮转 → 追加」整段串行（issue #1509）。
+   *
+   * 判据与动作做成参数，是为了让 JVM 单测能直接判**互斥**（注入一个会等待的 rotate，
+   * 两线程同时进来时观察是否重叠），而不是靠读源码文本——判据必须能真打红。
+   *
+   * @param dir 日志目录。
+   * @param day `yyyy-MM-dd` 日期段。
+   * @param text 已脱敏的待写文本。
+   * @param shouldRotate 轮转判据（默认：文件超过 [MAX_FILE_BYTES]）。
+   * @param rotate 轮转动作（默认：三代滚动到 .1/.2）。
+   */
+  internal fun appendDayFile(
+    dir: File,
+    day: String,
+    text: String,
+    shouldRotate: (File) -> Boolean = { it.exists() && it.length() > MAX_FILE_BYTES },
+    rotate: (File) -> Unit = { file ->
       rotateDayFile(file, File(dir, "dsh-$day.1.log"), File(dir, "dsh-$day.2.log"))
+    },
+  ) = synchronized(dayFileLock) {
+    val file = File(dir, "dsh-$day.log")
+    if (shouldRotate(file)) rotate(file)
+    file.appendText(text)
+    pruneDayLogs(dir, activeDay = day)
+  }
+
+  private const val DAY_LOG_MAX_FILES = 21
+  private const val DAY_LOG_MAX_TOTAL_BYTES = 32L * 1024 * 1024
+  private val DAY_LOG_PATTERN = Regex("^dsh-(\\d{4}-\\d{2}-\\d{2})(?:\\.(\\d+))?\\.log$")
+
+  /** Retain newest daily log files within count and total byte budgets, never deleting [activeDay]. */
+  internal fun pruneDayLogs(
+    dir: File,
+    activeDay: String,
+    maxKeepFiles: Int = DAY_LOG_MAX_FILES,
+    maxTotalBytes: Long = DAY_LOG_MAX_TOTAL_BYTES,
+  ): Int {
+    if (!dir.isDirectory) return 0
+    val candidates = (dir.listFiles() ?: return 0)
+      .filter { f ->
+        if (!f.isFile || SnapshotFs.isSymbolicLink(f)) return@filter false
+        val m = DAY_LOG_PATTERN.matchEntire(f.name) ?: return@filter false
+        m.groupValues[1] != activeDay
+      }
+      .sortedWith(compareBy<File> { it.lastModified() }.thenBy { it.name })
+    var totalBytes = (dir.listFiles() ?: emptyArray())
+      .filter { it.isFile && !SnapshotFs.isSymbolicLink(it) && DAY_LOG_PATTERN.matches(it.name) }
+      .sumOf { it.length() }
+    var totalCount = (dir.listFiles() ?: emptyArray())
+      .count { it.isFile && !SnapshotFs.isSymbolicLink(it) && DAY_LOG_PATTERN.matches(it.name) }
+    var removed = 0
+    for (old in candidates) {
+      if (totalCount <= maxKeepFiles && totalBytes <= maxTotalBytes) break
+      val len = old.length()
+      if (old.delete()) {
+        totalCount -= 1
+        totalBytes -= len
+        removed += 1
+      }
     }
-    file.appendText(safe)
+    return removed
   }
 
   /**

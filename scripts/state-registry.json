@@ -8,6 +8,66 @@
   ],
   "states": [
     {
+      "id": "bundled-snapshot-storage",
+      "holder": "APK 内 plugin-hard-manifest.json 的 snapshotStorage，只读构建产物",
+      "writePath": "scripts/build-hard-manifest.mjs:snapshotStorage 按注入后的快照成员统计净字节、块占用和目录项",
+      "sourceOfTruth": "最终归档的 SHA-256、各成员的大小、设备数据分区块长和文件额外占用",
+      "syncPath": "EngineManager 在解压前核对完整清单与 APK 快照指纹，SnapshotTransaction.bundledAllocationBytes 仅采用匹配块长的有效数据，保留 XZ 预算下限",
+      "evidence": { "kind": "grep", "file": "dsh-mobile-apk/app/src/main/java/com/dsharnessmobile/shell/EngineManager.kt", "pattern": "SnapshotTransaction.bundledAllocationBytes" }
+    },
+    {
+      "id": "engine-webview-document-generation",
+      "holder": "每个 MainActivity 的 EngineDocumentGeneration，仅主线程、非持久化",
+      "writePath": "dsh-mobile-apk/app/src/main/java/com/dsharnessmobile/shell/MainActivity.kt:loadConfirmedEnginePage / showWeb / shouldOverrideUrlLoading，在已确认的整页导航下发后记账；同文档跳转不记账",
+      "sourceOfTruth": "EngineEndpoint.confirmedGeneration（EngineManager 自有子进程日志确认），非端口与设置开关",
+      "syncPath": "前台 HTTP 观察与发起自动换代导航时，须为同一存活受管子进程和确认世代；同址仅重载一次。首航 cookie 尚未回调时保留候选，换代后在新观察上补一次；不挤占显式恢复或清空会话",
+      "evidence": { "kind": "grep", "file": "dsh-mobile-apk/app/src/main/java/com/dsharnessmobile/shell/MainActivity.kt", "pattern": "engineDocument.navigated" }
+    },
+    {
+      "id": "engine-loopback-endpoint",
+      "holder": "壳侧 EngineEndpoint；绑定结果由当前世代的自有引擎产生",
+      "writePath": "dsh-mobile-apk/app/src/main/java/com/dsharnessmobile/shell/EngineAuth.kt:tokenFromCurrentLog → EngineEndpoint.kt:publishReportedPort",
+      "sourceOfTruth": "本轮自有引擎 server.address().port；.engine-endpoint.json 只保存下次启动偏好，不构成引擎归属证明",
+      "syncPath": "EngineProbe、Cookie、WebView、HTTP 与 Mux 读内存端点；EP1 在监听完成时更新 DSH_ENGINE_PORT，插件按请求读取；绑定中端口 0 拒绝发送",
+      "evidence": { "kind": "grep", "file": "dsh-mobile-apk/app/src/main/java/com/dsharnessmobile/shell/EngineEndpoint.kt", "pattern": "publishReportedPort" }
+    },
+    {
+      "id": "native-startup-repair-gate",
+      "holder": "RepairState",
+      "writePath": "dsh-mobile-apk/app/src/main/java/com/dsharnessmobile/shell/RepairState.kt:requireRepair / beginUserRetry / reset",
+      "sourceOfTruth": "自动重试预算耗尽与用户显式重试意图",
+      "syncPath": "普通启动/回前台保留故障页；用户点重试清 required/retries 再走原启动链；助手是独立可选出口",
+      "evidence": { "kind": "grep", "file": "dsh-mobile-apk/app/src/main/java/com/dsharnessmobile/shell/MainActivity.kt", "pattern": "retryEngineExplicitly" }
+    },
+    {
+      "id": "external-linux-environment",
+      "holder": "内置宿主动态加载的 linuxBootstrap 服务；用户确认安装/启用，APK 提供资产适配与展示",
+      "writePath": "plugins/dsh-android-linux-env/src/linux-environment.ts:registerLinuxEnvironmentRoutes → linuxBootstrap.install/reinstall/uninstall/setAutoUpdateEnabled",
+      "sourceOfTruth": "外部 bootstrap 在 context.filesDir/linux-environment 下持久化的安装版本、应用版本基线、偏好与自动检查尝试；DSH_APP_VERSION 来自 BuildConfig",
+      "syncPath": "宿主启动时加载 bootstrap 并恢复已持久化的启用意图；设置入口始终可见，受鉴权 GET status/manifest 展示事实，确认后原生预置全部资产再 POST 安装。客户端不持久化安装状态。",
+      "evidence": {
+        "kind": "grep",
+        "file": "dsh-mobile-apk/plugins/dsh-android-linux-env/src/linux-environment.ts",
+        "pattern": "bootstrap.setAutoUpdateEnabled"
+      }
+    },
+    {
+      "id": "linux-runtime-readiness",
+      "holder": "android-linux-env 的 createLinuxLifecycle 进程内快照",
+      "writePath": "plugins/dsh-android-linux-env/src/linux-lifecycle.ts:createLinuxLifecycle.attach/fail/stop/stopped",
+      "sourceOfTruth": "bootstrap 的安装与恢复结果、订阅状态，以及本代引擎关闭意图；启动期间不推断已就绪",
+      "syncPath": "linux_environment_status 与每轮 required system context 读取同一快照；Linux 工具按实际激活注册；宿主销毁取消订阅并关闭运行时。",
+      "evidence": { "kind": "grep", "file": "plugins/dsh-android-linux-env/src/index.ts", "pattern": "lifecycle.snapshot" }
+    },
+    {
+      "id": "engine-process-generation-ledger",
+      "holder": "EngineManager 与 OwnedEngineStop 的进程归属账本",
+      "writePath": "dsh-mobile-apk/app/src/main/java/com/dsharnessmobile/shell/OwnedEngineStop.kt:recordGeneration；EngineManager spawn 前落盘、停止后清理",
+      "sourceOfTruth": "本代引擎 token、PID/starttime/UID 与停止结果；不按进程名或全 UID 认领",
+      "syncPath": "GuidePhase.Stopping 等待归属进程退出；下一次启动结算旧代际后才能 spawn，未确认清理不报告 Closed 或叠加引擎。",
+      "evidence": { "kind": "grep", "file": "dsh-mobile-apk/app/src/main/java/com/dsharnessmobile/shell/EngineManager.kt", "pattern": "recordGeneration" }
+    },
+    {
       "id": "immersive-mode",
       "holder": "壳侧（ShellState / AndroidBridge）",
       "writePath": "dsh-mobile-apk/app/src/main/java/com/dsharnessmobile/shell/ShellState.kt:setImmersiveMode",
@@ -45,10 +105,10 @@
     },
     {
       "id": "a11y-control-channel",
-      "holder": "壳侧（DeviceControlService）+ 插件 dsh-android-manage",
+      "holder": "壳侧（DeviceControlService 只做系统服务生命周期与 WindowPick 兼容）+ 原生执行器 NativeA11yExecution",
       "writePath": "dsh-mobile-apk/app/src/main/java/com/dsharnessmobile/shell/DeviceControlService.kt",
-      "sourceOfTruth": "AccessibilityManager 服务在线 + 控制队列轮询心跳",
-      "syncPath": "桥 a11yStatus() 实时读（含队列心跳），不缓存偏好（坑 46 僵尸 a11yEnabled 的根因）",
+      "sourceOfTruth": "AccessibilityManager 绑定实例在线（DeviceControlService.connected）；控制语义不在壳侧，由原生宿主执行",
+      "syncPath": "桥 a11yStatus() 实时读绑定事实（不读偏好、不缓存，坑 46 僵尸 a11yEnabled 的根因）；模型工具由 dsh-android-phone-control 注册，原生 Rust 控制器按每步能力事实决定可用性",
       "evidence": {
         "kind": "grep",
         "file": "dsh-mobile-apk/app/src/main/java/com/dsharnessmobile/shell/AndroidBridge.kt",
@@ -56,15 +116,27 @@
       }
     },
     {
-      "id": "shizuku-privileged-channel",
-      "holder": "壳侧（ShizukuTransport / ShizukuUserService）+ 插件 dsh-android-bridge",
-      "writePath": "dsh-mobile-apk/app/src/main/java/com/dsharnessmobile/shell/ShizukuTransport.kt",
-      "sourceOfTruth": "Shizuku 管理器授权 + UserService 绑定（live；授权只由 Shizuku 管理器写，应用不自授）",
-      "syncPath": "控制队列 caps.shizuku 实时上报（ControlCarrier，5s TTL）；引擎侧 shizukuReady() 现读 caps，不做启动期快照（0.14.0：内置 adb 三条门随 AdbState 退役）",
+      "id": "managed-cua-screen-consent",
+      "holder": "壳侧 PhoneControlCua 持有总开关和同意代次，ScreenScopePrefs 保存屏幕范围。插件仅持有本次会话的授权与目标句柄。",
+      "writePath": "dsh-mobile-apk/app/src/main/java/com/dsharnessmobile/shell/PhoneControlCua.kt",
+      "sourceOfTruth": "AndroidBridge.setPhoneControlStatus 与 setScreenScope 写入的偏好、实际显示分配、无障碍服务绑定、Shizuku 进程授权，以及上游会话策略。",
+      "syncPath": "PhoneControlCua.set / setScope 更新代次并取消过期观察。getCapabilities 返回可选目标，getApp 按真实屏和虚屏分开授权。读取与派发前核对屏幕、显示代次、通道和会话权限，目标丢失或切换后需要新句柄。",
       "evidence": {
         "kind": "grep",
-        "file": "dsh-mobile-apk/app/src/main/java/com/dsharnessmobile/shell/ControlCarrier.kt",
-        "pattern": "shizuku"
+        "file": "dsh-mobile-apk/plugins/dsh-android-phone-control/cua-rc2/test/provider.test.mjs",
+        "pattern": "all screens remain separately authorized"
+      }
+    },
+    {
+      "id": "shizuku-privileged-channel",
+      "holder": "壳侧（ShizukuTransport / ShizukuUserService / NativeShizukuFacts）+ 原生执行宿主 NativeControlRuntime",
+      "writePath": "dsh-mobile-apk/app/src/main/java/com/dsharnessmobile/shell/ShizukuTransport.kt",
+      "sourceOfTruth": "Shizuku API binder 可达（官方 Shizuku 或分支兼容实现，如 Stellar——0.14.8 起官方包名不再是能力判据，管理器包名只用于引导）+ UserService 绑定（live；授权只由管理器写，应用不自授）",
+      "syncPath": "壳侧 NativeShizukuFacts 按需现读 binding 与 functionalReady（无 5s 快照缓存）；Node 侧只经私有 socket（control-v1.sock）向 NativeControlRuntime 请求能力事实与执行，能力判定在 Rust 控制器内完成（0.14.0：内置 adb 三条门随 AdbState 退役）",
+      "evidence": {
+        "kind": "grep",
+        "file": "dsh-mobile-apk/app/src/main/java/com/dsharnessmobile/shell/nativecontrol/NativeShizukuFacts.kt",
+        "pattern": "functionalReady"
       }
     },
     {
@@ -111,6 +183,30 @@
         "kind": "grep",
         "file": "dsh-mobile-apk/app/src/main/java/com/dsharnessmobile/shell/EngineStartFlow.kt",
         "pattern": "ENGINE_BOOT_BUDGET_MS"
+      }
+    },
+    {
+      "id": "native-repair-handoff",
+      "holder": "壳侧（RepairState / EngineStartFlow / RepairActivity）",
+      "writePath": "dsh-mobile-apk/app/src/main/java/com/dsharnessmobile/shell/RepairState.kt:requireRepair/setRetries/reset",
+      "sourceOfTruth": "壳偏好 native-repair: required + retries",
+      "syncPath": "启动失败或客户端插件装配失败共用两次重试；耗尽后持久闸门阻止自动启动与监控继续动作，主页面按钮转为进入内置修复助手。页面就绪会复位闸门与预算。",
+      "evidence": {
+        "kind": "grep",
+        "file": "dsh-mobile-apk/app/src/main/java/com/dsharnessmobile/shell/RepairState.kt",
+        "pattern": "fun requireRepair"
+      }
+    },
+    {
+      "id": "provider-reasoning-replay",
+      "holder": "llm-pi-ai 的 source.replayState 与 credentials grant 私有登录世代；摘要由既有 reasoning 内容持有",
+      "writePath": "scripts/patches/data/reasoning-envelope-1304.mjs:patchReasoningAdapter / patchReasoningModels",
+      "sourceOfTruth": "提供商原生 reasoning/thinking 块、成功登录世代及实际鉴权后的账号、模型、API、端点",
+      "syncPath": "登录建立世代、刷新保留；原生输出 → replayState 持久化 → 同身份原生输入；ui-chat 只读取摘要，空摘要保留思考行",
+      "evidence": {
+        "kind": "grep",
+        "file": "scripts/patches/data/reasoning-envelope-1304.mjs",
+        "pattern": "dshReasoningScope"
       }
     }
   ]

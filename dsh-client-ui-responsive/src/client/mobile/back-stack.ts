@@ -1,46 +1,11 @@
 /**
- * Back-stack signal: the page half of the shell's system-back policy (iteration
- * 0.14.0-preview, plan §5.1 "方案 1" / source diagnosis §6).
- *
- * The shell decides in ONE synchronous back callback, and `evaluateJavascript` is
- * asynchronous, so the page can never be asked at back time: this module observes
- * the known in-memory layers of the upstream frame, keeps them in an ordered
- * stack, exposes `window.__dshBack()`, and pushes "a layer can be popped" to the
- * shell through the synchronous `dshBackBridge.setAvailable` uplink whenever that
- * boolean changes. The shell caches the boolean and calls `window.__dshBack()`.
- *
- * Why an observed layer stack instead of the alternatives:
- * - `WebView.canGoBack()` does not see same-document history entries on the
- *   measured WebView (Chromium 110), so pushState routing cannot drive the shell;
- * - one synthetic Escape would hit every mounted document-level listener at once
- *   (settings, Modal, menu, lightbox) and still miss drawer, trajectory details,
- *   and the right column.
- *
- * Each layer is closed through its OWN control, by stable hook (data attributes,
- * roles, mask structure), not by localized copy:
- * - drawer: the layout service's own toggle (the top-bar button's action);
- * - dialog (settings panel, `Modal`, image lightbox): its mask, else its close
- *   button, else its clickable backdrop;
- * - trajectory "Event details" `<aside>`: its close button;
- * - right column fullscreen, while the column is presented: its mode toggle, else its
- *   collapse toggle;
- * - `@`/slash menu: the menu's own outside-pointerdown dismissal;
- * - menu drill-down: the last enabled breadcrumb (one level per press).
- * - attachment source menu (this plugin's own paperclip popup): its own
- *   outside-pointerdown dismissal, which the enhancer implements.
- * - global main panel (upstream's plugin manager and its kin): one detail level
- *   per press through the page's own crumb control, then the page's own back
- *   control (this plugin's, at the list root — see mobile/main-panel-back.ts).
- *
- * Failure direction: the stack only ever pops through reconciliation (a layer's
- * anchor disappearing from the DOM). A layer whose control cannot be found keeps
- * being counted, so the shell consumes the press instead of finishing the
- * activity ("an unobserved or unclosable layer must never exit the app").
- *
- * The main-panel layer is the one kind that always finds a closure: its top level
- * (the plugin manager list root) draws no control upstream, so it ends at the layout
- * service's own panel selection rather than consuming the press without effect.
+ * Resolves one back action against the live layout and presented WebUI surfaces.
+ * Browser document history and the Android task stack remain owned by their hosts.
+ * The legacy availability bridge is retained for older APKs.
  */
+
+import { sessionHeaderMenu } from './header-popups.ts'
+import { isTranscriptMutation } from '../shell-mutations.ts'
 
 /** Layer kinds, bottom to top as detected within one pass. */
 export type BackLayerKind =
@@ -48,15 +13,22 @@ export type BackLayerKind =
   | 'dialog'
   | 'trajectory-details'
   | 'right-fullscreen'
+  | 'browser-history'
+  | 'sidebar-bubbles'
+  | 'header-options'
   | 'menu'
   | 'menu-drill'
-  | 'attachment-menu'
+  | 'composer-sheet'
+  | 'model-menu'
   | 'main-panel'
+  | 'main-panel-detail'
+  | 'marketplace'
+  | 'context-menu'
 
 /** One observed layer plus the closure that pops it. */
 interface BackLayerDetection {
   /** Stable identity across observation passes, so ordering survives re-detection. */
-  id: string
+  id: string | Element
   kind: BackLayerKind
   /** Pop this layer through its own control; false when no control was found. */
   close: () => boolean
@@ -75,7 +47,7 @@ const RIGHT_COL_SELECTOR = '[data-rightbar-col]'
 /** Frame attribute: present while the left sidebar is collapsed (drawer closed). */
 const SIDEBAR_COLLAPSED_ATTR = 'data-sidebar-collapsed'
 /** Every upstream modal surface (settings panel, ui-primitives Modal, image lightbox). */
-const DIALOG_SELECTOR = '[role="dialog"][aria-modal="true"]'
+const DIALOG_SELECTOR = '[role="dialog"][aria-modal="true"]:not([data-shortcut-modal="sidebar"])'
 /** Accessible names of the trajectory "Event details" side panel (zh + en dictionaries). */
 const TRAJECTORY_LABELS = ['Event details', '事件详情']
 /**
@@ -91,18 +63,77 @@ const TRAJECTORY_LABELS = ['Event details', '事件详情']
  */
 const RIGHT_FULLSCREEN_SELECTOR =
   '[data-sidebar-right-panel="fullscreen"][data-sidebar-right-open]:not([aria-hidden="true"])'
+const BROWSER_BACK_SELECTOR = '[data-sidebar-right-open] [data-dsh-browser-history-back]'
+const MAIN_SECTION_LAYER_SELECTOR = '[data-dsh-linux-environment-panel] [data-dsh-settings-sublayer]'
 const MENU_SELECTOR = '[data-trigger-menu]'
+// ComposerPopupGuard marks only the open, aria-controlled Android ModelSelect portal.
+const MODEL_MENU_SELECTOR = '[data-dsh-android-model-menu]'
 /**
- * This plugin's own attachment-source popup (attachment-picker-menu.ts).
+ * This plugin's own composer "+" bottom sheet (composer-sheet.ts).
  *
- * D8: the menu is mounted on document.body and removed on close, so its presence is exactly
- * "open". It was not a layer, and the shell's back callback treats "no layer" as FINISH_ACTIVITY
- * (BackGate.kt:56-60), so pressing system back with the menu open exited the app instead of
- * closing it.
+ * Same D8 rule the attachment-source popup used: the sheet is mounted on document.body and removed
+ * on close, so its presence is exactly "open". The shell's back callback treats "no layer" as
+ * FINISH_ACTIVITY (BackGate.kt:56-60), so without this entry pressing system back with the sheet
+ * open would exit the app instead of closing it.
  */
-const ATTACHMENT_MENU_SELECTOR = '[data-dsh-attachment-picker-menu]'
+const COMPOSER_SHEET_SELECTOR = '[data-dsh-composer-sheet-backdrop]:not([data-dsh-composer-sheet-leaving])'
+const CONTEXT_MENU_SELECTOR = '[data-context-menu][role="menu"], [data-subagent-panel], [data-dsh-header-popup], [role="menu"][class*="_viewOptionsMenu"]'
+export const COMPOSER_BACK_EVENT = 'dsh-composer-back-request'
+export const SETTINGS_BACK_EVENT = 'dsh-settings-back-request'
+export const SUBLAYER_POP_EVENT = 'dsh-settings-sublayer-pop'
+
+export function popSectionLayer(layer: Element): boolean {
+  if (!layer.dispatchEvent(new Event(SUBLAYER_POP_EVENT, { bubbles: true, cancelable: true }))) return true
+  const back = layer.querySelector<HTMLElement>('[data-dsh-settings-sublayer-back]')
+  if (back === null) return false
+  back.click()
+  return true
+}
+export type NavigationBackResult = 'handled' | 'blocked' | 'root'
+export type NavigationBackSource = 'android' | 'control'
+/**
+ * 第三方市场插件（dshmarketplace-plugin）的整页浮层。
+ *
+ * 它由那个插件自己渲染在 React 树之外，不是 `role=dialog`，本栈原先完全看不见它：
+ * 系统返回被当成「没有可弹的层」=> BackGate 走 FINISH_ACTIVITY，直接回手机桌面。
+ * 三个类名都取自该插件自己的产物（`.dshm-overlay` 是遮罩兼关闭面、`.dshm-back` 是
+ * market-J-fullpage 补丁加进页头的「‹ 返回」按钮）。
+ */
+const MARKETPLACE_OVERLAY_SELECTOR = '.dshm-overlay'
+const MARKETPLACE_BACK_SELECTOR = '.dshm-back'
+const SESSION_TOGGLE = '[data-slot="conversation.session.header.utilities"] button[data-session-panel-toggle]'
+const SESSION_PANEL = 'aside[data-session-panel]'
 /** The drilled-listing breadcrumb header (a `nav`; the candidate list is a `div[role=listbox]`). */
-const MENU_DRILL_SELECTOR = '[data-trigger-menu] nav'
+/**
+ * Every element any layer's presence is derived from, as one union selector.
+ *
+ * Why one pass: detect() runs on every coalesced DOM batch (streaming output commits dozens per
+ * second), and it used to issue ten separate `document.querySelector(All)` calls — ten full-tree
+ * walks per commit regardless of whether any layer was open. Measured on a 1,725-element page:
+ * 10.0 document queries per batch. One union pass plus in-memory classification gives the same
+ * detections in the same order for one walk (see tests/back-stack-scan-budget.spec.ts).
+ *
+ * The union must list every selector any detect*() predicate reads, or a layer stops being seen.
+ * Classification is **category-major** (all dialogs, then trajectory, ...) exactly like the old
+ * per-selector calls, because the stack order is the order layers are pushed.
+ */
+const CANDIDATE_SELECTOR = [
+  FRAME_SELECTOR,
+  RIGHT_COL_SELECTOR,
+  DIALOG_SELECTOR,
+  'aside[aria-label]',
+  RIGHT_FULLSCREEN_SELECTOR,
+  '[data-dsh-sidebar-bubbles="open"]',
+  '[data-dsh-topbar-fold="open"]', '[data-dsh-panel-title]',
+  SESSION_TOGGLE,
+  MENU_SELECTOR,
+  MODEL_MENU_SELECTOR,
+  COMPOSER_SHEET_SELECTOR,
+  MARKETPLACE_OVERLAY_SELECTOR,
+  CONTEXT_MENU_SELECTOR,
+  BROWSER_BACK_SELECTOR,
+  MAIN_SECTION_LAYER_SELECTOR,
+].join(', ')
 /** Hashed CSS-module close controls still carry the class token (`[class*=ledger]` precedent). */
 const CLOSE_CLASS_HINT = '[class*="close"]'
 /**
@@ -113,28 +144,80 @@ const CLOSE_CLASS_HINT = '[class*="close"]'
 const PANEL_DETAIL_SELECTORS = ['[data-plugin-detail]', '[data-plugin-item-detail]', '[data-plugin-row-detail]'] as const
 /** The crumb button inside one of those levels (class token survives CSS-module hashing). */
 const CRUMB_BUTTON_HINT = 'button[class*="crumb"]'
-/** This plugin's back control, mounted by mobile/main-panel-back.ts at the list root. */
-const PANEL_BACK_SELECTOR = '[data-dsh-main-panel-back]'
+/**
+ * This plugin's back control marker, mounted by mobile/main-panel-back.ts at the list root.
+ *
+ * Kept in the observed-attribute list so a mount/unmount still re-reconciles the layer, but
+ * no longer a closure path: the stylesheet paints it display:none and ActivationGuard blocks
+ * its activation, so the list root closes at the layout service instead (#1763).
+ */
 /** Attributes any layer's presence is derived from; the filter keeps the observer cheap. */
 const OBSERVED_ATTRIBUTES = [
   MOBILE_FORM_ATTR,
   SIDEBAR_COLLAPSED_ATTR,
-  'role',
-  'aria-modal',
+  'role', 'aria-modal',
+  'data-shortcut-modal',
   'aria-label',
   'aria-hidden',
   'data-sidebar-right-panel',
   'data-sidebar-right-open',
   'data-trigger-menu',
-  'data-dsh-attachment-picker-menu',
+  'data-dsh-composer-sheet-backdrop',
+  'data-dsh-android-model-menu',
   'data-plugin-panel',
   'data-dsh-main-panel-back',
+  'data-dsh-sidebar-bubbles',
+  'data-dsh-topbar-fold', 'data-dsh-panel-title', 'aria-expanded',
+  'data-session-panel-toggle', 'data-session-panel', 'aria-controls', 'id',
+  'data-dsh-composer-sheet-leaving',
+  'data-dsh-composer-sheet-concealed',
+  'data-dsh-header-popup',
+  'data-dsh-settings-level',
+  'data-dsh-settings-depth',
+  'disabled',
+  'hidden',
+  'inert',
 ]
+
+const MUTATION_CANDIDATE_SELECTOR = CANDIDATE_SELECTOR + ', ' + SESSION_PANEL +
+  ', [data-dsh-settings-sublayer], [data-dsh-browser-history-back]'
+
+function containsCandidate(node: Node): boolean {
+  return node instanceof Element &&
+    (node.matches(MUTATION_CANDIDATE_SELECTOR) || node.querySelector(MUTATION_CANDIDATE_SELECTOR) !== null)
+}
+
+function affectsNavigation(record: MutationRecord): boolean {
+  if (!(record.target instanceof Element)) return false
+  if (record.type === 'childList') {
+    // Breadcrumbs belong to a menu. Other insertions matter only if their
+    // subtree brings a layer in or removes one.
+    return record.target.closest(MENU_SELECTOR) !== null ||
+      [...record.addedNodes, ...record.removedNodes].some(containsCandidate)
+  }
+  if (record.attributeName === 'aria-expanded' || record.attributeName === 'aria-controls') {
+    return record.target.matches(SESSION_TOGGLE) || !!record.target.closest('[data-dsh-panel-title], ' + SESSION_PANEL)
+  }
+  // Virtual turn buttons update their accessible labels on every preview.
+  // Only a labelled aside can gain/lose a navigation layer through that name.
+  if (record.attributeName === 'aria-label' && !record.target.matches('aside') &&
+      isTranscriptMutation(record)) return false
+  if (record.target === document.documentElement || record.target.matches(MUTATION_CANDIDATE_SELECTOR)) return true
+  // Closing attributes can make a previously matching element stop matching.
+  if (record.attributeName?.startsWith('data-') || record.attributeName === 'role' ||
+    record.attributeName === 'aria-modal' || record.attributeName === 'aria-label') return true
+  if (record.attributeName === 'aria-hidden' || record.attributeName === 'hidden' || record.attributeName === 'inert') {
+    return record.target.querySelector(CANDIDATE_SELECTOR) !== null
+  }
+  return false
+}
 
 declare global {
   interface Window {
     /** Pop the topmost page layer; false when the page holds no layer of its own. */
     __dshBack?: () => boolean
+    __dshNavigationBack?: (source: NavigationBackSource) => NavigationBackResult
+    __dshNavigationTrace?: boolean
     /** Number of layers the page currently holds (device-side observability). */
     __dshBackDepth?: number
     /** Layer kinds bottom to top (device-side observability). */
@@ -164,6 +247,12 @@ function dispatchMouse(target: EventTarget, type: string): void {
  * @returns whether a control was found and triggered.
  */
 function closeDialog(dialog: Element): boolean {
+  if (dialog.hasAttribute('data-dsh-settings-dialog')) {
+    const request = new Event(SETTINGS_BACK_EVENT, { bubbles: true, cancelable: true })
+    if (!dialog.dispatchEvent(request)) return true
+    const section = dialog.querySelector('[data-dsh-settings-sublayer]')
+    if (section !== null) return popSectionLayer(section)
+  }
   // Mask first: both masks are documented close paths (settings panel and
   // `Modal` mask.onClick; the image lightbox mask.onMouseDown). The mask is
   // either a sibling of the panel (`Modal`, `SettingsRoot`) or the backdrop's
@@ -209,10 +298,13 @@ function closeTrajectoryDetails(aside: Element): boolean {
  * @returns whether a control was found and triggered.
  */
 function closeRightFullscreen(panel: Element): boolean {
-  // Stable upstream hooks: the mode toggle labels itself "exit fullscreen" while
-  // fullscreen and the collapse toggle folds the column outright, so no
-  // localized aria-label is needed.
-  const target = panel.querySelector('[data-sidebar-right-mode]') ?? panel.querySelector('[data-sidebar-right-toggle]')
+  // First dismiss the bubble menu. On a phone the column has no smaller
+  // presentation, so Back collapses it; on wide layouts it can exit fullscreen.
+  const mobile = document.documentElement.hasAttribute(MOBILE_FORM_ATTR)
+  const mode = panel.querySelector('[data-dsh-mode-proxy]') ?? panel.querySelector('[data-sidebar-right-mode]')
+  const collapse = panel.querySelector('[data-dsh-collapse-proxy]') ?? panel.querySelector('[data-sidebar-right-toggle]')
+  const target = panel.querySelector('[data-dsh-sidebar-bubbles-toggle][aria-expanded="true"]')
+    ?? (mobile ? collapse ?? mode : mode ?? collapse)
   if (target === null) return false
   dispatchMouse(target, 'click')
   return true
@@ -224,42 +316,56 @@ function closeRightFullscreen(panel: Element): boolean {
  * The plugin manager owns a depth hierarchy (list -> package -> row) and each
  * detail level draws its own crumb control, so a press pops exactly one level
  * through that control rather than writing the page's store. The list root
- * draws no control of its own, so the fallback is this plugin's back button
- * (mobile/main-panel-back.ts), which is the control that layer closes through.
- * @returns whether a control was found and triggered.
+ * draws no control of its own, so it closes at the layout service directly
+ * (see the #1763 note below).
+ * @returns whether a level was left (the press is consumed either way).
  */
 function closeMainPanel(leave: () => void): boolean {
   // One detail level at a time, through the crumb the page itself draws.
   const details = PANEL_DETAIL_SELECTORS.flatMap(selector => [...document.querySelectorAll(selector)])
   const detail = details[details.length - 1]
-  const crumb = detail?.querySelector(CRUMB_BUTTON_HINT) ?? null
+  const crumb = detail?.querySelector(CRUMB_BUTTON_HINT)
+    ?? document.querySelector('[data-plugin-panel] > header[data-window-drag] button[class*="moreBack"]')
+
   if (crumb !== null) {
     dispatchMouse(crumb, 'click')
     return true
   }
-  // The list root: the injected control when this plugin mounted one (phone form).
-  const back = document.querySelector(PANEL_BACK_SELECTOR)
-  if (back !== null) {
-    dispatchMouse(back, 'click')
-    return true
-  }
-  // The list root upstream draws no control at all, at any width. Leaving the panel is
-  // then the layout service own panel selection - the exact action the sidebar rows and
-  // the injected button perform - not a write into the page private store.
+  // The list root. Leaving the panel is the layout service own panel selection - the exact
+  // action the sidebar rows perform - and it is taken directly, not by clicking this plugin
+  // own injected back control (#1763).
+  //
+  // Why the injected control cannot be that path, measured on the device (0.14.11, phone
+  // form, 900x1600): main-panel-back.css.ts paints it display:none !important on purpose
+  // (the 2026-11-14 round that kept only the title), so it has no layout box; and this
+  // plugin own ActivationGuard swallows activations of controls the page does not present
+  // (#1317). Evidence: button.dispatchEvent(new MouseEvent('click')) returned false, no
+  // document capture listener ran, and the node carried data-dsh-activation-inert. The
+  // layer stayed selected, so every system-back press was consumed and did nothing - the
+  // reported "back does nothing" while the shell log said DISPATCH_PAGE_STACK.
+  //
+  // The button stays mounted: it is a real affordance if a later round paints it again, and
+  // main-panel-back.spec.ts group C still covers its click handler.
   leave()
   return true
 }
 
-/**
- * Dismiss a trigger menu (slash / `@`) through the menu's own dismissal path.
- * @param menu - the `[data-trigger-menu]` element.
- * @returns whether the dismissal was dispatched.
- */
-function closeMenu(menu: Element): boolean {
-  // MenuView closes on a document-capture pointerdown whose target is outside
-  // the list and outside the composer card; the body satisfies both.
-  if (menu.contains(document.body)) return false
-  dispatchPointerDown(document.body)
+function presented(element: HTMLElement): boolean {
+  return element.closest('[hidden], [inert], [aria-hidden="true"], [data-dsh-composer-sheet-concealed]') === null
+}
+
+function sessionOverlay(toggle: HTMLElement): HTMLElement | null {
+  if (!presented(toggle) || !toggle.matches('[aria-expanded="true"]:enabled')) return null
+  const id = toggle.getAttribute('aria-controls')
+  const panel = id ? document.getElementById(id) : null
+  return panel?.matches('aside[data-session-panel="overlay"]') && presented(panel) ? panel : null
+}
+
+/** Dismiss a portal outside its list but inside the owning overlay. A body press closes both. */
+function closeMenu(menu: Element, owner?: HTMLElement): boolean {
+  const target = owner ?? document.querySelector<HTMLElement>('aside[data-dsh-phone-panel]') ?? document.body
+  if (menu.contains(target)) return false
+  dispatchPointerDown(target)
   return true
 }
 
@@ -321,6 +427,8 @@ export class BackStackSignal {
   private uplinked = false
   private available = false
   private attached = false
+  /** 合帧用的挂起标记：一批 DOM 变更只换一次检测。 */
+  private scheduled: number | null = null
 
   /** @param options - the drawer toggle callback. */
   constructor(options: BackStackOptions) {
@@ -331,18 +439,43 @@ export class BackStackSignal {
   attach(): void {
     if (this.attached) return
     this.attached = true
-    window.__dshBack = () => this.popTop()
-    this.observer = new MutationObserver(() => { this.sync() })
-    // Document-wide with an attribute filter: the layer anchors are attributes
-    // written by upstream stores (sidebar collapse, dialog roles, panel mode)
-    // and by this plugin's own marker. MutationObserver already batches one
-    // callback per delivered batch, so no extra rAF coalescing is needed.
+    window.__dshBack = () => this.requestBack('android') === 'handled'
+    window.__dshNavigationBack = source => this.requestBack(source)
+    window.addEventListener('popstate', this.onHistoryTraversal)
+    this.observer = new MutationObserver(records => {
+      if (records.some(affectsNavigation)) this.schedule()
+    })
+    // React may insert a complete surface with its attributes already applied.
     this.observer.observe(document.documentElement, {
       childList: true,
       subtree: true,
       attributes: true,
       attributeFilter: OBSERVED_ATTRIBUTES,
     })
+    document.addEventListener('visibilitychange', this.onVisibilityChange)
+    window.addEventListener('pageshow', this.onVisibilityChange)
+    this.sync()
+  }
+
+  /**
+   * 合帧：一批 DOM 变更只安排一次检测。
+   *
+   * 为什么必须有：观察面是全文档，流式渲染时每个提交都会送来一批变更，而一次 detect()
+   * 要跑六七个全文档查询。审计 §7.3 点名的就是「回调直接 sync()，没有合帧」。
+   * 合帧窗口是一个宏任务（不是 rAF）：页面不可见时 rAF 不派发，层栈信号就会停在旧值上，
+   * 而壳侧正是靠这个信号决定按返回键要不要问页面。
+   */
+  private schedule(): void {
+    if (this.scheduled !== null || !this.attached) return
+    this.scheduled = window.setTimeout(() => {
+      this.scheduled = null
+      this.sync()
+    }, 0)
+  }
+
+  /** 回到前台立刻结算一次挂起的检测（后台里合帧窗口可能被节流）。 */
+  private readonly onVisibilityChange = (): void => {
+    if (document.hidden) return
     this.sync()
   }
 
@@ -352,8 +485,14 @@ export class BackStackSignal {
     this.attached = false
     this.observer?.disconnect()
     this.observer = null
+    if (this.scheduled !== null) window.clearTimeout(this.scheduled)
+    this.scheduled = null
+    window.removeEventListener('popstate', this.onHistoryTraversal)
+    document.removeEventListener('visibilitychange', this.onVisibilityChange)
+    window.removeEventListener('pageshow', this.onVisibilityChange)
     this.layers = []
     delete window.__dshBack
+    delete window.__dshNavigationBack
     delete window.__dshBackDepth
     delete window.__dshBackKinds
     // Explicit false: the shell must not keep consuming back presses for a page
@@ -378,25 +517,28 @@ export class BackStackSignal {
     if (this.attached) this.sync()
   }
 
-  /**
-   * Pop the topmost layer through its own control.
-   * @returns whether a layer existed (the shell consumes the press either way);
-   *   the stack itself only shrinks when the layer's anchor leaves the DOM.
-   */
-  private popTop(): boolean {
-    // Re-detect before deciding: the observer delivers asynchronously, so the
-    // cached stack may lag one batch behind (a rapid second back press).
+  // popstate arrives after the browser has traversed. Let the existing router
+  // restore that entry, then reconcile its committed DOM without traversing again.
+  private readonly onHistoryTraversal = (): void => { this.schedule() }
+
+  requestBack(source: NavigationBackSource): NavigationBackResult {
     this.sync()
     const top = this.layers[this.layers.length - 1]
-    if (top === undefined) return false
-    try {
-      return top.close()
-    } catch {
-      // A throwing control (detached node, upstream change) must not propagate
-      // into the shell's back callback: the layer stays counted, so the press is
-      // consumed and the activity is not finished.
-      return false
+    let result: NavigationBackResult = 'root'
+    if (top !== undefined) {
+      try {
+        result = top.close() ? 'handled' : 'blocked'
+      } catch {
+        result = 'blocked'
+      }
     }
+    if (window.__dshNavigationTrace === true) {
+      console.info('[dsh-navigation]', {
+        source, panel: this.options.activePanelId(), stack: this.kinds,
+        layer: top?.kind ?? null, result,
+      })
+    }
+    return result
   }
 
   /** Reconcile the observed layers with the stack, keeping open order. */
@@ -411,7 +553,19 @@ export class BackStackSignal {
         ? { ...detection, seq: ++this.seq }
         : { ...existing, close: detection.close })
     }
-    next.sort((a, b) => a.seq - b.seq)
+    const sheetActive = next.some(layer => layer.kind === 'composer-sheet')
+    next.sort((a, b) => {
+      const rank = (kind: BackLayerKind): number => {
+        if (kind === 'browser-history' || (sheetActive && (kind === 'menu' || kind === 'menu-drill'))) return 1
+        if (kind === 'drawer' || kind === 'main-panel' || kind === 'main-panel-detail' || kind === 'right-fullscreen') return 0
+        return 2
+      }
+      if (a.id instanceof Element && b.id instanceof Element) {
+        if (a.id.contains(b.id)) return -1
+        if (b.id.contains(a.id)) return 1
+      }
+      return rank(a.kind) - rank(b.kind) || a.seq - b.seq
+    })
     this.layers = next
     this.publish()
   }
@@ -419,32 +573,79 @@ export class BackStackSignal {
   /** Every layer currently in the DOM, in a fixed detection order. */
   private detect(): BackLayerDetection[] {
     const found: BackLayerDetection[] = []
-    const drawer = this.detectDrawer()
+    // One full-document walk per batch. The predicates below used to walk the tree once each
+    // (ten walks per commit); they now read this snapshot. See CANDIDATE_SELECTOR.
+    const candidates = [...document.querySelectorAll<HTMLElement>(CANDIDATE_SELECTOR)]
+    const first = (selector: string): HTMLElement | null => {
+      for (const element of candidates) if (element.matches(selector)) return element
+      return null
+    }
+    const all = (selector: string): HTMLElement[] => candidates.filter(element => element.matches(selector))
+    const drawer = this.detectDrawer(first)
     if (drawer !== null) found.push(drawer)
     const mainPanel = this.detectMainPanel()
-    if (mainPanel !== null) found.push(mainPanel)
-    for (const dialog of this.detectDialogs()) found.push(dialog)
-    const trajectory = this.detectTrajectoryDetails()
+    if (mainPanel !== null) {
+      found.push(mainPanel)
+      const section = first(MAIN_SECTION_LAYER_SELECTOR)
+      if (section !== null) found.push({
+        id: section, kind: 'main-panel-detail', close: () => popSectionLayer(section),
+      })
+    }
+    for (const dialog of this.detectDialogs(all)) found.push(dialog)
+    const trajectory = this.detectTrajectoryDetails(all)
     if (trajectory !== null) found.push(trajectory)
-    const fullscreen = this.detectRightFullscreen()
+    const fullscreen = this.detectRightFullscreen(first)
     if (fullscreen !== null) found.push(fullscreen)
-    const menu = this.detectMenu()
-    if (menu !== null) found.push(menu)
-    const drill = this.detectMenuDrill()
-    if (drill !== null) found.push(drill)
-    const attachmentMenu = this.detectAttachmentMenu()
-    if (attachmentMenu !== null) found.push(attachmentMenu)
+    const browserBack = all(BROWSER_BACK_SELECTOR).find(button => !button.matches(':disabled') && presented(button))
+    if (browserBack !== undefined) found.push({
+      id: browserBack, kind: 'browser-history', close: () => { browserBack.click(); return true },
+    })
+    const bubbles = first('[data-dsh-sidebar-bubbles="open"]')
+    const bubbleToggle = bubbles?.parentElement?.querySelector<HTMLElement>('[data-dsh-sidebar-bubbles-toggle]')
+    if (bubbles && bubbleToggle) found.push({ id: 'sidebar-bubbles', kind: 'sidebar-bubbles', close: () => { bubbleToggle.click(); return true } })
+    const panelTitle = first('[data-dsh-panel-title]')
+    const portals = new Map<HTMLElement, SessionPortal>()
+    if (panelTitle && presented(panelTitle)) {
+      detectSessionPanel(panelTitle, found)
+    } else {
+      for (const toggle of all(SESSION_TOGGLE)) detectSessionOverlay(toggle, found, portals)
+    }
+    const headerOptions = first('[data-dsh-topbar-fold="open"]')
+      ?.closest('header')?.querySelector('[data-dsh-topbar-fold-arrow][aria-expanded="true"]')
+    if (headerOptions instanceof HTMLElement) found.push({
+      id: 'header-options',
+      kind: 'header-options',
+      close: () => {
+        dispatchPointerDown(headerOptions)
+        headerOptions.click()
+        return true
+      },
+    })
+    for (const menu of all(MENU_SELECTOR).filter(presented)) {
+      found.push({ id: menu, kind: 'menu', close: () => closeMenu(menu) })
+      const nav = menu.querySelector('nav')
+      if (nav !== null) found.push({ id: nav, kind: 'menu-drill', close: () => popMenuDrill(nav) })
+    }
+    const modelMenu = this.detectModelMenu(first)
+    if (modelMenu !== null) found.push(modelMenu)
+    const composerSheet = this.detectComposerSheet(first)
+    if (composerSheet !== null) found.push(composerSheet)
+    const marketplace = this.detectMarketplace(first)
+    if (marketplace !== null) found.push(marketplace)
+    for (const menu of all(CONTEXT_MENU_SELECTOR).filter(presented)) {
+      // Use the trigger's DOM containment to keep the portal above its owner across header remounts.
+      const owner = portals.get(menu)
+      found.push({ id: owner?.trigger ?? menu, kind: 'context-menu', close: () => closeMenu(menu, owner?.panel) })
+    }
     return found
   }
 
   /** The drawer: the phone form's expanded left sidebar. */
-  private detectDrawer(): BackLayerDetection | null {
+  private detectDrawer(first: (selector: string) => HTMLElement | null): BackLayerDetection | null {
     // Phone form only: on a wide viewport the sidebar is docked chrome, not a
     // layer the system back gesture should close.
     if (!document.documentElement.hasAttribute(MOBILE_FORM_ATTR)) return null
-    const frame = document.querySelector(FRAME_SELECTOR)
-      ?? document.querySelector(RIGHT_COL_SELECTOR)?.parentElement
-      ?? null
+    const frame = first(FRAME_SELECTOR) ?? first(RIGHT_COL_SELECTOR)?.parentElement ?? null
     if (frame === null || frame.hasAttribute(SIDEBAR_COLLAPSED_ATTR)) return null
     return {
       id: 'drawer',
@@ -470,20 +671,17 @@ export class BackStackSignal {
   }
 
   /** Every modal surface, in document order (settings panel, Modal, lightbox). */
-  private detectDialogs(): BackLayerDetection[] {
-    return [...document.querySelectorAll<HTMLElement>(DIALOG_SELECTOR)].map((dialog, index) => ({
-      // Index-keyed: the modal layer is a singleton in practice (one dialog is
-      // on top), and open order is what the stack needs, not long-lived identity.
-      id: `dialog:${String(index)}`,
-      kind: 'dialog' as const,
-      close: () => closeDialog(dialog),
-    }))
+  private detectDialogs(all: (selector: string) => HTMLElement[]): BackLayerDetection[] {
+    return all(DIALOG_SELECTOR)
+      .filter(dialog => dialog.closest('[hidden], [inert], [aria-hidden="true"], [data-dsh-composer-sheet-backdrop]') === null)
+      .map(dialog => ({ id: dialog, kind: 'dialog', close: () => closeDialog(dialog) }))
   }
 
   /** The trajectory inspector side panel. */
-  private detectTrajectoryDetails(): BackLayerDetection | null {
-    for (const aside of document.querySelectorAll<HTMLElement>('aside[aria-label]')) {
-      if (!TRAJECTORY_LABELS.includes(aside.getAttribute('aria-label') ?? '')) continue
+  private detectTrajectoryDetails(all: (selector: string) => HTMLElement[]): BackLayerDetection | null {
+    for (const aside of all('aside[aria-label]')) {
+      if (!aside.previousElementSibling?.hasAttribute('data-trajectory-scroll') &&
+          !TRAJECTORY_LABELS.includes(aside.getAttribute('aria-label') ?? '')) continue
       return {
         id: 'trajectory-details',
         kind: 'trajectory-details',
@@ -494,8 +692,8 @@ export class BackStackSignal {
   }
 
   /** The right column's fullscreen presentation. */
-  private detectRightFullscreen(): BackLayerDetection | null {
-    const panel = document.querySelector<HTMLElement>(RIGHT_FULLSCREEN_SELECTOR)
+  private detectRightFullscreen(first: (selector: string) => HTMLElement | null): BackLayerDetection | null {
+    const panel = first(RIGHT_FULLSCREEN_SELECTOR)
     if (panel === null) return null
     return {
       id: 'right-fullscreen',
@@ -504,31 +702,55 @@ export class BackStackSignal {
     }
   }
 
-  /** An open command/reference menu. */
-  private detectMenu(): BackLayerDetection | null {
-    const menu = document.querySelector<HTMLElement>(MENU_SELECTOR)
+  /** ModelSelect owns Escape: leave its drilled pane first, then close and restore trigger focus. */
+  private detectModelMenu(first: (selector: string) => HTMLElement | null): BackLayerDetection | null {
+    const menu = first(MODEL_MENU_SELECTOR)
     if (menu === null) return null
-    return { id: 'menu', kind: 'menu', close: () => closeMenu(menu) }
+    return {
+      id: 'model-menu',
+      kind: 'model-menu',
+      close: () => {
+        menu.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+        // ModelSelect prevents default when it handles Escape. dispatchEvent's false return
+        // therefore means handled, not a reason for the Android shell to finish the Activity.
+        return true
+      },
+    }
   }
 
   /**
-   * This plugin's own attachment-source menu.
+   * This plugin's own composer "+" bottom sheet.
    *
    * Distinct from the upstream trigger menus: it is our node, mounted on document.body, and the
-   * enhancer already closes it on the same outside-pointerdown gesture upstream menus use - so the
-   * shared dismissal path below is the right control.
+   * sheet already closes on the same outside-pointerdown gesture upstream menus use - so the shared
+   * dismissal path below is the right control.
    */
-  private detectAttachmentMenu(): BackLayerDetection | null {
-    const menu = document.querySelector<HTMLElement>(ATTACHMENT_MENU_SELECTOR)
-    if (menu === null) return null
-    return { id: 'attachment-menu', kind: 'attachment-menu', close: () => closeMenu(menu) }
+  private detectComposerSheet(first: (selector: string) => HTMLElement | null): BackLayerDetection | null {
+    const sheet = first(COMPOSER_SHEET_SELECTOR)
+    if (sheet === null) return null
+    return { id: sheet, kind: 'composer-sheet', close: () => !sheet.dispatchEvent(new Event(COMPOSER_BACK_EVENT, { cancelable: true })) || closeMenu(sheet) }
   }
 
-  /** A menu listing descended into a directory (its breadcrumb header is up). */
-  private detectMenuDrill(): BackLayerDetection | null {
-    const nav = document.querySelector<HTMLElement>(MENU_DRILL_SELECTOR)
-    if (nav === null) return null
-    return { id: 'menu-drill', kind: 'menu-drill', close: () => popMenuDrill(nav) }
+  /**
+   * 第三方市场插件的整页浮层（见 MARKETPLACE_OVERLAY_SELECTOR 的说明）。
+   *
+   * 用浮层自带的「‹ 返回」当关闭控件；拿不到按钮时退回点蒙层（overlay 的 onClick 就是 close）。
+   * 找不到控件就不入栈——与「入栈后必须能关掉」相反的方向在这里不适用：它本就不是本插件
+   * 的节点，强行入栈会让返回键一直消费却毫无效果。
+   */
+  private detectMarketplace(first: (selector: string) => HTMLElement | null): BackLayerDetection | null {
+    const overlay = first(MARKETPLACE_OVERLAY_SELECTOR)
+    if (overlay === null) return null
+    return {
+      id: 'marketplace',
+      kind: 'marketplace',
+      close: () => {
+        const button = overlay.querySelector<HTMLElement>(MARKETPLACE_BACK_SELECTOR)
+        if (button !== null) { button.click(); return true }
+        overlay.click()
+        return true
+      },
+    }
   }
 
   /** Publish the observability globals and the shell uplink (only on change). */
@@ -553,5 +775,53 @@ export class BackStackSignal {
       // Bridge absent (desktop host) or the interface was re-registered: the
       // page-side stack keeps working and the shell falls back to canGoBack().
     }
+  }
+}
+
+interface SessionPortal {
+  panel: HTMLElement
+  trigger: HTMLElement
+}
+
+/** Wide layouts retain the upstream header. Docked panels are persistent chrome. */
+function detectSessionOverlay(
+  toggle: HTMLElement,
+  found: BackLayerDetection[],
+  portals: Map<HTMLElement, SessionPortal>,
+): void {
+  const panel = sessionOverlay(toggle)
+  if (!panel) return
+  found.push({
+    id: panel,
+    kind: 'header-options',
+    close: () => {
+      if (!toggle.isConnected || sessionOverlay(toggle) !== panel) return false
+      toggle.click()
+      return true
+    },
+  })
+  for (const trigger of panel.querySelectorAll<HTMLElement>('[data-context-menu-trigger][aria-expanded="true"]')) {
+    const menu = sessionHeaderMenu(trigger)
+    if (menu && presented(trigger)) portals.set(menu, { panel, trigger })
+  }
+}
+
+/** Keep third-party action popups ahead of the Session card in the same header. */
+function detectSessionPanel(title: HTMLElement, found: BackLayerDetection[]): void {
+  const toggle = title.querySelector<HTMLElement>('[data-dsh-panel-side][aria-expanded="true"]')
+  const action = title.querySelector<HTMLElement>(
+    '[data-slot="conversation.session.header.actions"] button[aria-expanded="true"]',
+  )
+  for (const trigger of [toggle, action]) {
+    if (!trigger) continue
+    found.push({
+      id: trigger,
+      kind: 'header-options',
+      close: () => {
+        if (!trigger.isConnected || trigger.getAttribute('aria-expanded') !== 'true') return false
+        trigger.click()
+        return true
+      },
+    })
   }
 }

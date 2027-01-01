@@ -13,7 +13,8 @@ import android.view.animation.AlphaAnimation
  *
  * 0.14.1 块I（状态描边 ring）：ring 与 glow **合成在同一个 haloView 的 background**（LayerDrawable 两层），
  * 不是第二个窗口——这样 ① 脉冲动画（挂在 View 上）天然同相位，无需第二段动画代码；② 不触碰
- * FLAG_NOT_TOUCHABLE 触摸语义与 F8 z 序；③ 不新增窗口（窗口数恒为 3）。
+ * FLAG_NOT_TOUCHABLE 触摸语义与 F8 z 序；③ 不新增窗口（光环面常态窗口数恒为 3——块J 的隐藏态
+ * 召回条是第四个窗口，只在隐藏期间懒建，与光环面无关，见 OverlayRecall）。
  * ring 的颜色**不另立色表**：两层都只读 [resolveColors] 在这一次调用里返回的同一个 (color, fade)，
  * 改色入口仍只有 newHaloDrawable / setHalo 两处（源码契约测试 CallSiteContractTest 的 I-A2/I-A3 组锁死）。
  */
@@ -165,6 +166,26 @@ class OverlayHalo(private val svc: OverlayService) {
       hv.animation = null
       if (pulse && DsUi.animationsEnabled(svc)) hv.startAnimation(anim) else hv.alpha = 1f
     }
+  }
+
+  /** 动效开关订阅的注销句柄（服务存活期只注册一次）。 */
+  private var motionUnsubscribe: (() -> Unit)? = null
+
+  /**
+   * 订阅动效开关：用户**在光环脉动跑起来之后**去系统设置关动画时，立刻停下。
+   *
+   * 为什么必须单独订阅：上面的 [setHalo] 只在状态变化时被调用，动画一旦启动就没人
+   * 再问开关。而 WORKING/PENDING 期间光环是常驻 INFINITE —— 144Hz 设备上等于永不空闲。
+   */
+  fun startMotionWatch() {
+    if (motionUnsubscribe != null) return
+    motionUnsubscribe = DsUi.registerMotionListener(svc) { setHalo(lastHalo) }
+  }
+
+  /** 服务销毁时注销，避免 ContentObserver 泄漏。 */
+  fun stopMotionWatch() {
+    motionUnsubscribe?.invoke()
+    motionUnsubscribe = null
   }
 
   /**

@@ -12,27 +12,19 @@
 import { useCallback, useEffect, useState } from 'react'
 import { useShellState } from '../mobile/use-shell-state.ts'
 import { describeHttpFailure, noticeDataAttrs, type Notice } from '../user-copy.ts'
+import { Button, Switch } from '@deepseek-ai/dsh-client-ui-primitives'
+import { observeDocumentLanguage, tr } from '../i18n.ts'
 import { RuntimeCacheRow } from './runtime-cache.tsx'
 import type { PropsRenderSlots, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 // Type-only: pulls in the settings.section owner share (erased at build time, types only).
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 // Single source of truth for the bridge types (incl. the Window.androidBridge global).
 import type {} from '../android-bridge.ts'
+import { openSettingsDocument } from '../mobile/settings-document.ts'
 
 /** Full section props: the settings shell supplies only `close`, plus the
  *  developer-options child seat (adb authorization panel et al) this section declares. */
 export type DevSectionProps = PropsRuntime<'settings.section'> & Partial<PropsRenderSlots<'settings.dev.item'>>
-
-/** 壳侧悬浮球开关真值回读（桥不可用/抛错 → false）。
- *  ST-02（页侧半边）：壳侧 getOverlayEnabled() = 偏好 && 悬浮窗权限 && 服务实例在场，
- *  权限缺失时偏好已回落 false —— 展示值只能以该回读为准，不得沿用上次的 UI 值。 */
-function readOverlayEnabled(): boolean {
-  try {
-    return window.androidBridge?.getOverlayEnabled?.() ?? false
-  } catch {
-    return false
-  }
-}
 
 /**
  * 破坏性/中断性操作的二次确认文案（0.14.1 批 9 / S3-14）。
@@ -41,24 +33,26 @@ function readOverlayEnabled(): boolean {
  * 与「关闭」一样是**单击即执行**的破坏性操作——同一个页面里同级破坏力却有两种确认强度，
  * 用户无法从外观预判哪一下会真的删东西（审查档 §3.3 第 14 行）。
  */
-const CONFIRM_TEXT: Record<'restart' | 'close' | 'clean', { title: string; desc: string; ok: string }> = {
+const confirmText = (): Record<'restart' | 'close' | 'clean', { title: string; desc: string; ok: string }> => ({
   restart: {
-    title: '重启 DeepCode？',
-    desc: '将终止并自动重新启动本地引擎与页面（约数秒）。未发送的内容会保留在输入框。',
-    ok: '重启',
+    title: tr('重启 DeepCode？', 'Restart DeepCode?'),
+    desc: tr('将终止并自动重新启动本地引擎与页面（约数秒）。未发送的内容会保留在输入框。', 'The local engine and page restart in a few seconds. Unsent text stays in the box.'),
+    ok: tr('重启', 'Restart'),
   },
   close: {
-    title: '关闭并回退到初始化界面？',
-    desc: '将停止本地引擎并退出到初始化界面；引擎不会自动重启，需手动再次启动。',
-    ok: '关闭',
+    title: tr('关闭并回退到初始化界面？', 'Close and return to the start screen?'),
+    desc: tr('将停止本地引擎并退出到初始化界面；引擎不会自动重启，需手动再次启动。', 'The local engine stops and the app returns to the start screen. It will not restart by itself.'),
+    ok: tr('关闭', 'Close'),
   },
   clean: {
-    title: '清理临时工作区？',
-    desc: '将删除文件直达（分享进来）的临时文件；相关会话中的文件引用会失效，无法恢复。'
-      + '会话本身、附件、配置与凭据不受影响。',
-    ok: '清理',
+    title: tr('清理临时工作区？', 'Clear the temporary workspace?'),
+    desc: tr(
+      '将删除文件直达（分享进来）的临时文件；相关会话中的文件引用会失效，无法恢复。会话本身、附件、配置与凭据不受影响。',
+      'Temporary files received by sharing are deleted; references in sessions stop working and cannot be restored. Sessions, attachments, settings, and credentials are untouched.',
+    ),
+    ok: tr('清理', 'Clear'),
   },
-}
+})
 
 /**
  * Render the developer-options section content column.
@@ -66,7 +60,10 @@ const CONFIRM_TEXT: Record<'restart' | 'close' | 'clean', { title: string; desc:
  * @returns the section element tree.
  */
 export function DevSection({ renderSlot }: DevSectionProps) {
-  // ST-09：四处壳侧状态全部经 useShellState 订阅（挂载 + 可见/回前台重读 + 写后回读），
+  // The shell may update html[lang] after mounting; do not freeze settings copy at startup.
+  const [, refreshLanguage] = useState(0)
+  useEffect(() => observeDocumentLanguage(() => refreshLanguage((revision) => revision + 1)), [])
+  // ST-09：日志和文件访问状态全部经 useShellState 订阅（挂载 + 可见/回前台重读 + 写后回读），
   // 不再裸写一次性桥读 —— 组件内不得在 useState 初值器里直读 window.androidBridge。
   const [devLog, refreshDevLog] = useShellState<boolean>(() => {
     try {
@@ -75,10 +72,6 @@ export function DevSection({ renderSlot }: DevSectionProps) {
       return false
     }
   })
-  // 0.13.2 W7：悬浮球开关（壳侧持久化 + overlay 权限引导；未授权返回 false 并自动跳系统设置）。
-  // ST-02：展示值一律以桥回读为准（壳侧 = 偏好 && 权限 && 服务在场），不做乐观置位。
-  const [overlayOn, refreshOverlay] = useShellState<boolean>(readOverlayEnabled)
-  const [overlayMsg, setOverlayMsg] = useState<string | null>(null)
   const [restarting, setRestarting] = useState(false)
   /** 重启/刷新等动作的失败回执（S3-15：旧实现在桥缺席时显示「重启中…」两秒后自己变回去）。 */
   const [actionMsg, setActionMsg] = useState<Notice | null>(null)
@@ -144,9 +137,9 @@ export function DevSection({ renderSlot }: DevSectionProps) {
       // FX-205.5：清理范围收敛为「本工具自有临时项」，用户放入工作区的文件不再被删。
       setIncomingMsg(j?.ok
         ? { text: `已清理本工具临时项（${j.removed ?? 0} 项）——相关会话中的文件引用将失效` }
-        : { text: '清理未完成——请重试；仍失败可复制日志反馈', ...(j?.reason === undefined ? {} : { code: j.reason }) })
+        : { text: tr('清理未完成——请重试；仍失败可复制日志反馈', 'Clearing did not finish; retry, or copy the log and report it.'), ...(j?.reason === undefined ? {} : { code: j.reason }) })
     } catch {
-      setIncomingMsg({ text: '清理请求失败（仅安卓应用内有此能力）——请确认在本机应用内操作' })
+      setIncomingMsg({ text: tr('清理请求失败（仅安卓应用内有此能力）——请确认在本机应用内操作', 'Clearing is only available inside the Android app.') })
     } finally {
       setCleaning(false)
       void refreshIncoming()
@@ -175,7 +168,7 @@ export function DevSection({ renderSlot }: DevSectionProps) {
       started = false
     }
     if (!started) {
-      setActionMsg({ text: '重启没有发起：应用与页面的连接不可用，或已在重启中——请稍等几秒；仍无效请关闭并重新打开应用' })
+      setActionMsg({ text: tr('重启没有发起：应用与页面的连接不可用，或已在重启中——请稍等几秒；仍无效请关闭并重新打开应用', 'The restart did not start: the app and page lost their connection, or one is already running. Wait a few seconds, then reopen the app.') })
       return
     }
     setRestarting(true)
@@ -195,12 +188,12 @@ export function DevSection({ renderSlot }: DevSectionProps) {
     setActionMsg(null)
     try {
       if (window.androidBridge?.reloadWebUI === undefined) {
-        setActionMsg({ text: '刷新界面不可用：应用与页面的连接未装配——请关闭并重新打开应用' })
+        setActionMsg({ text: tr('刷新界面不可用：应用与页面的连接未装配——请关闭并重新打开应用', 'Refreshing is unavailable: the app bridge is missing. Reopen the app.') })
         return
       }
       window.androidBridge.reloadWebUI()
     } catch {
-      setActionMsg({ text: '刷新界面失败：应用与页面的连接不可用——请关闭并重新打开应用' })
+      setActionMsg({ text: tr('刷新界面失败：应用与页面的连接不可用——请关闭并重新打开应用', 'Refreshing failed: the app and page lost their connection. Reopen the app.') })
     }
   }, [])
 
@@ -208,12 +201,12 @@ export function DevSection({ renderSlot }: DevSectionProps) {
     setActionMsg(null)
     try {
       if (window.androidBridge?.openConsole === undefined) {
-        setActionMsg({ text: '控制台不可用：应用与页面的连接未装配——请关闭并重新打开应用' })
+        setActionMsg({ text: tr('控制台不可用：应用与页面的连接未装配——请关闭并重新打开应用', 'The console is unavailable: the app bridge is missing. Reopen the app.') })
         return
       }
       window.androidBridge.openConsole()
     } catch {
-      setActionMsg({ text: '控制台打开失败：应用与页面的连接不可用——请关闭并重新打开应用' })
+      setActionMsg({ text: tr('控制台打开失败：应用与页面的连接不可用——请关闭并重新打开应用', 'The console did not open: the app and page lost their connection. Reopen the app.') })
     }
   }, [])
 
@@ -228,26 +221,6 @@ export function DevSection({ renderSlot }: DevSectionProps) {
     refreshDevLog()
   }, [refreshDevLog])
 
-  // 0.13.2 W7：悬浮球开关（实时查看 AI 工具调用 + 停止）。
-  const toggleOverlay = useCallback((enabled: boolean) => {
-    setOverlayMsg(null)
-    try {
-      const started = window.androidBridge?.setOverlayEnabled?.(enabled) ?? false
-      // ST-02：开关以桥回读为准（权限缺失时壳侧偏好已回落 false），不再乐观置位；
-      // 「返回后自动生效」因此不再成立——必须回前台重读 + 用户重新打开开关。
-      refreshOverlay()
-      if (enabled && !started) {
-        setOverlayMsg('已打开系统授权页；授予后请重新打开本开关')
-      } else if (enabled) {
-        setOverlayMsg('悬浮球已开启：任意界面可拖拽；点开面板实时查看工具调用，可一键停止')
-      } else {
-        setOverlayMsg('悬浮球已关闭')
-      }
-    } catch {
-      setOverlayMsg('应用内连接不可用（悬浮球仅安卓应用内支持）——请重新打开应用后重试')
-    }
-  }, [refreshOverlay])
-
   // 0.13.1 W4：配置导入/导出（安全手改通道——引擎读私有目录，外部改共享副本无效）。
   const [configMsg, setConfigMsg] = useState<string | null>(null)
 
@@ -255,19 +228,24 @@ export function DevSection({ renderSlot }: DevSectionProps) {
     try {
       const raw = window.androidBridge?.exportConfig?.()
       const j = JSON.parse(raw ?? '{}') as { ok?: boolean; path?: string; error?: string }
-      setConfigMsg(j.ok ? `已导出到 ${j.path ?? 'exports/config/settings.yaml'}` : `导出失败：${j.error ?? '未知错误'}`)
+      setConfigMsg(j.ok
+        ? tr('已导出到 ', 'Exported to ') + (j.path ?? 'exports/config/')
+        : tr('导出失败：', 'Export failed: ') + (j.error ?? tr('未知错误', 'unknown error')))
     } catch {
-      setConfigMsg('导出失败：应用内连接不可用（仅安卓应用内可用）——请重新打开应用后重试')
+      setConfigMsg(tr('导出失败：应用内连接不可用（仅安卓应用内可用）——请重新打开应用后重试', 'Export failed: the app bridge is unavailable. Reopen the app and try again.'))
     }
   }, [])
 
   const importConfig = useCallback(() => {
     try {
       const raw = window.androidBridge?.importConfig?.()
-      const j = JSON.parse(raw ?? '{}') as { ok?: boolean; hint?: string; error?: string }
-      setConfigMsg(j.ok ? `已导入并生效（原配置备份为 settings.yaml.import-backup）。${j.hint ?? ''}` : `导入失败：${j.error ?? '未知错误'}`)
+      const j = JSON.parse(raw ?? '{}') as { ok?: boolean; hint?: string; error?: string; backup?: string }
+      setConfigMsg(j.ok
+        ? tr('已导入并生效（原配置备份为 ', 'Imported and applied (the previous file is ') +
+          (j.backup ?? '*.import-backup') + tr('）。', '). ') + (j.hint ?? '')
+        : tr('导入失败：', 'Import failed: ') + (j.error ?? tr('未知错误', 'unknown error')))
     } catch {
-      setConfigMsg('导入失败：应用内连接不可用（仅安卓应用内可用）——请重新打开应用后重试')
+      setConfigMsg(tr('导入失败：应用内连接不可用（仅安卓应用内可用）——请重新打开应用后重试', 'Import failed: the app bridge is unavailable. Reopen the app and try again.'))
     }
   }, [])
 
@@ -279,14 +257,14 @@ export function DevSection({ renderSlot }: DevSectionProps) {
   )
 
   const logPathHint = allFiles === false
-    ? '未授予「所有文件访问」：日志将写入应用私有目录，授权后自动切换公共目录。'
-    : '开启后按天写入 Documents/dshdata/log/dsh-<日期>.log。'
+    ? tr('未授予「所有文件访问」：日志将写入应用私有目录，授权后自动切换公共目录。', 'No all-files access: logs stay in the app private folder until you grant it.')
+    : tr('开启后按天写入 Documents/dshdata/log/dsh-<日期>.log。', 'When on, one log file per day goes to Documents/dshdata/log/.')
 
   return (
     <div data-plugin="dev-section" onKeyDown={onKeyDown}>
-      <p className="dsh-dev-note">
-        DeepCode 开发者选项：控制台为运行时内嵌命令行；日志默认关闭。
-      </p>
+      {/* 分区名已由设置中心的二级页标题条承担（竖屏 settings-nav；横屏上游 nav 行），
+          这里不再重复一遍「开发者选项」，只留这一页真正独有的一句说明。 */}
+      <p className="dsh-dev-note">{tr('控制台是运行时内嵌命令行；日志默认关闭。', 'The console is the runtime shell; logging is off by default.')}</p>
 
       {/* 0.14.0：屏幕/Shizuku/虚拟屏/浮窗/无障碍/强制销毁已迁到独立「手机控制」设置页。 */}
 
@@ -294,89 +272,102 @@ export function DevSection({ renderSlot }: DevSectionProps) {
           the hard-cut migration is verified. */}
       {renderSlot?.('settings.dev.item', {})}
 
-      <div className="dsh-dev-row">
-        <button type="button" className="dsh-dev-btn" onClick={askRestart} disabled={restarting}>
-          {restarting ? '重启中…' : '重启'}
-        </button>
-        <button type="button" className="dsh-dev-btn dsh-dev-danger" onClick={askClose}>关闭</button>
-        <button type="button" className="dsh-dev-btn" onClick={reload}>刷新界面</button>
-        <button type="button" className="dsh-dev-btn" onClick={openConsole}>打开控制台</button>
+      <div data-dsh-apk-settings="rows" className="dsh-gs-row dsh-gs-stacked">
+        <div className="dsh-gs-text">
+          <div className="dsh-gs-title">{tr('运行时', 'Runtime')}</div>
+          <div className="dsh-gs-desc">{tr('重启引擎、关闭引擎、重载界面或打开控制台。', 'Restart the engine, stop it, reload the page, or open the console.')}</div>
+        </div>
+        <div className="dsh-gs-control dsh-gs-actions">
+          <Button size="sm" onClick={askRestart} disabled={restarting}>
+            {restarting ? tr('重启中…', 'Restarting…') : tr('重启', 'Restart')}
+          </Button>
+          <Button size="sm" variant="outline" className="dsh-danger" onClick={askClose}>{tr('关闭', 'Close')}</Button>
+          <Button size="sm" onClick={reload}>{tr('刷新界面', 'Reload page')}</Button>
+          <Button size="sm" onClick={openConsole}>{tr('打开控制台', 'Open console')}</Button>
+        </div>
       </div>
 
       {actionMsg !== null && <p className="dsh-dev-warn" {...noticeDataAttrs(actionMsg)}>{actionMsg.text}</p>}
 
-      <label className="dsh-dev-row dsh-dev-switch">
-        <input
-          type="checkbox"
-          checked={devLog}
-          onChange={(e) => toggleLog(e.target.checked)}
-        />
-        <span>开发者调试日志</span>
-      </label>
-
-      {/* 0.13.2 W7：悬浮球（实时工具流 + 停止）。
-          P5-6：与「手机控制」页的虚拟屏浮窗去混淆——旧文案两处都只说「浮窗/浮球」，
-          用户分不清哪个是任务面板入口、哪个是虚拟屏画面。此处点名各自是什么。 */}
-      <label className="dsh-dev-row dsh-dev-switch">
-        <input
-          type="checkbox"
-          checked={overlayOn}
-          onChange={(e) => toggleOverlay(e.target.checked)}
-        />
-        <span>悬浮球（任意界面可见的任务面板入口）</span>
-      </label>
-      <p className="dsh-dev-hint">
-        屏幕上的圆球：点开可看实时工具调用、可一键停止。与「手机控制」页的「虚拟屏浮窗」
-        （退后台显示虚拟屏画面）是两个不同的东西。
-      </p>
-      {overlayMsg !== null && <p className="dsh-dev-hint">{overlayMsg}</p>}
+      <div data-dsh-apk-settings="rows" className="dsh-gs-row">
+        <div className="dsh-gs-text">
+          <div className="dsh-gs-title">{tr('调试日志', 'Debug log')}</div>
+          <div className="dsh-gs-desc">{logPathHint}</div>
+        </div>
+        <div className="dsh-gs-control">
+          <Switch checked={devLog} onChange={(next) => toggleLog(next)} label={tr('调试日志', 'Debug log')} />
+        </div>
+      </div>
 
       {/* 0.13.1 W4：配置导入/导出（安全手改通道；引擎读私有目录，改共享目录副本无效） */}
-      <div className="dsh-dev-row">
-        <button type="button" className="dsh-dev-btn" onClick={exportConfig}>导出配置</button>
-        <button type="button" className="dsh-dev-btn" onClick={importConfig}>导入配置</button>
+      <div data-dsh-apk-settings="rows" className="dsh-gs-row dsh-gs-stacked">
+        <div className="dsh-gs-text">
+          <div className="dsh-gs-title">{tr('配置文件', 'Config file')}</div>
+          <div className="dsh-gs-desc">
+            {tr('导出到 Documents/dshdata/exports/config/（文件名随活动配置而定，通常是 cordis.patch.yml），改完点「导入配置」生效。导出不含 API 密钥。', 'Exported to Documents/dshdata/exports/config/ (the file name follows the active config, usually cordis.patch.yml); edit it there, then tap Import config. API keys are not included.')}
+          </div>
+        </div>
+        <div className="dsh-gs-control dsh-gs-actions">
+          <Button size="sm" onClick={() => { openSettingsDocument() }}>{tr('打开', 'Open')}</Button>
+          <Button size="sm" onClick={exportConfig}>{tr('导出配置', 'Export config')}</Button>
+          <Button size="sm" onClick={importConfig}>{tr('导入配置', 'Import config')}</Button>
+        </div>
       </div>
       {configMsg !== null && <p className="dsh-dev-hint">{configMsg}</p>}
-      <p className="dsh-dev-hint">
-        导出位置 Documents/dshdata/exports/config/settings.yaml；用文件管理器修改后点「导入配置」即可生效。
-        配置不含 API 密钥（密钥在应用私有目录，不随导出泄漏）。
-      </p>
+      {/* 数据安全说明（配置不含密钥）与导出路径已并入上方「配置文件」行的说明，
+          这里不再重复一遍——同一句话在一屏里出现两次是纯噪音。 */}
 
       {/* 0.14.1 块 E（详档 §4.3）：运行时缓存清理——白名单制、先给可回收体积再执行、逐项落审计。 */}
       <RuntimeCacheRow />
 
+      {/* 0.14.8 提级：模型能力补齐已从开发者选项**提级**为设置页一级分区「模型能力」。
+          用户反馈在设置页找不到它（入口原先只在这里，而真实用户不走开发者选项）。
+          同一功能双实现是审查档 §5 的结构性根因，故这里只留指路、不再渲染同一组控件。 */}
+      <p className="dsh-dev-hint">{tr('第三方模型能力在「设置 → 模型能力」里。', 'Third-party model options live in Settings > Model capabilities.')}</p>
+
+      {/* 0.15.0 提级：应用自更新入口已从开发者选项**提级**为设置页一级分区「应用更新」
+          （用户拍板「更新块继续放设置页、从开发者选项提出来」）。真因同「通知」与「模型能力」：
+          真实用户不走开发者选项，入口埋在这里等于不可达。
+          同一功能双实现是审查档 §5 的结构性根因，故这里只留指路、不再渲染同一组控件。 */}
+      <p className="dsh-dev-hint">{tr('应用更新在「设置 → 应用更新」里。', 'App updates live in Settings > App updates.')}</p>
+
       {/* 0.14.1 批 3（P3-5）：通知设置已从开发者选项**提级**为设置页一级分区「通知」。
           这里只留指路（同功能双实现是审查档 §5 的结构性根因，故不重复渲染同一组开关）。 */}
-      <p className="dsh-dev-hint">通知的提醒方式（含「关掉提问提醒会发生什么」）在「设置 → 通知」里。</p>
+      <p className="dsh-dev-hint">{tr('提醒方式在「设置 → 通知」里。', 'Alert options live in Settings > Notifications.')}</p>
 
       {/* F5.1/D15：文件直达临时工作区（占用展示 + 一键清理；PRD R16 手动清理 + 占用展示） */}
       {incomingBytes !== null && (
-        <div className="dsh-dev-row">
-          <span>
-            文件直达临时工作区占用：{fmtBytes(incomingBytes)}
-          </span>
-          {/* S3-14：破坏性操作一律先确认（旧实现单击即删，与同页「运行时缓存清理」的二次确认不一致）。 */}
-          <button
-            type="button"
-            className="dsh-dev-btn dsh-dev-danger"
-            disabled={cleaning || incomingBytes === 0}
-            onClick={() => { setConfirm('clean') }}
-          >
-            {cleaning ? '清理中…' : '一键清理'}
-          </button>
+        <div data-dsh-apk-settings="rows" className="dsh-gs-row">
+          <div className="dsh-gs-text">
+            <div className="dsh-gs-title">{tr('文件直达临时工作区', 'Temporary workspace')}</div>
+            <div className="dsh-gs-desc">
+              {tr('当前占用：', 'Using ')}{fmtBytes(incomingBytes)}{tr('。清理会删除外部文件；相关会话中的引用将失效。', '. Clearing deletes external files; references in sessions stop working.')}
+            </div>
+          </div>
+          <div className="dsh-gs-control">
+            {/* S3-14：破坏性操作一律先确认（旧实现单击即删，与同页「运行时缓存清理」的二次确认不一致）。 */}
+            <Button
+              size="sm"
+              variant="outline"
+              className="dsh-danger"
+              disabled={cleaning || incomingBytes === 0}
+              onClick={() => { setConfirm('clean') }}
+            >
+              {cleaning ? tr('清理中…', 'Clearing…') : tr('一键清理', 'Clear all')}
+            </Button>
+          </div>
         </div>
       )}
       {incomingMsg !== null && <p className="dsh-dev-hint" {...noticeDataAttrs(incomingMsg)}>{incomingMsg.text}</p>}
-      <p className="dsh-dev-hint">清理会删除临时工作区内的外部文件；相关会话中的文件引用将失效（D15：纯手动清理，无自动清理）。</p>
-      <p className="dsh-dev-hint">{logPathHint}</p>
-      <p className="dsh-dev-warn">日志包含命令与模型内容，仅用于排查，请及时清理。</p>
+      <p className="dsh-dev-hint">{tr('清理会删除临时工作区内的外部文件；相关会话中的文件引用将失效。', 'Clearing deletes external files in the temporary workspace; references in sessions stop working.')}</p>
+      <p className="dsh-dev-warn">{tr('日志包含命令与模型内容，仅用于排查，请及时清理。', 'Logs contain commands and model content; use them only for debugging and clear them soon.')}</p>
 
       {confirm !== null && (
         <div
           className="dsh-dev-modal-overlay"
           role="dialog"
           aria-modal="true"
-          aria-label={CONFIRM_TEXT[confirm].title}
+          aria-label={confirmText()[confirm].title}
           onClick={cancelConfirm}
         >
           <div
@@ -384,18 +375,13 @@ export function DevSection({ renderSlot }: DevSectionProps) {
             role="document"
             onClick={(e) => e.stopPropagation()}
           >
-            <p className="dsh-dev-modal-title">{CONFIRM_TEXT[confirm].title}</p>
-            <p className="dsh-dev-modal-desc">{CONFIRM_TEXT[confirm].desc}</p>
+            <p className="dsh-dev-modal-title">{confirmText()[confirm].title}</p>
+            <p className="dsh-dev-modal-desc">{confirmText()[confirm].desc}</p>
             <div className="dsh-dev-modal-actions">
-              <button
-                type="button"
-                className="dsh-dev-btn"
-                autoFocus
-                onClick={cancelConfirm}
-              >取消</button>
-              <button
-                type="button"
-                className={confirm === 'restart' ? 'dsh-dev-btn' : 'dsh-dev-btn dsh-dev-danger'}
+              <Button variant="outline" autoFocus onClick={cancelConfirm}>取消</Button>
+              <Button
+                variant="outline"
+                className={confirm === 'restart' ? undefined : 'dsh-danger'}
                 onClick={() => {
                   const which = confirm
                   setConfirm(null)
@@ -403,7 +389,7 @@ export function DevSection({ renderSlot }: DevSectionProps) {
                   else if (which === 'close') doClose()
                   else void cleanIncoming()
                 }}
-              >{CONFIRM_TEXT[confirm].ok}</button>
+              >{confirmText()[confirm].ok}</Button>
             </div>
           </div>
         </div>

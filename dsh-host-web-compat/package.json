@@ -1,21 +1,30 @@
 {
   "name": "@dsh-android/dsh-host-web-compat",
   "description": "Host plugin: legacy-browser polyfills + Android directory-picker bridge (SAF via WebView JS bridge) for the shell APK",
-  "version": "0.1.13",
+  "version": "0.1.16",
   "type": "module",
   "main": "lib/index.js",
   "files": [
-    "lib/index.js"
+    "lib"
   ],
   "private": true,
   "scripts": {
-    "test": "node --test --test-reporter=spec scripts/open-path-session.test.mjs scripts/boot-watchdog.test.mjs && node scripts/smoke-injections.mjs"
+    "test": "node --test --test-reporter=spec scripts/open-path-session.test.mjs scripts/boot-watchdog.test.mjs scripts/file-click-defer.test.mjs scripts/array-copy-polyfills.test.mjs scripts/polyfill-property-descriptors.test.mjs scripts/polyfill-spec-parity.test.mjs scripts/legacy-workspace.test.mjs && node scripts/smoke-injections.mjs"
   },
   "dependencies": {
-    "@deepseek-ai/cordis": "4.0.4"
+    "@deepseek-ai/cordis": "4.3.0"
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/kelai141/dsh-host-web-compat.git"
+    "url": "https://github.com/kelai141/dsh-mobile-apk.git",
+    "directory": "dsh-host-web-compat"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh": "0.4.0-rc.1"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/dsh": {
+      "optional": true
+    }
   }
 }

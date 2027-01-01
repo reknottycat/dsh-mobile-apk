@@ -4,6 +4,8 @@
 
 ## 组成
 
+`data/reasoning-envelope-1304.mjs`：四家订阅的推理信封与空摘要显示。统一 runner 登记为 `sealed-reasoning-1304`，依赖官方 streaming 补丁。HTTP/SSE 模拟只在 tests 内；两仓 PR Gate 按当前夹具版本运行协议与升级回归。详见 APK 仓 `docs/REASONING-1304.md`。
+
 | 文件 | 职责 |
 |---|---|
 | `apply-patches.mjs` | 唯一 runner：`--check`（门禁验证）/ `--apply`（幂等施加+自验）/ `--list` / `--only` |
@@ -13,7 +15,12 @@
 
 ## 补丁清单（详见 registry.json）
 
-- **dshmarketplace-plugin 0.1.5**：A pre-execute 守卫（全工具崩溃）、B execPath 安全化（apk#83/#89 bad ELF magic）、C 不可安装置灰（soft：锚点失配仅告警不拒打包）、D 移动兼容徽章 + `mobile:` 过滤（server/client 两侧）、**U2 exact 路由鉴权**（search/install 复用 `connection.requestRejection()`，缺服务也 401）。
+- **inspector-worker-expose-internals-472（2026-10-21，apk #472）**：`dsh-experimental-inspector/lib/index.js` 的 `spawnWorker()` 把 `execArgv: []` 改为 `["--expose-internals"]`。上游显式清空继承，丢掉壳侧启动命令里的 flag；`node-addon-require-builtin` 无 android-arm64 预编译件时，Worker 内 `internal/modules/esm/loader` 必 `MODULE_NOT_FOUND`，`/api/experimental-inspector/bootstrap` 每启动两条 404。只加这一个 flag，不继承 `process.execArgv`（避免把 `--inspect` 带进 Worker）。真实夹具、幂等、三向负控与 runner 集成测试见 `tests/inspector-worker-expose-internals-472.test.mjs`。
+- **sidebar-keep-wide-B2（2026-10-18）**：`dsh-client-ui-sidebar/lib/client.js` 让**手机形态**的 `wide` 恒真，收起态仍挂载宽内容；第二条锚点同时取消手机收起态的内联宽度冻结。动机：上游收起 150ms 后卸载宽内容（真机 326 元素 / 54KB 到 66 元素 / 10KB），手机抽屉由手势驱动，`ensureOpen` 的重新挂载正落在手指还按着的帧上（开方向拖动期 136ms vs 关方向 69ms）。两条锚点必须一起打：只改 `wide` 会让 `lastWideWidth` 的 56px 初值生效，跟手首帧看到一帧压扁抽屉。口径收窄为「非桌面 titlebar **且** `data-dsh-mobile-form`」，桌面端零影响，八格真值表只有「手机 + 收起 + 已 settle」一格变化。真实夹具、幂等、三向负控、真值表与 runner 集成测试见 `tests/sidebar-keep-wide-B2.test.mjs`。
+- **sidebar-bubble-reorder-B1（2026-10-17）**：`dsh-client-ui-sidebar-right/lib/client.js` 增加 `reorderIn(session, tab, before)`。复用原 store 的 `placeTab`，恢复原活动标签；仅操作当前挂载会话的 dock 同分栏，拒绝失效会话、浮动页、跨分栏与无效/无变化目标。补丁接受本代 npm 发布包和 Android 源码构建的两条精确锚点；未知或部分损坏字节拒绝写入。真实夹具、幂等、损坏输入和 runner 集成测试见 `tests/sidebar-bubble-reorder.test.mjs`。
+
+- **dshmarketplace-plugin 0.1.5**：A pre-execute 守卫（全工具崩溃）、B execPath 安全化（apk#83/#89 bad ELF magic）、C 不可安装置灰（soft：锚点失配仅告警不拒打包）、D 移动兼容徽章 + **独立 `mobile=1` 过滤**（server/client 两侧；apk#507）、**U2 exact 路由鉴权**（search/install 复用 `connection.requestRejection()`，缺服务也 401）。
+- **market-D 的 #507 修正（2026-10-24，apk issue #507）**：勾选「仅移动端可用」此前的实际语义是「排除已知桌面独占」，不是「只显示移动端可用」——过滤判据 `compat !== "desktop"`，而 `compat` 在白名单（`data/compat-map.json`，仅 23 条）未命中时的默认值是 `unknown`，于是 `native` 与 `unknown` 条目照样通过（默认 60 条实测：ok 9 / native 2 / desktop 1 / unknown 48）。两处同批修正：① 判据改为只放行 `compat === "ok"`；② 过滤状态从搜索词里拆出来，改走独立查询参数 `mobile=1`——旧实现把 `mobile: ` 前缀写进搜索框（用户可见），并让服务端 `slice(7)` 吞掉任何以 `mobile:` 开头的真实关键字。客户端勾选后若列表为空，提示「其余插件的安卓兼容性还没验证过」，不再复用上游「换个能力试试」。行为回归见 `tests/market-mobile-filter-507.test.mjs`（从上游原始字节起跑，负控可证伪）。
 - **dsh-undo-savepoint 0.3.8**：E1-E7 移动端裁剪（头部只留快照徽章、移除快捷键行与全局键盘监听、徽章宽度封顶）+ **E8 徽章折叠成小绿点**（2026-09-10 用户定例：360dp 竖屏头部已被模式徽章/打开方式/…/右栏键占满，文字徽章挤标题且更窄处错位；数量与含义挪进 title/aria-label，点击行为不变，20x20 圆形后置 CSS 覆盖胶囊样式——注意 E7 的 marker 串保持不动，改它会让 E7 误判未应用后二次施加失配）+ **U1 `/api/undo` 鉴权**（Host/Origin/浏览器会话或壳侧实时 controlToken，所有读写均在 body/快照操作前失败关闭）。
 
 ## 用法
@@ -143,8 +150,17 @@ node scripts/patches/apply-patches.mjs vendor --list
   [perf] boot singles=.. records=..        （compose #1 之后一次，C5 反向判据）
   [perf] single #N at=..ms singles=..      （单条 URL 被服务时，C5 正向对照）
   ```
-  字段齐备，无值报 -1（绝不省字段）；`loopP99Ms`/`loopSamples` 取自 `monitorEventLoopDelay`
-  （宿主实测：它不会挂住事件循环退出）。
+  字段齐备，无值报 -1（绝不省字段）。
+  **C4 采样器口径（2026-10-06 换尺）**：`loopP99Ms`/`loopSamples` 取自 **P1 自建的采样器**
+  （`dshMobileComboProbeArmLoopSampler` + `dshMobileComboProbeLoopHistogram`），**不再**使用
+  `perf_hooks` 的 event-loop-delay monitor。换尺原因（设备实测根因）：那个 monitor 对「与 `enable()`
+  同 tick 内开始的同步块」结构性失明——其直方图只度量它自己采样定时器的迟到量，定时器尚未触发就
+  什么都不记（本机复现 95/500/1500/2000 ms 各档一律读成约 11 ms；设备上一段 2.0 s 的启动阻塞被读成
+  11 ms，而独立 interval 观察器完整看到 2.0 s）。自建采样器在 **arming 时先锚定墙钟基线**，因此首个
+  被观测到的 gap 覆盖自 arming 起的全部时间、**包含此刻已在进行的块**；样本上限 8192（窗口封顶），
+  timer `unref`，整体 try/catch——探针绝不抛进 composition。**调用点必须是模块加载期即刻 arming**：
+  推迟到首拍会让基线落在块**之后**，正是旧缺陷的成因。
+  P1 在每次 `compose()` 返回时**立即**输出一条累计 TOTAL，并从该采样器读取当时的 p99/样本数；不再排队或延后 TOTAL，保留既有 shell tail 与 last-row 解析时序。独立 `[perf] phase` 诊断只接收四种固定阶段名并按名聚合到有界 Map；首条记录后 250ms 用 unref timer 收口，后续事件不重置 deadline。phase 行字段为 `startMs/durTotalMs/durMaxMs/observations/forwardedCallbacks`：耗时是 wall-clock，observations 是阶段记录次数，forwardedCallbacks 单独表示延迟 flush 转发的回调数。记录构造 flush、loader settle 等待、延迟启动 flush 与首次 settle 后 compose start；不重置或延迟 C4 直方图采样。
   - **只主线程安装**（`isMainThread` 门）：worker 线程的 `calls=0` TOTAL 绝不得成为壳侧解析到的
     最后一条 TOTAL。**为什么必须挡**（T6 设备实测的真因）：`--import`/`NODE_OPTIONS` 在 file-based
     worker 线程里也会执行（Node v24.17 实测，引擎树至少 5 处 worker），worker 临终打 `calls=0`，
@@ -159,7 +175,7 @@ node scripts/patches/apply-patches.mjs vendor --list
   - **不新增快照成员**（避开 `check-snapshot-file-modes` 时序与「测量脚本进产品树」争议）；
     壳侧解析器零改动；与 `scripts/perf/count-compose.mjs`（设备取证用 preload）**格式同源**，
     二者共用同一行契约，可互相校验。
-  - 自证：`node scripts/patches/tests/combo-probe-p1.test.mjs`（23 项）——① 不装本补丁时同一构造
+  - 自证：`node scripts/patches/tests/combo-probe-p1.test.mjs`——① 不装本补丁时同一构造
     取不到 TOTAL（保持 -1/unknown 语义）；② 装了之后取到真实 calls/totalMs 且四条格式行齐备；
     ③ worker 线程不得冒充（含 ③b 无门反向对照 / ③c 取最后一条的顺序危害）。
 
@@ -252,3 +268,31 @@ node scripts/patches/apply-patches.mjs vendor --list
 
 **C3 阈值不放宽**：C3「compose 调用数 ≤ 2」的依据原写 A4 的「1 vs 9-14」；A4 退役后裸树是 2 次，
 阈值**仍然可满足**，注释已重写为「裸树 ctor 2 次」的事实与出处。`COMPOSE_CALLS_BUDGET = 2` 不变。
+
+
+## 2026-10-06 C4 重复扫描与自动补给分段
+
+新增 `client-registry-scan-C4`、`typert-registry-scan-C4`，实现位于 `data/registry-scan-c4.mjs`。
+每个同步 flush 只遍历一次 Loader：client 按名称索引 rows，typert 按名称索引已挂接条目。
+同步错误回调后索引失效，避免回调删除或新增其他 dirty 条目后仍使用旧集合；typert 的异步
+manifest 导入完成后继续按 live Loader 判定。client 的 `nearestPackage` 将本次已解析 manifest
+交给 `resolveMeta`，require fallback 仍读取一次，未新增跨 flush 元数据缓存。
+同步构造失败、Loader settle/Web ready 顺序、运行期 add/remove 与 HMR 同步 compose 保留。
+
+设备量化、三项改动的真实预算及最终 APK 验收边界见 APK 详档 `docs/AGENTS/RUNTIME-PATCHES.md` §7.6。
+C4 monitor、TOTAL 同步返回时采样、100ms 预算和至少10个样本的判据均保持原样；局部优化和 CPU
+profile 不能代替无诊断的预算结果。回归为 `client-registry-scan-c4.test.mjs`、
+`typert-registry-scan-c4.test.mjs` 与同时施加 client 扫描补丁的 `combo-probe-p1.test.mjs`。
+
+## 2026-10-12 客户端 gateway 供给时序适配
+
+`client-registry-scan-C4` 增补 G1：未禁用的既有 gateway / typert-registry / client-connection 三个 Loader 行即提供其 browser bundle，
+不再把 host fiber 的存在作为 browser 模块供给前提；其它包继续遵守 fiber 门禁。G1 有独立 marker，runner 的 C4 check 同时核对它，旧 C4 已施加树可以增量补齐且幂等。
+base bundle 已有唯一 `typert-gateway`，web-app 继承它，不能再 insert 一个同包 host 服务。四个 controllers 均保留。
+`gateway-client-source-g1.test.mjs` 使用本代真实 Registry 产物，构造 gateway 及其两个 inject 依赖 host 均未就绪、controller 已就绪的图，
+取回并执行 combo 注册/factory：旧图同步 require 缺件，新图排序供给优先且四个 controller 成功；另验证 disabled、运行期恢复、其它 pending 包不被放宽。
+这是已知缺模块机制的反证修复；具体真机偶发哪条 host 激活分支缺席仍未获逐帧证明，最终 APK 冷启动/升级验收另记。
+
+## 2026-10-31 历史图片批量淘汰
+
+`image-history-batch-offload-I1` 只适配 `dsh-llm@0.2.1-rc.3`：达到现有累计图片字节或次数上限的90%时，按最旧出现次数一次淘汰40%并向上取整。若释放的字节仍不足，继续释放较旧图片，至少保留最新一张；唯一图片仍在硬上限内时正常发送。沿用持久 image/offload 与原重试机制，不新增会话压缩。策略、例外、真实产物夹具与验证边界见 APK 侧 `docs/contrib/kelai141/2026-10-30-history-image-prefix-cache.md`。本地手机测试包尚未更新。

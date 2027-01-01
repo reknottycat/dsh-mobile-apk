@@ -12,9 +12,15 @@ let uplink: ReturnType<typeof vi.fn>
 let leaveMainPanel: ReturnType<typeof vi.fn>
 let activePanelId: string | null
 
-/** Deliver the pending MutationObserver batch (jsdom delivers it as a microtask). */
-function flush(): Promise<void> {
-  return new Promise(resolve => { setTimeout(resolve, 0) })
+/**
+ * Deliver the pending MutationObserver batch and the coalesced pass it schedules.
+ *
+ * 两段：① 观察者回调本身是微任务；② 回调只排一次合帧检测（宏任务），所以要再等一个宏任务。
+ * 三段式（await flush() 后再 await flush()）在旧测试里也成立，故这里一次给足。
+ */
+async function flush(): Promise<void> {
+  await new Promise(resolve => { setTimeout(resolve, 0) })
+  await new Promise(resolve => { setTimeout(resolve, 0) })
 }
 
 /** The phone form marker attribute the drawer detector gates on. */
@@ -215,6 +221,42 @@ describe('other layers', () => {
     expect(seen).toEqual(['click'])
   })
 
+  it('closes the third-party marketplace full page through its own back button', async () => {
+    signal.attach()
+    // 真机 bug：插件市场被挪到左抽屉后，浮层由 dshmarketplace-plugin 自己渲染在 React 树外，
+    // 本栈看不见它 -> 系统返回被当成「没有可弹的层」-> BackGate 直接 FINISH_ACTIVITY 回桌面。
+    const overlay = document.createElement('div')
+    overlay.className = 'dshm-overlay'
+    const panel = document.createElement('div')
+    panel.className = 'dshm-panel'
+    const pagebar = document.createElement('div')
+    pagebar.className = 'dshm-pagebar'
+    const backButton = document.createElement('button')
+    backButton.className = 'dshm-back'
+    pagebar.appendChild(backButton)
+    panel.appendChild(pagebar)
+    overlay.appendChild(panel)
+    document.body.appendChild(overlay)
+    const seen = record(backButton)
+    await flush()
+    expect(window.__dshBackKinds, '市场浮层必须被认成一层').toEqual(['marketplace'])
+    expect(window.__dshBack?.()).toBe(true)
+    expect(seen).toEqual(['click'])
+  })
+
+  it('falls back to the overlay itself when the marketplace has no back button', async () => {
+    signal.attach()
+    const overlay = document.createElement('div')
+    overlay.className = 'dshm-overlay'
+    overlay.appendChild(document.createElement('div'))
+    document.body.appendChild(overlay)
+    const seen = record(overlay)
+    await flush()
+    expect(window.__dshBackKinds).toEqual(['marketplace'])
+    expect(window.__dshBack?.()).toBe(true)
+    expect(seen).toEqual(['click'])
+  })
+
   it('leaves right-column fullscreen through the mode toggle, else the collapse toggle', async () => {
     signal.attach()
     const panel = document.createElement('div')
@@ -266,19 +308,18 @@ describe('other layers', () => {
     expect(seenMode).toEqual(['click'])
   })
 
-  // D8 (2026-09-25): the plugin's own attachment-source popup is mounted on document.body, so its
-  // presence is exactly "open". It used to be invisible to this stack; the shell's back callback
-  // treats "no layer" as FINISH_ACTIVITY (BackGate.kt:56-60), so back with the menu open exited the
-  // app instead of closing the menu.
-  it('counts the attachment source menu as a layer and closes it, not the activity', async () => {
+  // D8: the plugin's own composer "+" bottom sheet is mounted on document.body, so its
+  // presence is exactly "open". The shell's back callback treats "no layer" as FINISH_ACTIVITY
+  // (BackGate.kt:56-60), so back with the sheet open must close it, not exit the app.
+  it('counts the composer sheet as a layer and closes it, not the activity', async () => {
     signal.attach()
     const popup = document.createElement('div')
-    popup.setAttribute('data-dsh-attachment-picker-menu', '')
+    popup.setAttribute('data-dsh-composer-sheet-backdrop', '')
     document.body.appendChild(popup)
     const seen: string[] = []
     document.addEventListener('pointerdown', event => { seen.push((event.target as Element)?.tagName ?? '') }, true)
     await flush()
-    expect(window.__dshBackKinds).toEqual(['attachment-menu'])
+    expect(window.__dshBackKinds).toEqual(['composer-sheet'])
     expect(window.__dshBackDepth).toBe(1)
     expect(uplink).toHaveBeenLastCalledWith(true)
     expect(window.__dshBack?.()).toBe(true)
@@ -291,16 +332,16 @@ describe('other layers', () => {
     expect(uplink).toHaveBeenLastCalledWith(false)
   })
 
-  it('stacks the attachment menu above an open upstream menu', async () => {
+  it('stacks the composer sheet above an open upstream menu', async () => {
     signal.attach()
     const upstream = document.createElement('div')
     upstream.setAttribute('data-trigger-menu', '')
     document.body.appendChild(upstream)
     const popup = document.createElement('div')
-    popup.setAttribute('data-dsh-attachment-picker-menu', '')
+    popup.setAttribute('data-dsh-composer-sheet-backdrop', '')
     document.body.appendChild(popup)
     await flush()
-    expect(window.__dshBackKinds).toEqual(['menu', 'attachment-menu'])
+    expect(window.__dshBackKinds).toEqual(['menu', 'composer-sheet'])
     expect(window.__dshBack?.()).toBe(true)
   })
 
@@ -363,5 +404,168 @@ describe('failure direction', () => {
     await flush()
     expect(window.__dshBackKinds).toEqual(['right-fullscreen'])
     expect(uplink).toHaveBeenLastCalledWith(true)
+  })
+})
+
+
+describe('Android model menu portal', () => {
+  it('publishes the open menu and consumes Escape even when its handler prevents default', async () => {
+    signal.attach()
+    const menu = document.createElement('div')
+    menu.setAttribute('role', 'menu')
+    document.body.appendChild(menu)
+    await flush()
+    expect(window.__dshBackKinds).toEqual([])
+    menu.setAttribute('data-dsh-android-model-menu', '')
+    menu.addEventListener('keydown', event => {
+      if (event.key === 'Escape') { event.preventDefault(); menu.remove() }
+    })
+    await flush()
+    expect(window.__dshBackKinds).toEqual(['model-menu'])
+    expect(uplink).toHaveBeenLastCalledWith(true)
+    expect(window.__dshBack?.()).toBe(true)
+    await flush()
+    expect(window.__dshBackKinds).toEqual([])
+    expect(uplink).toHaveBeenLastCalledWith(false)
+  })
+
+  it('lets the upstream drilled pane handle one level before closing on the next Back', async () => {
+    signal.attach()
+    const menu = document.createElement('div')
+    menu.setAttribute('data-dsh-android-model-menu', '')
+    menu.setAttribute('role', 'group')
+    document.body.appendChild(menu)
+    let drilled = true
+    menu.addEventListener('keydown', event => {
+      if (event.key !== 'Escape') return
+      event.preventDefault()
+      if (drilled) { drilled = false; menu.setAttribute('role', 'menu') }
+      else menu.remove()
+    })
+    await flush()
+    expect(window.__dshBack?.()).toBe(true)
+    await flush()
+    expect(menu.isConnected).toBe(true)
+    expect(window.__dshBackKinds).toEqual(['model-menu'])
+    expect(window.__dshBack?.()).toBe(true)
+    await flush()
+    expect(menu.isConnected).toBe(false)
+    expect(window.__dshBackKinds).toEqual([])
+  })
+
+  it('detects a wide Android model menu without the narrow form marker and ignores other menus', async () => {
+    setPhoneForm(false)
+    signal.attach()
+    const menu = document.createElement('div')
+    menu.setAttribute('role', 'menu')
+    menu.setAttribute('data-dsh-mobile-model-menu', '')
+    document.body.appendChild(menu)
+    await flush()
+    expect(window.__dshBackKinds).toEqual([])
+    menu.setAttribute('data-dsh-android-model-menu', '')
+    await flush()
+    expect(window.__dshBackKinds).toEqual(['model-menu'])
+    menu.removeAttribute('data-dsh-android-model-menu')
+    await flush()
+    expect(window.__dshBackKinds).toEqual([])
+  })
+})
+
+describe('navigation controller regression paths', () => {
+  it('counts the ARIA drawer once and dispatches through layout', () => {
+    setPhoneForm(true)
+    const frame = buildFrame(false)
+    const drawer = document.createElement('div')
+    drawer.setAttribute('role', 'dialog')
+    drawer.setAttribute('aria-modal', 'true')
+    drawer.setAttribute('data-shortcut-modal', 'sidebar')
+    frame.append(drawer)
+    signal.attach()
+    expect(signal.currentKinds()).toEqual(['drawer'])
+    expect(signal.requestBack('android')).toBe('handled')
+    expect(toggleSidebar).toHaveBeenCalledOnce()
+  })
+
+  it('uses the current DOM before the deferred observer runs', () => {
+    signal.attach()
+    const modal = buildDialog({ mask: false, closeButton: true })
+    modal.querySelector('button')?.addEventListener('click', () => modal.remove())
+    expect(window.__dshNavigationBack?.('android')).toBe('handled')
+    expect(window.__dshNavigationBack?.('android')).toBe('root')
+  })
+
+  it('closes only the top modal and excludes a hidden, mounted modal', () => {
+    const parent = buildDialog({ mask: false, closeButton: true })
+    const child = buildDialog({ mask: false, closeButton: true })
+    const hidden = buildDialog({ mask: false, closeButton: true })
+    hidden.hidden = true
+    parent.querySelector('button')?.addEventListener('click', () => parent.remove())
+    child.querySelector('button')?.addEventListener('click', () => child.remove())
+    signal.attach()
+
+    expect(signal.requestBack('android')).toBe('handled')
+    expect(child.isConnected).toBe(false)
+    expect(parent.isConnected).toBe(true)
+    expect(signal.requestBack('control')).toBe('handled')
+    expect(parent.isConnected).toBe(false)
+    expect(signal.requestBack('android')).toBe('root')
+  })
+
+  it.each(['terminal', 'toolchains'])('returns from Linux %s to the panel before returning to chat', (name) => {
+    activePanelId = 'android-linux-environment'
+    const panel = document.createElement('div')
+    panel.setAttribute('data-dsh-linux-environment-panel', '')
+    const child = document.createElement('section')
+    child.setAttribute('data-dsh-settings-sublayer', name)
+    child.addEventListener('dsh-settings-sublayer-pop', event => {
+      event.preventDefault()
+      child.remove()
+    })
+    panel.append(child)
+    document.body.append(panel)
+    leaveMainPanel.mockImplementation(() => { activePanelId = null; panel.remove() })
+    signal.attach()
+
+    expect(signal.currentKinds()).toEqual(['main-panel', 'main-panel-detail'])
+    expect(signal.requestBack('android')).toBe('handled')
+    expect(leaveMainPanel).not.toHaveBeenCalled()
+    expect(panel.contains(child)).toBe(false)
+    expect(signal.requestBack('control')).toBe('handled')
+    expect(leaveMainPanel).toHaveBeenCalledOnce()
+  })
+
+  it('handles browser history below modal UI and above right-panel dismissal', () => {
+    const pane = document.createElement('div')
+    pane.dataset.sidebarRightOpen = ''
+    pane.dataset.sidebarRightPanel = 'fullscreen'
+    pane.innerHTML = '<button data-dsh-browser-history-back></button><button data-sidebar-right-mode></button>'
+    document.body.append(pane)
+    const [back, collapse] = [...pane.querySelectorAll('button')]
+    const actions: string[] = []
+    back?.addEventListener('click', () => { actions.push('history'); back.disabled = true })
+    collapse?.addEventListener('click', () => { actions.push('collapse') })
+    const dialog = buildDialog({ mask: false, closeButton: true })
+    dialog.querySelector('button')?.addEventListener('click', () => { actions.push('dialog'); dialog.remove() })
+    signal.attach()
+    for (let press = 0; press < 3; press += 1) expect(signal.requestBack('android')).toBe('handled')
+    expect(actions).toEqual(['dialog', 'history', 'collapse'])
+  })
+
+  it('leaves browser Back and Forward history entries untouched on popstate', () => {
+    const dialog = buildDialog({ mask: false, closeButton: true })
+    const closed = vi.fn()
+    dialog.querySelector('button')?.addEventListener('click', closed)
+    signal.attach()
+    const replace = vi.spyOn(history, 'replaceState')
+    const push = vi.spyOn(history, 'pushState')
+    try {
+      window.dispatchEvent(new PopStateEvent('popstate'))
+      expect(closed).not.toHaveBeenCalled()
+      expect(push).not.toHaveBeenCalled()
+      expect(replace).not.toHaveBeenCalled()
+    } finally {
+      push.mockRestore()
+      replace.mockRestore()
+    }
   })
 })

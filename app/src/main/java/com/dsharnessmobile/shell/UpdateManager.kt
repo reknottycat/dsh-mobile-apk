@@ -6,13 +6,15 @@ import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
+import java.util.UUID
 import org.json.JSONObject
 
 /**
- * Runtime snapshot online update (M2): fetch a manifest {url, sha256, size},
- * download the snapshot, verify, extract to an update-stage dir outside the
- * live tree, then atomically swap usr → usr-old / update-stage/usr → usr.
- * The engine restart is handled by the EngineService watchdog on the next poll.
+ * Runtime snapshot online update: fetch and verify a {url, sha256, size} archive,
+ * extract it to the transaction-owned stage, and atomically swap only usr. A full
+ * usr/ + home/ archive can provide verified Hard-composition evidence, but staged
+ * home is never applied to the user's live HOME. The previous usr remains journaled
+ * until candidate Hard health is confirmed; only then does the UI report completion.
  */
 class UpdateManager(private val context: Context) {
 
@@ -26,7 +28,7 @@ class UpdateManager(private val context: Context) {
    * 也不同（前者无需处理，后者要看日志/重试）。故把结论做成**类型**，界面按类型决定相位，
    * 不再靠前缀匹配。
    */
-  enum class UpdateOutcome { Working, Done, Failed, NotConfigured }
+  enum class UpdateOutcome { Working, Verifying, Done, Failed, NotConfigured }
 
   /** 一次状态回执：类型 + **用户可见**文案（不允许出现内部标识符）。 */
   data class UpdateStatus(val outcome: UpdateOutcome, val text: String)
@@ -43,13 +45,48 @@ class UpdateManager(private val context: Context) {
    */
   var manifestUrl: String = DEFAULT_MANIFEST_URL
 
+  internal var spaceCheck: ((requiredBytes: Long) -> String?)? = null
+
+  private fun effectiveSpaceCheck(requiredBytes: Long): String? =
+    spaceCheck?.invoke(requiredBytes) ?: defaultSpaceReason(context.filesDir, requiredBytes)
+
+  private fun defaultSpaceReason(filesDir: File, requiredBytes: Long): String? {
+    return try {
+      val stat = android.os.StatFs(filesDir.absolutePath)
+      val free = stat.availableBytes
+      if (free >= requiredBytes) return null
+      val needMb = requiredBytes / (1024 * 1024)
+      val freeMb = free / (1024 * 1024)
+      "存储空间不足：在线更新需要约 " + needMb + " MB 可用空间，当前仅 " + freeMb + " MB，请清理空间后重试。"
+    } catch (_: Throwable) {
+      null
+    }
+  }
+
+  internal fun preDownloadRequiredBytes(declaredSize: Long): Long {
+    val archiveNeed = if (declaredSize > 0L) declaredSize else 0L
+    val extractEstimate = if (declaredSize > 0L) maxOf(declaredSize * 5L, 256L * 1024L * 1024L) else 64L * 1024L * 1024L
+    return archiveNeed + extractEstimate + 64L * 1024L * 1024L
+  }
+
+  internal fun preExtractRequiredBytes(archive: File, uncompressedSize: Long?): Long {
+    val fallback = maxOf(archive.length() * 5L, 64L * 1024L * 1024L)
+    return (uncompressedSize ?: fallback) + 64L * 1024L * 1024L
+  }
+
   /**
    * Run the update flow on a background thread.
    * @param onStatus 进度与终态回执（任意线程；**终态**由 `outcome` 判定，调用方不再猜前缀）。
    */
   fun checkAndApply(onStatus: (UpdateStatus) -> Unit) {
     Thread {
+      val archive = File(context.filesDir, "update-${UUID.randomUUID()}.tar.xz")
+      val stage = SnapshotTransaction.stageRoot(context.filesDir)
+      var transactionStarted = false
+      var ownsTransactionStage = false
+      var probationStarted = false
       try {
+        SnapshotTransaction.pruneOrphanUpdateArchives(context.filesDir, activeFile = archive)
         onStatus(UpdateStatus(UpdateOutcome.Working, "检查更新…"))
         // S-10：未配置可信发布源 = 未启用（不再对着模拟器别名超时，也不再给出「可用」的错觉）。
         // 0.14.1 批 2（P0-2）：这是**能力缺失**，不是故障——如实回一个中性终态，界面据此走 Info 相位。
@@ -57,71 +94,114 @@ class UpdateManager(private val context: Context) {
           onStatus(notConfiguredStatus)
           return@Thread
         }
+        val manager = EngineManager(context)
+        if (!manager.beginOnlineUpdateTransaction()) {
+          throw IllegalStateException("已有运行时事务或未归属的恢复现场正在进行")
+        }
+        ownsTransactionStage = true
         val manifest = JSONObject(fetch(manifestUrl))
         val url = manifest.getString("url")
         // 完整性加固（2026-08-23，审核 A6/B5）：在线更新快照可被中间人篡改——
-        // manifest 必须带 sha256 才能应用（空值拒绝），下载按声明大小限流。
+        // manifest 必须带 sha256 才能应用（空值拒绝）。体积上限是**边写边判**的，
+        // 不是落盘之后再判（#1622，见 [downloadArchive]）。
         val expectedSha = manifest.getString("sha256")
         val declaredSize = manifest.optLong("size", 0)
 
+        val preDownloadRequired = Companion.preDownloadRequiredBytes(declaredSize)
+        effectiveSpaceCheck(preDownloadRequired)?.let { reason ->
+          throw SnapshotTransaction.InsufficientSpaceException(preDownloadRequired, reason)
+        }
+
         onStatus(UpdateStatus(UpdateOutcome.Working, "下载快照（" + (declaredSize / 1024 / 1024) + " MB）…"))
-        val tmp = File(context.filesDir, "update.tar.xz")
-        download(url, tmp, declaredSize)
+        download(url, archive, declaredSize)
 
         onStatus(UpdateStatus(UpdateOutcome.Working, "校验…"))
-        val actual = sha256(tmp)
+        val actual = sha256(archive)
         if (!actual.equals(expectedSha, ignoreCase = true)) {
-          tmp.delete()
           throw IllegalStateException("SHA256 不匹配: " + actual.take(12) + "…")
         }
 
+        val uncompressed = SnapshotExtractor.uncompressedSizeOrNull(archive)
+        val preExtractRequired = Companion.preExtractRequiredBytes(archive, uncompressed)
+        effectiveSpaceCheck(preExtractRequired)?.let { reason ->
+          throw SnapshotTransaction.InsufficientSpaceException(preExtractRequired, reason)
+        }
+
         onStatus(UpdateStatus(UpdateOutcome.Working, "解压新快照…"))
-        // The archive holds a usr/ prefix; stage it OUTSIDE the live tree.
-        val stage = File(context.filesDir, "update-stage")
-        SnapshotFs.deletePath(stage)
-        SnapshotExtractor.extract(
-          tmp.inputStream(), manifest.optLong("size", 0), stage, { _, _ -> }, runtimeRoot = context.filesDir,
+        val priorFingerprint = File(context.filesDir, ".snapshot-fingerprint")
+          .takeIf { it.exists() }?.readText()?.trim().orEmpty()
+        if (!priorFingerprint.matches(Regex("[0-9a-fA-F]{64}"))) {
+          throw IllegalStateException("当前运行时缺少可验证的回退指纹，拒绝在线更新")
+        }
+        val baseFingerprint = PluginMounts.embeddedFingerprint(context)
+          ?: throw IllegalStateException("当前安装缺少可信的内嵌插件身份，拒绝在线更新")
+        val startedAt = System.currentTimeMillis()
+        SnapshotTransaction.writeMarker(
+          context.filesDir,
+          SnapshotTransaction.Marker(
+            SnapshotTransaction.Phase.STAGED,
+            expectedSha,
+            startedAt,
+            purpose = SnapshotTransaction.Purpose.ONLINE_UPDATE,
+            priorFingerprint = priorFingerprint,
+            baseFingerprint = baseFingerprint,
+          ),
         )
-        tmp.delete()
+        transactionStarted = true
+        SnapshotExtractor.extract(
+          archive.inputStream(), declaredSize, stage, { _, _ -> }, runtimeRoot = context.filesDir,
+        )
+        SnapshotFs.deletePath(archive)
         val newUsr = File(stage, "usr")
-        if (!File(newUsr, "bin/node").exists()) throw IllegalStateException("新快照缺少 node")
+        if (!SnapshotFs.exists(File(newUsr, "bin/node"))) throw IllegalStateException("新快照缺少 node")
+        if (PluginMounts.prepareOnlineHardManifest(context, stage, expectedSha, baseFingerprint) == null) {
+          throw IllegalStateException("新快照缺少可验证的插件身份，拒绝在线更新")
+        }
+        if (!File(context.filesDir, "usr/bin/node").isFile) throw IllegalStateException("当前运行时缺少 node，拒绝在线替换")
 
         onStatus(UpdateStatus(UpdateOutcome.Working, "切换运行时…"))
-        val usr = File(context.filesDir, "usr")
-        val old = File(context.filesDir, "usr-old")
-        SnapshotFs.deletePath(old)
-        if (usr.exists()) usr.renameTo(old)
-        if (!newUsr.renameTo(usr)) {
-          // 切换失败：立即回退旧代，不留半更新状态（PRD F3.2 第二层回退语义）。
-          if (old.exists() && !old.renameTo(usr)) {
-            Log.e("dsh-update", "swap failed and rollback failed; old runtime at usr-old: " + old.absolutePath)
-          }
-          throw IllegalStateException("切换失败（已回退旧代）")
+        // Stop only an engine child held by this app process; never broad-match a listener by argv.
+        if (!manager.stopOwnedEngine()) {
+          throw IllegalStateException("运行时更新已拒绝：" + EngineProbe.ENGINE_AUTHORITY + " 监听进程未归属到本壳，未停止外部进程")
         }
-        SnapshotFs.deletePath(stage)
-        // 更新管理器第二版（PRD F3.2/F1.10）：保留上一版运行时（usr-old），
-        // 由 EngineManager 探活确认（连续 N 次健康）后清理；超窗未健康自动回退旧代。
-        // 原子切换联动 F3 最后已知良好状态语义：pending 标记是回退状态机的输入。
+        SnapshotTransaction.swap(
+          filesDir = context.filesDir,
+          stagedRoot = stage,
+          usrDir = File(context.filesDir, "usr"),
+          homeDir = File(context.filesDir, "home"),
+          preservedNames = SnapshotUserData.preservedNames.toSet(),
+          fingerprint = expectedSha,
+          startedAt = startedAt,
+          purpose = SnapshotTransaction.Purpose.ONLINE_UPDATE,
+          priorFingerprint = priorFingerprint,
+          baseFingerprint = baseFingerprint,
+        )
+        probationStarted = true
         File(context.filesDir, ".update-pending").writeText("1")
         File(context.filesDir, ".update-pending-at").writeText(System.currentTimeMillis().toString())
-
-        // Kill the old engine process: the EngineService watchdog restarts
-        // it from the NEW usr within seconds.
-        try {
-          Runtime.getRuntime().exec(arrayOf("/system/bin/pkill", "-f", "bin.js")).waitFor()
-        } catch (_: Throwable) {
-        }
-        // Record the snapshot fingerprint: distinguishes an online update from the embedded assets
-        // fingerprint (otherwise the next boot misjudges "snapshot stale" and re-extracts the assets
-        // snapshot, reverting the online update to factory state).
-        if (expectedSha.isNotEmpty()) {
-          File(context.filesDir, ".snapshot-fingerprint").writeText(expectedSha)
-        }
-        onStatus(UpdateStatus(UpdateOutcome.Done, "更新完成，引擎已自动重启"))
+        onStatus(UpdateStatus(UpdateOutcome.Verifying, "运行时已切换，正在等待启动与健康验证…"))
+        val settlement = awaitOnlineSettlement(expectedSha, baseFingerprint, priorFingerprint)
+        probationStarted = SnapshotTransaction.readMarker(context.filesDir) != null ||
+          File(context.filesDir, ".update-pending").exists()
+        onStatus(settlement)
       } catch (t: Throwable) {
+        if (transactionStarted) {
+          val recovered = try { EngineManager(context).abortOnlineUpdate() } catch (rollback: Throwable) {
+            t.addSuppressed(rollback)
+            false
+          }
+          if (!recovered) Log.e("dsh-update", "online update rollback incomplete; transaction journal and recovery source retained")
+          probationStarted = !recovered
+        }
         // 失败文案也要能读懂：异常自带的内部措辞（HTTP 码、Java 类名）不上屏，只进日志。
         Log.w("dsh-update", "update failed: " + t.message)
         onStatus(UpdateStatus(UpdateOutcome.Failed, "更新失败：" + UpdateFailures.humanize(t)))
+      } finally {
+        // The archive is never a recovery source; the stage is retained only while its journal needs it.
+        SnapshotFs.deletePath(archive)
+        if (ownsTransactionStage && SnapshotTransaction.readMarker(context.filesDir) == null) SnapshotFs.deletePath(stage)
+        if (!probationStarted) EngineManager.onlineUpdateActive.set(false)
+        OnlineUpdateGate.end()
       }
     }.start()
   }
@@ -165,6 +245,61 @@ class UpdateManager(private val context: Context) {
     }
   }
 
+  private fun awaitOnlineSettlement(expectedFingerprint: String, baseFingerprint: String, priorFingerprint: String): UpdateStatus {
+    val deadline = android.os.SystemClock.elapsedRealtime() + EngineManager.UPDATE_ROLLBACK_MS + UPDATE_SETTLEMENT_GRACE_MS
+    while (android.os.SystemClock.elapsedRealtime() < deadline) {
+      val markerPresent = SnapshotTransaction.readMarker(context.filesDir) != null
+      val pendingPresent = File(context.filesDir, ".update-pending").exists()
+      val liveFingerprint = File(context.filesDir, ".snapshot-fingerprint")
+        .takeIf { it.isFile }?.let { runCatching { it.readText().trim() }.getOrNull() }.orEmpty()
+      val onlineIdentity = readOnlineIdentity(File(context.filesDir, ".online-snapshot"))
+      when (OnlineSettlement.classify(
+        markerPresent, pendingPresent, liveFingerprint, onlineIdentity.first, onlineIdentity.second,
+        expectedFingerprint, baseFingerprint, priorFingerprint,
+      )) {
+        OnlineSettlement.State.COMMITTED -> return UpdateStatus(UpdateOutcome.Done, "更新已通过启动与健康验证")
+        OnlineSettlement.State.ROLLED_BACK -> return UpdateStatus(UpdateOutcome.Failed, "新版本未通过健康验证，已自动回退到原版本；用户数据已保留")
+        OnlineSettlement.State.INCONSISTENT -> return UpdateStatus(UpdateOutcome.Failed, "更新状态无法确认；恢复现场已保留，请打开控制台检查日志")
+        OnlineSettlement.State.PENDING -> Unit
+      }
+      try { Thread.sleep(UPDATE_SETTLEMENT_POLL_MS) } catch (_: InterruptedException) {
+        Thread.currentThread().interrupt()
+        return UpdateStatus(UpdateOutcome.Failed, "健康验证等待已中断；恢复现场已保留，请重新启动应用完成恢复")
+      }
+    }
+    return UpdateStatus(UpdateOutcome.Failed, "启动与健康验证超时；恢复现场已保留，请重新启动应用并查看控制台日志")
+  }
+
+  private fun readOnlineIdentity(file: File): Pair<String, String> {
+    if (!file.isFile) return "" to ""
+    return try {
+      val values = file.readLines().mapNotNull { line ->
+        val split = line.indexOf('=')
+        if (split <= 0) null else line.substring(0, split) to line.substring(split + 1)
+      }
+      val map = values.toMap()
+      if (values.size != 2 || map.size != 2 || map.keys != setOf("base", "archive")) "" to ""
+      else map["base"].orEmpty() to map["archive"].orEmpty()
+    } catch (_: Throwable) { "" to "" }
+  }
+
+  internal object OnlineSettlement {
+    enum class State { PENDING, COMMITTED, ROLLED_BACK, INCONSISTENT }
+
+    fun classify(
+      markerPresent: Boolean, pendingPresent: Boolean, liveFingerprint: String,
+      onlineBase: String, onlineArchive: String, expectedFingerprint: String,
+      baseFingerprint: String, priorFingerprint: String,
+    ): State {
+      if (markerPresent || pendingPresent) return State.PENDING
+      if (liveFingerprint.equals(expectedFingerprint, true) &&
+        onlineBase.equals(baseFingerprint, true) && onlineArchive.equals(expectedFingerprint, true)) return State.COMMITTED
+      if (priorFingerprint.isNotBlank() && !priorFingerprint.equals(expectedFingerprint, true) &&
+        liveFingerprint.equals(priorFingerprint, true)) return State.ROLLED_BACK
+      return State.INCONSISTENT
+    }
+  }
+
   private fun fetch(url: String): String {
     val conn = URL(url).openConnection() as HttpURLConnection
     conn.connectTimeout = 10_000
@@ -180,11 +315,46 @@ class UpdateManager(private val context: Context) {
     conn.readTimeout = 60_000
     val code = conn.responseCode
     if (code != 200) throw IllegalStateException("下载 HTTP $code")
-    conn.inputStream.use { input -> dest.outputStream().use { out -> input.copyTo(out) } }
-    // 大小限流（审核 B5 加固）：声明 size 存在且实际超限 → 删除并拒绝
-    if (declaredSize > 0 && dest.length() > declaredSize + 16 * 1024 * 1024) {
-      dest.delete()
-      throw IllegalStateException("下载体积超限: " + dest.length() + " > " + declaredSize)
+    conn.inputStream.use { input -> downloadArchive(input, dest, declaredSize) }
+  }
+
+  /**
+   * 边写边判体积的下载循环（#1622）。
+   *
+   * 缺陷形态：旧实现是 `input.copyTo(out)` 之后再判 `dest.length() > declaredSize + 16 MiB`。
+   * 发布源（或 https 中间人）返回远大于声明的流 / 无限流时，那一份 `files/update-<uuid>.tar.xz`
+   * 会先把数据分区写满（ENOSPC，与共用同一 filesDir 的引擎和快照事务一起受影响），
+   * 只有 finally 才删掉半包；manifest 不带 `size` 时连事后判据都没有。
+   *
+   * 判据（纯函数 [archiveCapFor]）：声明的上限 = declaredSize + 16 MiB；没有声明时用硬上限 2 GiB。
+   * 超限**当场**抛错，半包由调用方的 finally（`SnapshotFs.deletePath(archive)`）清掉。
+   *
+   * @param onChunk 每写一段回调已写字节数（单测用来证明「超限发生在落盘之前/之中」）。
+   */
+  internal fun downloadArchive(
+    input: java.io.InputStream,
+    dest: File,
+    declaredSize: Long = 0,
+    onChunk: (Long) -> Unit = {},
+  ) {
+    val cap = archiveCapFor(declaredSize)
+    var written = 0L
+    dest.outputStream().use { out ->
+      val buffer = ByteArray(64 * 1024)
+      while (true) {
+        val read = input.read(buffer)
+        if (read < 0) break
+        written += read
+        // 先判后写：越过上限的那一段字节**不落盘**，半包最大只到 cap + 一个缓冲块。
+        if (written > cap) {
+          throw IllegalStateException(
+            "下载体积超限: " + written + " > " + cap + "（声明 " + declaredSize + "）",
+          )
+        }
+        out.write(buffer, 0, read)
+        onChunk(written)
+      }
+      out.flush()
     }
   }
 
@@ -202,6 +372,9 @@ class UpdateManager(private val context: Context) {
   }
 
   companion object {
+    private const val UPDATE_SETTLEMENT_POLL_MS = 1_000L
+    private const val UPDATE_SETTLEMENT_GRACE_MS = 45_000L
+
     /**
      * 发布面 manifest 地址（审查 §5.10 / S-10）。
      *
@@ -217,6 +390,38 @@ class UpdateManager(private val context: Context) {
 
     /** 开发/验收用的模拟器别名（仅 http 且仅此主机允许走明文）。 */
     private const val EMULATOR_HOST = "10.0.2.2"
+
+    internal fun preDownloadRequiredBytes(declaredSize: Long): Long {
+      val archiveNeed = if (declaredSize > 0L) declaredSize else 0L
+      val extractEstimate = if (declaredSize > 0L) maxOf(declaredSize * 5L, 256L * 1024L * 1024L) else 64L * 1024L * 1024L
+      return archiveNeed + extractEstimate + 64L * 1024L * 1024L
+    }
+
+    internal fun preExtractRequiredBytes(archive: File, uncompressedSize: Long?): Long {
+      val fallback = maxOf(archive.length() * 5L, 64L * 1024L * 1024L)
+      return (uncompressedSize ?: fallback) + 64L * 1024L * 1024L
+    }
+
+    /** manifest 声明体积之上允许的余量（旧的**事后**判据同值，现改为边写边判，见 [downloadArchive]）。 */
+    internal const val DECLARED_SIZE_SLACK_BYTES = 16L * 1024L * 1024L
+
+    /**
+     * manifest 不带 `size` 时的硬上限（#1622）。
+     *
+     * 2 GiB 的依据：完整运行时快照解压后约 686 MB、归档量级远小于此；而 Android 上单文件
+     * 落盘超过 2 GiB 在任何一款目标设备上都不是「可用的在线更新」形态。取硬上限而不是「无上限」：
+     * 没有声明时旧实现**一条判据都没有**，无限流会一直写到 ENOSPC。
+     */
+    internal const val UNDECLARED_ARCHIVE_CAP_BYTES = 2L * 1024L * 1024L * 1024L
+
+    /**
+     * 归档允许落盘的上限（纯函数，可 JVM 反证）：有声明 = 声明 + 余量；无声明 = 硬上限。
+     *
+     * 负的声明值（manifest 写了非法数字）一并按「未声明」处理——否则 `declaredSize + slack`
+     * 会变成一条比真实文件还小的上限，把正常更新全判超限。
+     */
+    internal fun archiveCapFor(declaredSize: Long): Long =
+      if (declaredSize > 0L) declaredSize + DECLARED_SIZE_SLACK_BYTES else UNDECLARED_ARCHIVE_CAP_BYTES
 
     /** manifest 地址校验结论：accepted 为空串 = 关闭；refusal 非空 = 拒绝原因。 */
     data class ManifestUrlVerdict(val accepted: String, val refusal: String?)

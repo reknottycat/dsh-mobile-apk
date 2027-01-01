@@ -37,7 +37,7 @@ object NotifyStore {
   const val LEGACY_FILE = ".task-done.ndjson"
   const val ROTATED_NAME = ".notify.ndjson.1"
 
-  /** 单次 drain 读取上限（与 OverlayLiveFeed 同口径；溢出部分留到下一轮，不跳行）。 */
+  /** 普通读取块大小。无换行的长记录允许跨块拼接，见 readFrames。 */
   const val READ_CAP_BYTES = 256 * 1024
 
   /** 尾部倒读窗口（[tailReportLine] 用；进程重启后仍能显示「刚做完的那一轮」）。 */
@@ -64,14 +64,28 @@ object NotifyStore {
   const val TRIGGER_WATCH = "watch:"
 
   private const val KEY_OFFSET = "notify.offset"
+  private const val KEY_SOURCE = "notify.source"
+  private val drainLock = Any()
 
   @Volatile
   private var started = false
   private var watcher: FileObserver? = null
+  @Volatile private var overlayFileEvents: ((Int, String?) -> Unit)? = null
 
   /** application Context（`latestReportLine()` 的签名必须保持无参——文件回落靠它取路径）。 */
   @Volatile
   private var appContext: Context? = null
+
+  /**
+   * 启动 drain 执行器：`start()` 的调用方在主线程（EngineService.onCreate / 动作广播
+   * receiver），积压行的随机读 + 逐行投递 + offset commit 派到这里（2026-10-25 审计，
+   * receiver 10s ANR 预算）。drain 自带锁，与 watcher/tick 并发安全。
+   */
+  private val drainExecutor by lazy {
+    java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+      Thread(r, "dsh-notify-store-drain").apply { isDaemon = true }
+    }
+  }
 
   /** 最近一次 watcher 事件时刻（任意路径，不筛）：心跳里对照「文件在长 / 事件不来」即判 watcher 失聪。 */
   @Volatile
@@ -179,11 +193,22 @@ object NotifyStore {
     NotifyCenter.installShellListener()
     // FIX-3 存量升级归一化：schema 代次只跑一次（缺键的存量用户即在此刻被修好；显式值原样保留）。
     NotifyCenter.ensureSuppressForegroundMigrated(app)
+    NotifySuppressQueue.restore(app)
     val d = dir(app)
     if (!d.exists()) d.mkdirs()
     watching(app, d)
-    // 启动即消费一次（进程离线期间的积压行：偏移持久化保证不重复投递）
-    drain(app, TRIGGER_START)
+    // 启动即消费一次（进程离线期间的积压行：偏移持久化保证不重复投递）。
+    // 派后台（2026-10-25 审计）：调用方是 EngineService.onCreate / NotifyActionReceiver.onReceive
+    // 的**主线程**，drain 的随机读（上限 256KB）+ 逐行投递 + offset commit 是成批磁盘 IO，
+    // 广播 receiver 有 10s ANR 预算。drain 自带锁，与 watcher/tick 并发安全；冷启动的补投
+    // 语义不变（引擎未就绪时本就靠退避重试，不依赖这第一次 drain 同步完成）。
+    drainExecutor.execute {
+      try {
+        drain(app, TRIGGER_START)
+      } catch (t: Throwable) {
+        LogCollector.log(TAG, "startup drain failed: " + t.message)
+      }
+    }
   }
 
   /**
@@ -192,13 +217,42 @@ object NotifyStore {
    * 为什么要记「任意路径」的事件：心跳探针要靠它回答「文件在长、事件不来」——即 watcher 是否失聪。
    * 只记命中路径的话，watcher 死了与「这段时间真的没有事件」在探针里长得一模一样。
    */
+  @Synchronized
+  internal fun watchOverlayFiles(context: Context, listener: (Int, String?) -> Unit): AutoCloseable {
+    overlayFileEvents = listener
+    start(context)
+    return AutoCloseable { removeOverlayFileListener(listener) }
+  }
+
+  @Synchronized
+  private fun removeOverlayFileListener(listener: (Int, String?) -> Unit) {
+    if (overlayFileEvents === listener) overlayFileEvents = null
+  }
+
+  private val watchQueued = java.util.concurrent.atomic.AtomicBoolean(false)
+
+  /** FileObserver 的进程共享线程只负责唤醒。新写入最多再排一次读取。 */
+  private fun drainOnWatch(app: Context, path: String?) {
+    if (!watchQueued.compareAndSet(false, true)) return
+    drainExecutor.execute {
+      watchQueued.set(false)
+      drain(app, TRIGGER_WATCH + (path ?: "-"))
+    }
+  }
+
   private fun watching(app: Context, d: File) {
     try {
       watcher = object : FileObserver(d.absolutePath, WATCH_MASK) {
         override fun onEvent(event: Int, path: String?) {
           lastWatchEventAt = System.currentTimeMillis()
           watchEvents++
-          if (shouldConsumeOnEvent(event, path)) drain(app, TRIGGER_WATCH + (path ?: "-"))
+          // Android shares the inotify descriptor for this directory. Dispatch both consumers here.
+          try {
+            overlayFileEvents?.invoke(event, path)
+          } catch (e: Exception) {
+            LogCollector.log(TAG, "overlay file event failed: " + e.javaClass.simpleName)
+          }
+          if (shouldConsumeOnEvent(event, path)) drainOnWatch(app, path)
         }
       }.apply { startWatching() }
       NotifyProbe.log(app, TAG, "notify watcher started mask=0x" + Integer.toHexString(WATCH_MASK))
@@ -261,7 +315,7 @@ object NotifyStore {
    * 从一个读取块里取出完整行。**只消费到最后一个换行符**——没有换行（半行）时 consumed=0，
    * 多字节被截断的尾部字符随「下次补齐」自然消失，不产生乱码也不丢行。
    */
-  fun drainBytes(buf: ByteArray, len: Int): DrainResult {
+  fun drainBytes(buf: ByteArray, len: Int, atEof: Boolean = false): DrainResult {
     val n = len.coerceAtMost(buf.size)
     var last = -1
     var i = n - 1
@@ -269,14 +323,37 @@ object NotifyStore {
       if (buf[i] == '\n'.code.toByte()) { last = i; break }
       i--
     }
-    if (last < 0) return DrainResult(emptyList(), 0)
+    if (last < 0) {
+      // issue #1358：整块里没有换行。先按 **JSON 边界**切尾部 —— 两条连续帧都不带换行时，
+      // 这样能把它们分别切出来（按换行切只能得到一行、解析失败、两条一起丢）。
+      val (tailValues, tailConsumed) = NotifyTailSplit.split(buf, 0, n)
+      if (tailValues.isNotEmpty()) return DrainResult(tailValues, tailConsumed.toLong())
+      // 真正的半截帧：只有**流已结束**（atEof）时才当最后一条消费，否则等下次补齐（不宽容）。
+      if (atEof && n > 0) {
+        val tail = String(buf, 0, n, Charsets.UTF_8).trim()
+        return if (tail.isEmpty()) DrainResult(emptyList(), n.toLong()) else DrainResult(listOf(tail), n.toLong())
+      }
+      return DrainResult(emptyList(), 0)
+    }
     val text = String(buf, 0, last, Charsets.UTF_8)
     val lines = ArrayList<String>()
     for (piece in text.split("\n")) {
       val t = piece.trim()
       if (t.isNotEmpty()) lines.add(t)
     }
-    return DrainResult(lines, (last + 1).toLong())
+    // 换行之后的尾部（混排形态：一帧有换行、下一帧无换行）同样按 JSON 边界切一次。
+    val (tailValues, tailConsumed) = NotifyTailSplit.split(buf, last + 1, n)
+    lines.addAll(tailValues)
+    // issue #1358：流已结束（atEof）时，换行之后那截**不完整的残尾**就是最后一条记录——
+    // 必须当正常完成消费掉，否则偏移永远停在这里、其后所有完整行都读不到。
+    if (atEof && tailValues.isEmpty() && last + 1 < n) {
+      val rest = String(buf, last + 1, n - (last + 1), Charsets.UTF_8).trim()
+      if (rest.isNotEmpty()) {
+        lines.add(rest)
+        return DrainResult(lines, n.toLong())
+      }
+    }
+    return DrainResult(lines, (last + 1).toLong() + tailConsumed.toLong())
   }
 
   /** 一行 JSON → 通知条目；解析失败 / 缺 kind 返回 null（调用方记日志，不崩）。 */
@@ -350,57 +427,149 @@ object NotifyStore {
   /** 按持久化偏移读取并投递；任何异常都不抛出（通知不是关键路径）。 */
   fun drain(context: Context) = drain(context, TRIGGER_MANUAL)
 
-  /**
-   * 按持久化偏移读取并投递（[trigger] 只进探针，用于停摆取证）；任何异常都不抛出。
-   *
-   * **加锁的理由**（P1）：现在有三个驱动者（`start()`、watcher 线程、看门狗线程），它们会并发读到
-   * 同一份 offset 并把同一批行各投一遍——真机上「同一 id 80 ms 内被投 5 次」正是这个形状。
-   * 锁是重入的，`start()` 内调用本函数不会自锁。
-   */
-  @Synchronized
+  /** 三个驱动者共享一个偏移。消费锁独立于 start/stop，慢投递不能拦住服务生命周期。 */
   fun drain(context: Context, trigger: String) {
+    synchronized(drainLock) { drainLocked(context, trigger) }
+  }
+
+  private fun drainLocked(context: Context, trigger: String) {
     val app = context.applicationContext
     if (appContext == null) appContext = app
     val f = file(app)
     if (!f.exists()) return
-    val p = NotifyCenter.prefs(app)
-    var offset = p.getLong(KEY_OFFSET, 0L)
-    val len = f.length()
-    if (drainStep(offset, len) == DrainStep.Rotated) {
-      // 轮转（引擎把 >=512KB 的文件改名 .1）或文件被重建：先补读 .1 的残段，再从头开始
-      drainRotated(app, offset)
-      NotifyProbe.log(app, TAG, "notify file rotated/recreated; offset reset (was " + offset + ", len=" + len + ") trigger=" + trigger)
-      offset = 0L
-    }
-    val step = drainStep(offset, len)
-    heartbeat(app, trigger, offset, len)
-    if (step !is DrainStep.Read) return
-    val lines = ArrayList<String>()
-    var consumed = 0L
     try {
       RandomAccessFile(f, "r").use { raf ->
-        raf.seek(step.from)
-        val buf = ByteArray(step.bytes)
-        val read = raf.read(buf)
-        if (read > 0) {
-          val r = drainBytes(buf, read)
-          lines.addAll(r.lines)
-          consumed = r.consumed
-        }
+        val p = NotifyCenter.prefs(app)
+        val oldSource = p.getString(KEY_SOURCE, null)
+        val source = fileIdentity(raf)
+        var offset = p.getLong(KEY_OFFSET, 0L)
+        val len = raf.length()
+        val rotated = sourceChanged(offset, len, oldSource, source)
+        if (rotated && !drainRotated(app, offset.coerceAtLeast(0), oldSource)) return
+        val from = if (rotated) 0L else offset
+        heartbeat(app, trigger, from, len)
+        if (from == len && !rotated && oldSource == source) return
+
+        // 在这一份已打开的文件描述符上处理固定长度的快照，待追加的半行留到下一次。
+        var cursor = from
+        var committedSource = oldSource
+        do {
+          val batch = readFrames(raf, cursor, len, oversized = { count ->
+            quarantine(app, raf, cursor, count)
+          })
+          // 先投递再推进。任何失败都保留上次提交的游标，崩溃时允许由通知去重层吸收重放。
+          for (line in batch.lines) {
+            if (dispatch(app, line) == NotifyCenter.Result.ERROR) {
+              NotifyProbe.log(app, TAG, "notify drain retained offset after delivery/persistence failure: " + cursor)
+              return
+            }
+          }
+          val next = advanceOffset(cursor, batch.consumed, len)
+          if (next != offset || source != committedSource) {
+            if (!p.edit().putLong(KEY_OFFSET, next).putString(KEY_SOURCE, source).commit()) {
+              p.edit().putLong(KEY_OFFSET, offset).putString(KEY_SOURCE, committedSource).commit()
+              NotifyProbe.log(app, TAG, "notify offset commit failed; source will replay")
+              return
+            }
+            offset = next
+            committedSource = source
+          }
+          NotifyProbe.log(app, TAG, "notify drain trigger=" + trigger + " lines=" + batch.lines.size +
+            " offset " + cursor + "->" + next + " len=" + len)
+          if (cursor == next) break
+          cursor = next
+        } while (cursor < len)
       }
-    } catch (t: Throwable) {
+    } catch (t: Exception) {
       NotifyProbe.log(app, TAG, "notify drain failed: " + t.message + " trigger=" + trigger)
       return
     }
-    // 至少一次语义（P1）：**先投递再推进偏移**。反向（旧实现：先推进、后投递）在两者之间崩溃即
-    // **静默丢**——那条汇报永远不出现（本缺陷的形态）；正向崩溃最多重复投一条，由 P3 去重兜住。
-    for (line in lines) dispatch(app, line)
-    val next = advanceOffset(offset, consumed, len)
-    if (next != offset) p.edit().putLong(KEY_OFFSET, next).apply()
-    NotifyProbe.log(
-      app, TAG,
-      "notify drain trigger=" + trigger + " lines=" + lines.size + " offset " + offset + "->" + next + " len=" + len,
-    )
+    if (NotifySuppressQueue.pendingCount() > 0) {
+      try { NotifySuppressQueue.retryRetained(app) } catch (_: Throwable) {}
+    }
+  }
+
+  internal fun fileIdentity(raf: RandomAccessFile): String? = runCatching {
+    val stat = android.system.Os.fstat(raf.fd)
+    stat.st_dev.toString() + ":" + stat.st_ino
+  }.getOrNull()
+
+  internal fun sourceChanged(offset: Long, len: Long, before: String?, after: String?): Boolean =
+    drainStep(offset, len) == DrainStep.Rotated || (before != null && after != null && before != after)
+
+  /** 当前写端的整批上限是 512 KiB。大于 1 MiB 的历史异常行只按流隔离，绝不在内存里无限拼接。 */
+  internal const val MAX_RECORD_BYTES = 1024 * 1024
+
+  internal fun readFrames(
+    raf: RandomAccessFile,
+    from: Long,
+    len: Long,
+    atEof: Boolean = false,
+    decode: (ByteArray, Boolean) -> DrainResult = { buf, closed -> drainBytes(buf, buf.size, closed) },
+    oversized: (Long) -> Unit,
+  ): DrainResult {
+    val available = len - from
+    if (available <= 0) return DrainResult(emptyList(), 0)
+    raf.seek(from)
+    var buf = ByteArray(0)
+    while (buf.size < MAX_RECORD_BYTES) {
+      val old = buf.size
+      val size = minOf(available, (old + READ_CAP_BYTES).toLong()).toInt()
+      buf = buf.copyOf(size)
+      raf.readFully(buf, old, size - old)
+      val end = size.toLong() == available
+      val batch = decode(buf, atEof && end)
+      if (batch.consumed > 0 || end) return batch
+    }
+    var scanned = buf.size.toLong()
+    val page = ByteArray(READ_CAP_BYTES)
+    while (scanned < available) {
+      val size = minOf(available - scanned, page.size.toLong()).toInt()
+      raf.readFully(page, 0, size)
+      var i = 0
+      while (i < size && page[i] != '\n'.code.toByte()) i++
+      if (i < size) {
+        val count = scanned + i + 1
+        oversized(count)
+        return DrainResult(emptyList(), count)
+      }
+      scanned += size
+    }
+    if (!atEof) return DrainResult(emptyList(), 0)
+    oversized(available)
+    return DrainResult(emptyList(), available)
+  }
+
+  /** 只隔离异常的通知源记录，决策日志永远不走这里。隔离失败时抛给外层，游标保持可重试。 */
+  private fun quarantine(app: Context, raf: RandomAccessFile, from: Long, bytes: Long) {
+    val target = File(app.filesDir, ".notify-oversize")
+    target.mkdirs()
+    val saved = saveOversize(target, raf, from, bytes)
+    NotifyProbe.log(app, TAG, "oversize notification quarantined: " + saved.name + " bytes=" + bytes)
+  }
+
+  internal fun saveOversize(dir: File, raf: RandomAccessFile, from: Long, bytes: Long): File {
+    val staging = File.createTempFile("record-", ".part", dir)
+    try {
+      raf.seek(from)
+      staging.outputStream().use { out ->
+        val buf = ByteArray(32 * 1024)
+        var remaining = bytes
+        while (remaining > 0) {
+          val n = minOf(buf.size.toLong(), remaining).toInt()
+          raf.readFully(buf, 0, n)
+          out.write(buf, 0, n)
+          remaining -= n
+        }
+        out.fd.sync()
+      }
+      val saved = File(dir, staging.nameWithoutExtension + ".ndjson")
+      java.nio.file.Files.move(staging.toPath(), saved.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+      AtomicFileReplace.syncParentDir(saved)
+      return saved
+    } finally {
+      staging.delete()
+    }
   }
 
   /** 本次消费该做什么（`offset`/`len` 的三种关系；纯逻辑，JVM 单测覆盖）。 */
@@ -420,7 +589,7 @@ object NotifyStore {
     offset < 0L -> DrainStep.Rotated
     len < offset -> DrainStep.Rotated
     len == offset -> DrainStep.Skip
-    else -> DrainStep.Read(offset, (len - offset).toInt().coerceAtMost(cap))
+    else -> DrainStep.Read(offset, minOf(len - offset, cap.toLong()).toInt())
   }
 
   /**
@@ -456,23 +625,33 @@ object NotifyStore {
 
 
   /** 轮转残段补读（尽力而为）：从旧偏移读到 .1 末尾。 */
-  private fun drainRotated(app: Context, oldOffset: Long) {
+  private fun drainRotated(app: Context, oldOffset: Long, oldSource: String?): Boolean {
     val rotated = File(dir(app), ROTATED_NAME)
-    if (!rotated.exists()) return
+    if (!rotated.exists()) return true
     try {
       RandomAccessFile(rotated, "r").use { raf ->
         val len = raf.length()
-        if (len <= oldOffset) return
-        raf.seek(oldOffset)
-        val buf = ByteArray((len - oldOffset).toInt().coerceAtMost(READ_CAP_BYTES))
-        val read = raf.read(buf)
-        if (read <= 0) return
-        for (line in drainBytes(buf, read).lines) dispatch(app, line)
+        // 进程离线期间可能发生多次轮转，旧偏移绝不能套用到另一份残段。
+        val identity = fileIdentity(raf)
+        var cursor = if (identity != null && oldSource != null && oldSource != identity) 0L else oldOffset
+        if (len <= cursor) return true
+        while (cursor < len) {
+          val batch = readFrames(raf, cursor, len, atEof = true, oversized = { count ->
+            quarantine(app, raf, cursor, count)
+          })
+          if (batch.consumed <= 0) return false
+          for (line in batch.lines) {
+            if (dispatch(app, line) == NotifyCenter.Result.ERROR) return false
+          }
+          cursor += batch.consumed
+        }
         NotifyProbe.log(app, TAG, "rotated remnant drained from " + oldOffset + " (len=" + len + ")")
       }
     } catch (t: Throwable) {
       NotifyProbe.log(app, TAG, "rotated remnant drain failed: " + t.message)
+      return false
     }
+    return true
   }
 
   /** 单行分流：六种 kind + 未知 kind 显式忽略并记日志（不崩、不误投）。 */

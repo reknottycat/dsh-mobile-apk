@@ -65,6 +65,30 @@ internal object FactoryProfilePatch {
   internal val RETIRED_DISABLED_ROW_IDS = setOf("ui-layout")
 
   /**
+   * 已从新快照的装配面退役、但仍可能存在于老用户 profile 的工厂插件。
+   *
+   * 这里只提供历史身份供**急救与诊断**识别；它们不再参与 [merge] 的装机追加。
+   * 工厂安装项的启动迁移由 `EngineManager.repairProfilePatch()` 负责。
+   */
+  internal val RETIRED_FACTORY_ENTRIES = mapOf(
+    "dsh-undo-savepoint" to "dsh-undo-savepoint",
+    "android-manage" to "@dsh-android/dsh-android-manage",
+    "android-vdisplay" to "@dsh-android/dsh-android-vdisplay",
+  )
+  /**
+   * issue #903：退役条目的**可读报告**（进可导出诊断，不是只进开发日志）。
+   *
+   * 文案刻意用「已退役」而不是「删除你的配置」—— 前者解释了为什么，后者会让用户继续手工加回去。
+   * 并附备份文件名，用户可据此回看差异。
+   */
+  internal fun retiredRemovalReport(before: Set<String>, after: Set<String>, backupName: String): String? {
+    val removed = before - after
+    if (removed.isEmpty()) return null
+    return "已退役条目被移除（设计行为，非用户配置损坏）：" + removed.sorted().joinToString(",") +
+      "（备份 " + backupName + "）"
+  }
+
+  /**
    * 旧「单点」写法的两个 id（0.14.2-fx-2 归一迁移，见 [normalizeLegacyAgentDefaultModel]）。
    *
    * 旧写法：`- id: agent-default-model / disabled: true` **加上** `- insert: - id: agent-default-model-mobile`
@@ -83,20 +107,47 @@ internal object FactoryProfilePatch {
   /** 旧写法 insert 的那个包名（用于把块与「用户自装同名 id」区分开）。 */
   internal const val LEGACY_MOBILE_NAME = "@deepseek-ai/dsh-agent-default-model"
 
-  /** 纠正结果：[text] 为纠正后全文，[changes] 为人类可读的改动说明（写日志/诊断）。 */
-  internal class Result(val text: String, val changes: List<String>)
+  /**
+   * 合并与退役清理阶段允许从 live patch 消失的条目 id 政策上界：
+   * 退役工厂插件、退役 disabled 行、以及旧单点写法归一迁走的 [LEGACY_MOBILE_ID]。
+   * 写盘校验时仍与本次实际产出的 [Result.removedIds] 取交集，确保未触发归一的用户同名条目
+   * 或带用户配置的退役条目若意外消失仍会被拒。
+   */
+  internal val ALLOWED_REMOVED_IDS: Set<String> =
+    RETIRED_FACTORY_ENTRIES.keys + RETIRED_DISABLED_ROW_IDS + LEGACY_MOBILE_ID
+
+  /** 纠正结果：[text] 为纠正后全文，[changes] 为人类可读的改动说明（写日志/诊断），[removedIds] 为设计内实际删掉的条目 id。 */
+  internal class Result(
+    val text: String,
+    val changes: List<String>,
+    val removedIds: Set<String> = emptySet(),
+  )
 
   /** 列 0 的列表项起始：`- `、裸 `-`（行尾）都算；tab 缩进**不算**（缩进的 `-` 是子条目）。 */
   private val TOP_ITEM = Regex("""^-(?:\s|$)""")
 
+  /**
+   * 条目 id 的取值形态：**引号包裹**（`'x'` / `"x"`，允许内含空格）或裸 `\S+`。
+   *
+   * 为什么要认引号：YAML 里 `- id: 'shell-termux'` 与 `- id: shell-termux` 是**同一个值**。
+   * 旧实现三处 id 正则都用 `(\S+)` 原样取串 ⇒ 带引号的 id 与工厂件里的裸 id 不相等 ⇒
+   * merge 判它"缺失" ⇒ **每次都把同一个插件再追加一份**（实测：一次 merge 就出现两个
+   * `- insert:` 组各带一份 shell-termux；用户只要手改过 patch 文件加了引号就会撞上，且每次
+   * 升级都多一份）。同一仓库的 `PluginMounts.removeEntry` 早已做引号归一，两侧口径必须一致。
+   */
+  private val ID_VALUE = """('[^']*'|"[^"]*"|\S+)"""
+
+  /** 去掉包裹 id 的引号（`'x'` → `x`）；裸值原样。 */
+  private fun unquoteId(raw: String): String = raw.trim().trim('\'', '"')
+
   /** 顶层条目 id 行。 */
-  private val TOP_ID = Regex("""^- id:\s*(\S+)""")
+  private val TOP_ID = Regex("""^- id:\s*$ID_VALUE""")
 
   /** 顶层 insert 组行。 */
   private val TOP_INSERT = Regex("""^- insert:\s*$""")
 
   /** 组内条目 id 行（至少一个前导空白，故不会命中列 0 的顶层行）。 */
-  private val CHILD_ID = Regex("""^(\s+)- id:\s*(\S+)""")
+  private val CHILD_ID = Regex("""^(\s+)- id:\s*""" + ID_VALUE)
 
   /** 形如 `disabled: true|false` 的键行（含缩进捕获）。 */
   private val ENTRY_DISABLED = Regex("""^(\s*)disabled:\s*(true|false)\s*(#.*)?$""")
@@ -105,7 +156,7 @@ internal object FactoryProfilePatch {
   private val DISABLED_LINE = Regex("""^(\s*)disabled:\s*(true|false)\s*(#.*)?$""", RegexOption.MULTILINE)
 
   /** 块内任意缩进的 `id:` 键行（用于裸 `-` 顶层项；捕获缩进与 id）。 */
-  private val KEY_ID = Regex("""^(\s*)id:\s*(\S+)""")
+  private val KEY_ID = Regex("""^(\s*)id:\s*""" + ID_VALUE)
 
   /** 形如「只剩 id」的行（纯 id 行不是动作）。 */
   private val PURE_ID_LINE = Regex("""^(?:-\s+)?id:\s*\S+$""")
@@ -142,6 +193,57 @@ internal object FactoryProfilePatch {
   /** 单块纠正结果：[text] 为纠正后的块原文，[changes] 为说明，[droppedIds] 为被整条删除的条目 id。 */
   private class ReconcileResult(val text: String, val changes: List<String>, val droppedIds: Set<String>)
 
+  // DSH 0.3 的 ui-responsive 提供上游服务；仅迁移包名确认为 Android 的旧工厂挂载。
+  private const val RESPONSIVE_LEGACY = "ui-responsive"
+  private const val RESPONSIVE_ANDROID = "android-ui-responsive"
+  private const val RESPONSIVE_PACKAGE = "@dsh-android/dsh-client-ui-responsive"
+
+  private fun hasAndroidMount(blocks: List<Block>): Boolean = blocks.any { block ->
+    block.isInsert && block.entries.any {
+      it.id == RESPONSIVE_ANDROID && entryName(block, it) == RESPONSIVE_PACKAGE
+    }
+  }
+
+  /** 写盘白名单只放行已验证的重命名，不授予删除同名上游行的权限。 */
+  internal fun verifiedResponsiveRename(before: String, after: String): Set<String> {
+    if (RESPONSIVE_LEGACY !in before || RESPONSIVE_ANDROID !in after) return emptySet()
+    var found = false
+    for (block in parseBlocks(before)) for (entry in block.entries) {
+      if (entry.id != RESPONSIVE_LEGACY) continue
+      if (entryName(block, entry) != RESPONSIVE_PACKAGE) return emptySet()
+      found = true
+    }
+    return if (found && hasAndroidMount(parseBlocks(after))) setOf(RESPONSIVE_LEGACY) else emptySet()
+  }
+
+  private fun migrateAndroidMount(live: String, factory: List<Block>): Result {
+    if (!hasAndroidMount(factory)) return Result(live, emptyList())
+    val blocks = parseBlocks(live)
+    var mounted = hasAndroidMount(blocks)
+    val text = blocks.joinToString("") { block ->
+      val replacements = mutableMapOf<Int, String>()
+      val drops = mutableSetOf<Int>()
+      for ((index, entry) in block.entries.withIndex()) {
+        if (entry.id != RESPONSIVE_LEGACY || entryName(block, entry) != RESPONSIVE_PACKAGE) continue
+        val fragment = lineRange(block.lines, entry.startLine, entry.endLine)
+        if (block.isInsert && mounted) {
+          // 新旧快照混合时只去掉纯工厂重复项，不静默丢弃额外的用户设置。
+          val extra = fragment.lineSequence().drop(1).map { it.trim() }
+            .any { it.isNotEmpty() && !it.startsWith("#") && !it.startsWith("name:") }
+          check(!extra) { "Android 响应式插件存在两份挂载且旧项带配置，保留原文件" }
+          drops += index
+        } else {
+          replacements[index] = fragment.replaceFirst(RESPONSIVE_LEGACY, RESPONSIVE_ANDROID)
+          if (block.isInsert) mounted = true
+        }
+      }
+      val rewritten = rewriteBlock(block, replacements, drops)
+      if (drops.isEmpty()) rewritten else dropEmptyFactoryInsert(rewritten)
+    }
+    if (text == live) return Result(live, emptyList())
+    return Result(text, listOf("迁移 Android 响应式挂载至 $RESPONSIVE_ANDROID"), verifiedResponsiveRename(live, text))
+  }
+
   /**
    * 合并（等价于旧的 `mergePatchYamlById`，另加工厂语义纠正）：
    * 先纠正，再按**条目**粒度追加 live 缺失的工厂条目。
@@ -156,27 +258,43 @@ internal object FactoryProfilePatch {
       return Result(factoryText, if (factoryText.isBlank()) emptyList() else listOf("live 为空：落工厂件"))
     }
     val changes = ArrayList<String>()
+    val removedIds = LinkedHashSet<String>()
     // ⓪ 归一旧「单点」写法（必须先于 reconcile/append：它是条目 id 层面的重构，
     //    后两步都建立在「条目集已正确」这一前提上）。
     val normalized = normalizeLegacyAgentDefaultModel(liveText)
-    val live = normalized.text
     changes += normalized.changes
+    removedIds += normalized.removedIds
     // 归一的**结构化校验**（Lead 要求：放宽必须是有结构的收窄，不是削弱校验）。
     // 失败即抛：绝不把一个未校验的归一结果交给后续 reconcile/append，更不落盘。
     if (normalized.changes.isNotEmpty()) {
-      val why = verifyNormalization(liveText, live)
+      val why = verifyNormalization(liveText, normalized.text)
       if (why != null) {
         throw IllegalStateException("归一校验失败（拒绝落盘）: " + why)
       }
     }
     val factoryBlocks = parseBlocks(factoryText)
+    val responsive = migrateAndroidMount(normalized.text, factoryBlocks)
+    val phone = migrateManagedPhone(responsive.text, factoryBlocks)
+    val live = phone.text
+    changes += phone.changes
+    changes += responsive.changes
+    removedIds += responsive.removedIds
     val factoryDisabled = LinkedHashMap<String, Boolean>()
     val factoryEntryIds = LinkedHashSet<String>()
     for (block in factoryBlocks) {
       for (entry in block.entries) {
         factoryEntryIds += entry.id
         val want = disabledOfEntry(block, entry)
-        if (want != null && block.entries.size == 1) factoryDisabled[entry.id] = want
+        // issue #1623：只看**该条目自身**的 disabled 语义，不再要求「块里只有一个条目」。
+        //
+        // 旧条件是 `want != null && block.entries.size == 1`：任何 `- insert:` 组只要有两个及以上
+        // 子条目，组内声明的 disabled 就被**静默丢弃**（既不纠正 live，也不进 factoryDisabled）。
+        // 当时加块级限制是为了兜住 P-2 的「误归属」——而那个问题已由 disabledOfEntry 的条目级
+        // 缩进判据（entry.indent + 2，配置块内更深的同名键不算）解决，块级限制只剩副作用。
+        //
+        // 今天不触发的理由只是「当前工厂件的 disabled 全在顶层单条目块上」；双条目组
+        // （shell-termux + host-web-compat）只要加一行 disabled 就掉进这个洞，且零日志。
+        if (want != null) factoryDisabled[entry.id] = want
       }
     }
 
@@ -191,6 +309,7 @@ internal object FactoryProfilePatch {
       val r = reconcileBlock(block, factoryDisabled, factoryEntryIds, retired)
       resolved += r.text
       changes += r.changes
+      removedIds += r.droppedIds
       for (entry in block.entries) if (entry.id !in r.droppedIds) present += entry.id
     }
 
@@ -241,7 +360,7 @@ internal object FactoryProfilePatch {
       val separator = if (out.endsWith("\n") || out.isEmpty()) "" else "\n"
       out += separator + tail
     }
-    return Result(out, changes)
+    return Result(out, changes, removedIds)
   }
 
   /**
@@ -251,8 +370,10 @@ internal object FactoryProfilePatch {
    * 「retired 行」两种情形。旧写法里
    *   ① `agent-default-model` 的 `disabled: true` —— 新工厂件**不再有** disabled（改成 config 覆盖）
    *      ⇒ `factoryDisabled` 不含它 ⇒ 不纠正；
-   *   ② `agent-default-model-mobile` —— 新工厂件里**不存在**该 id ⇒ 属 live 独有条目 ⇒ 按设计保留。
-   * 于是**已升级设备**（正是报障用户）永远停在旧形态，单点依旧存在。
+   *   ② `agent-default-model-mobile` —— 新工厂件里**不存在**该 id，在引入本归一前会被当成 live
+   *      独有条目保留；本函数会把它的 `config:` 搬到上游 id 上并删除 `-mobile` 子条目，同时在
+   *      [Result.removedIds] 中记录 [LEGACY_MOBILE_ID]，供写盘前的退役校验放行这次计划内删除。
+   * 于是**已升级设备**（正是报障用户）在无归一前永远停在旧形态，单点依旧存在。
    * 干净安装不受影响（live 为空 ⇒ 直接落工厂件）。
    *
    * **触发条件（刻意收窄 —— 宁可少迁，不可错迁）**：同时满足
@@ -334,7 +455,7 @@ internal object FactoryProfilePatch {
         else -> sb.append(block.text)
       }
     }
-    return Result(sb.toString(), changes)
+    return Result(sb.toString(), changes, setOf(LEGACY_MOBILE_ID))
   }
 
   /**
@@ -402,6 +523,7 @@ internal object FactoryProfilePatch {
   ): Result {
     if (liveText.isBlank() || retired.isEmpty()) return Result(liveText, emptyList())
     val changes = ArrayList<String>()
+    val removedIds = LinkedHashSet<String>()
     val sb = StringBuilder(liveText.length)
     for (block in parseBlocks(liveText)) {
       var out: String? = null
@@ -415,7 +537,12 @@ internal object FactoryProfilePatch {
           val cleaned = removeDisabledTrue(fragment, entry.indent.length + 2)
           if (cleaned == fragment) continue
           val stripped = dropIfActionless(cleaned)
-          if (stripped != null) replacements[index] = stripped else drops += index
+          if (stripped != null) {
+            replacements[index] = stripped
+          } else {
+            drops += index
+            removedIds += entry.id
+          }
         }
         if (replacements.isNotEmpty() || drops.isNotEmpty()) {
           changes += "移除退役行的 disabled 残留: " + hits.joinToString(",") { it.id }
@@ -424,7 +551,77 @@ internal object FactoryProfilePatch {
       }
       sb.append(out ?: block.text)
     }
-    return Result(sb.toString(), changes)
+    return Result(sb.toString(), changes, removedIds)
+  }
+
+  /**
+   * 历史迁移：清退役 disabled 行，并可摘除显式列出的退役工厂插件条目。
+   *
+   * 工厂插件摘除必须逐条验证：精确 id/name、无 `config:`。用户自装同名条目、带配置
+   * 的条目以及注释都保留原样。备份由调用方在写盘前创建。
+   *
+   * 默认参数刻意留空：普通启动自愈只应清 disabled 行；工厂插件退役需要装配入口显式传入集合。
+   */
+  internal fun repairRetiredEntries(
+    liveText: String,
+    retired: Set<String> = RETIRED_DISABLED_ROW_IDS,
+    retiredFactories: Map<String, String> = emptyMap(),
+  ): Result {
+    if (liveText.isBlank() || (retired.isEmpty() && retiredFactories.isEmpty())) return Result(liveText, emptyList())
+    val changes = ArrayList<String>()
+    val removedIds = LinkedHashSet<String>()
+    val sb = StringBuilder(liveText.length)
+    for (block in parseBlocks(liveText)) {
+      var text = block.text
+      var out: String? = null
+      var removedFactory = false
+      val hits = block.entries.filter { it.id in retired }
+      val factoryIndexes = block.entries.indices.filter { index ->
+        val entry = block.entries[index]
+        val expectedName = retiredFactories[entry.id] ?: return@filter false
+        expectedName == entryName(block, entry)
+      }.toSet()
+      if (hits.isNotEmpty() || factoryIndexes.isNotEmpty()) {
+        val replacements = HashMap<Int, String>()
+        val drops = HashSet<Int>()
+        for ((index, entry) in block.entries.withIndex()) {
+          val fragment = lineRange(block.lines, entry.startLine, entry.endLine)
+          if (index in factoryIndexes && !hasEntryConfig(fragment)) {
+            drops += index
+            removedIds += entry.id
+            removedFactory = true
+            continue
+          }
+          if (entry.id in retired) {
+            val cleaned = removeDisabledTrue(fragment, entry.indent.length + 2)
+            if (cleaned != fragment) {
+              val stripped = dropIfActionless(cleaned)
+              if (stripped != null) {
+                replacements[index] = stripped
+              } else {
+                drops += index
+                removedIds += entry.id
+              }
+            }
+          }
+        }
+        if (replacements.isNotEmpty() || drops.isNotEmpty()) {
+          if (hits.isNotEmpty()) changes += "移除退役行的 disabled 残留: " + hits.joinToString(",") { it.id }
+          for (index in factoryIndexes - drops) {
+            changes += "保留带用户配置的退役工厂条目: " + block.entries[index].id
+          }
+          if (drops.isNotEmpty()) {
+            changes += "移除退役工厂插件条目: " + drops.map { block.entries[it].id }.joinToString(",")
+          }
+          out = rewriteBlock(block, replacements, drops)
+        }
+      }
+      text = out ?: text
+      val tidied = if (removedFactory) dropEmptyFactoryInsert(text) else text
+      if (tidied != text) changes += "清理空 insert 组"
+      sb.append(tidied)
+    }
+    return Result(sb.toString(), changes, removedIds)
   }
 
   // ── 块级工具（对外沿用） ────────────────────────────────────────────────────
@@ -518,11 +715,11 @@ internal object FactoryProfilePatch {
         childIndent = layer[0].second.groupValues[1]
         for ((position, pair) in layer.withIndex()) {
           val end = if (position + 1 < layer.size) layer[position + 1].first else lines.size
-          entries += Entry(pair.second.groupValues[2], childIndent, pair.first, end)
+          entries += Entry(unquoteId(pair.second.groupValues[2]), childIndent, pair.first, end)
         }
       }
     } else {
-      TOP_ID.find(lines[head])?.let { entries += Entry(it.groupValues[1], "", head, lines.size) }
+      TOP_ID.find(lines[head])?.let { entries += Entry(unquoteId(it.groupValues[1]), "", head, lines.size) }
       if (entries.isEmpty() && lines[head].trimEnd('\r').trim() == "-") {
         // 裸 `-` 顶层项（键在同一项的后续缩进行上）：取块内最浅缩进的 `id:` 行。
         var keyIndent: String? = null
@@ -533,7 +730,7 @@ internal object FactoryProfilePatch {
           if (width == 0) continue
           if (keyIndent == null || width < keyIndent.length) {
             keyIndent = m.groupValues[1]
-            keyId = m.groupValues[2]
+            keyId = unquoteId(m.groupValues[2])
           }
         }
         if (keyIndent != null && keyId != null) entries += Entry(keyId, "", head, lines.size)
@@ -684,6 +881,126 @@ internal object FactoryProfilePatch {
     return if (hasAction) block else null
   }
 
+  private const val PHONE_PACKAGE = "@dsh-android/dsh-android-phone-control"
+  private val phoneOptions = listOf("  config:", "    androidCuaProfile: managed-rc2", "    screenId: virtual-1")
+
+  private fun uniquePhone(blocks: List<Block>): Pair<Block, Entry>? {
+    val id = "android-phone-control"
+    val pkg = PHONE_PACKAGE
+    // A same-id fork, duplicate mount or a second alias for our package is not a factory row.
+    val candidates = blocks.flatMap { b -> b.entries.filter { it.id == id || entryName(b, it) == pkg }.map { b to it } }
+    return candidates.singleOrNull()?.takeIf { (b, e) -> b.isInsert && e.id == id && entryName(b, e) == pkg }
+  }
+
+  private fun phoneShape(b: Block, e: Entry): List<Pair<Int, String>> {
+    val row = ArrayList<Pair<Int, String>>()
+    for (i in e.startLine + 1 until e.endLine) {
+      val raw = b.lines[i].trimEnd().substringBefore(" #").trimEnd()
+      if (raw.isBlank() || raw.trimStart().startsWith("#")) continue
+      if (!raw.startsWith(e.indent)) return emptyList()
+      row += i to raw.removePrefix(e.indent)
+    }
+    return row
+  }
+
+  private fun isPhoneName(s: String): Boolean =
+    s == "  name: '$PHONE_PACKAGE'" || s == "  name: \"$PHONE_PACKAGE\""
+
+  fun hasManagedPhoneMount(text: String): Boolean = hasManagedPhoneMount(parseBlocks(text))
+
+  private fun hasManagedPhoneMount(factory: List<Block>): Boolean {
+    if (factory.none { "androidCuaProfile: managed-rc2" in it.text }) return false
+    val (fb, fe) = uniquePhone(factory) ?: return false
+    val wanted = phoneShape(fb, fe).map { it.second }
+    if (wanted.size != 4 || !isPhoneName(wanted[0]) || wanted.drop(1) != phoneOptions) return false
+    for (desktop in listOf("ui-cua", "cua-runtime")) {
+      val match = factory.flatMap { b -> b.entries.filter { it.id == desktop }.map { b to it } }.singleOrNull() ?: return false
+      if (match.first.isInsert || disabledOfEntry(match.first, match.second) != true) return false
+    }
+    return true
+  }
+
+  /**
+   * Only a production factory profile can upgrade a previously shipped phone mount.
+   * Absence of a selector in the legacy or comparison APK is never an opt-in.
+   * The native master, connector grants and screen scope are not YAML migration data.
+   */
+  private fun migrateManagedPhone(live: String, factory: List<Block>): Result {
+    val unchanged = Result(live, emptyList())
+    if (!hasManagedPhoneMount(factory)) return unchanged
+    val options = phoneOptions
+    val blocks = parseBlocks(live)
+    val (block, entry) = uniquePhone(blocks) ?: return unchanged
+    val row = phoneShape(block, entry)
+    val enabledKeys = row.filter { it.second == "  disabled: true" || it.second == "  disabled: false" }
+    if (enabledKeys.size > 1) return unchanged
+    if (enabledKeys.isNotEmpty()) {
+      val flagAt = row.indexOf(enabledKeys.single())
+      val configAt = row.indexOfFirst { it.second == "  config:" }
+      if (configAt >= 0 && flagAt > configAt && flagAt != row.lastIndex) return unchanged
+    }
+    val content = row.filterNot { it in enabledKeys }
+    if (content.isEmpty() || !isPhoneName(content[0].second)) return unchanged
+    val lines = block.lines.toMutableList()
+    val nameLine = content[0].first
+    val previous = options.map { it.replace("managed-rc2", "virtual-rc2") }
+    when (content.drop(1).map { it.second }) {
+      emptyList<String>() -> {
+        val name = lines[nameLine]
+        val nl = if (name.endsWith("\r\n") || (!name.endsWith("\n") && live.contains("\r\n"))) "\r\n" else "\n"
+        val insertion = options.joinToString(nl) { entry.indent + it }
+        lines[nameLine] = if (name.endsWith("\n")) name + insertion + nl else name + nl + insertion
+      }
+      previous -> {
+        val selectorLine = content[2].first
+        lines[selectorLine] = lines[selectorLine].replaceFirst("virtual-rc2", "managed-rc2")
+      }
+      else -> return unchanged // customized scope/options, malformed row or already migrated
+    }
+    return Result(blocks.joinToString("") { if (it === block) lines.joinToString("") else it.text },
+      listOf("升级工厂手机操控挂载至 managed-rc2（未修改授权）"))
+  }
+
+  /** 条目自身是否带 `config:`（任意缩进；用于拒绝误删用户配置过的工厂条目）。 */
+  private fun hasEntryConfig(fragment: String): Boolean =
+    fragment.split("\n").any { CONFIG_KEY.matches(it.trimEnd('\r')) }
+
+  /** 取条目声明的包名（`name:` 的条目层级键，配置块内的显示名不算）。 */
+  private fun entryName(block: Block, entry: Entry): String? {
+    val fragment = lineRange(block.lines, entry.startLine, entry.endLine)
+    for (line in fragment.split("\n")) {
+      val m = NAME_KEY.find(line.trimEnd('\r')) ?: continue
+      if (m.groupValues[1].length == entry.indent.length + 2) {
+        return m.groupValues[2].trim().trim('\'', '"')
+      }
+    }
+    return null
+  }
+
+  /** 清理只包含空白的 insert 组；非空组与块外注释原样保留。 */
+  private fun dropEmptyFactoryInsert(text: String): String {
+    val lines = splitLines(text).toMutableList()
+    var index = 0
+    while (index < lines.size) {
+      val line = lines[index].trimEnd('\r')
+      if (line.trim() != "- insert:") { index += 1; continue }
+      val wrapperIndent = leadingSpaces(line).length
+      var end = index + 1
+      var hasChild = false
+      while (end < lines.size) {
+        val candidate = lines[end].trimEnd('\r')
+        if (candidate.isBlank()) { end += 1; continue }
+        if (leadingSpaces(candidate).length <= wrapperIndent) break
+        hasChild = true
+        break
+      }
+      if (hasChild) { index += 1; continue }
+      lines.subList(index, end).clear()
+      if (index > 0 && lines[index - 1].isBlank()) lines.removeAt(index - 1)
+    }
+    return lines.joinToString("")
+  }
+
   /**
    * 把条目片段按**锚点 id**插进 live 的 insert 组（锚点 = 其后应出现该新条目的已在场兄弟）；
    * 锚点为 null 时追加到组尾。锚点找不到（已被删/拼写不同）时退化为组尾，不丢内容。
@@ -818,6 +1135,9 @@ internal object FactoryProfilePatch {
 
   /** `config:` 键行（任意缩进）。 */
   private val CONFIG_KEY = Regex("""^\s*config:\s*$""")
+
+  /** 条目层级的 `name:` 键行，捕获缩进与包名。 */
+  private val NAME_KEY = Regex("""^(\s*)name:\s*(\S+)""")
 
   /** 把工厂子条目片段从 [fromIndent] 重新缩进到 [toIndent]（仅前导缩进，内容原样）。 */
   private fun reindent(fragment: String, fromIndent: String, toIndent: String): String {
