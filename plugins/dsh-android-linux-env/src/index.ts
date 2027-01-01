@@ -1,3 +1,5 @@
+import { models } from './model-download.js'
+import { localModel } from './local-model.js'
 /**
  * dsh-android-linux-env — 工具链与环境设置面板（PRD F1.3/F1.0/F1.5，M3.2）
  *
@@ -471,6 +473,33 @@ export function apply(ctx: Context, _config: Record<string, unknown> = {}) {
     const authOptions = () => ({
       token: shellControlToken, connection: readConnection(),
     })
+    const files = process.env.DSH_FILES_DIR
+    if (files && process.env.DSH_ANDROID_INFERENCE_KEY) {
+      const local = localModel(files, process.env.DSH_ANDROID_INFERENCE_KEY)
+      ctx.effect(() => () => local.stop())
+      ctx.effect(() => onEngineShutdown(async () => local.stop()))
+      for (const op of ['status', 'stop', ...models.flatMap(m => ['download/', 'start/', 'remove/'].map(prefix => prefix + m.id))]) {
+        ctx.effect(() => wsvc.register({
+          kind: 'exact', path: '/api/android/model/' + op,
+          handler: async (req: MobileRouteRequest, res: MobileRouteResponse) => {
+            const rejection = authorizeMobileRoute(req, authOptions())
+            if (rejection) return sendMobileRouteRejection(res, rejection)
+            const headers = { 'content-type': 'application/json', 'cache-control': 'no-store' }
+            if (req.method !== (op === 'status' ? 'GET' : 'POST') || req.headers?.['x-dsh-local'] !== '1') {
+              res.writeHead(405, headers)
+              res.end('{}')
+              return
+            }
+            try {
+              const [action, id] = op.split('/')
+              const body = local.act(action, id)
+              res.writeHead(200, headers)
+              res.end(JSON.stringify(body))
+            } catch { res.writeHead(409, headers); res.end('{}') }
+          },
+        }))
+      }
+    }
     registerLinuxEnvironmentRoutes({
       webServer: wsvc,
       effect: register => ctx.effect(register),

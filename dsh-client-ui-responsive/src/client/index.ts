@@ -1,3 +1,4 @@
+import { LocalModelSection } from "./LocalModelSection.tsx"
 import { affectsShell } from './shell-mutations.ts'
 /**
  * Android mobile adaptation layer over the upstream frame.
@@ -505,6 +506,11 @@ export function apply(ctx: ClientContext): void {
   // 「设置 → 通用」底部那行版本改成「关于」入口，点开看壳与引擎两个版本。
   ctx.effect(() => injectStyle('about-entry', ABOUT_ENTRY_CSS), 'ui-responsive: about entry styles')
   ctx.effect(() => installAboutEntry(), 'ui-responsive: about entry')
+
+  ctx.slots.inject("settings.section", () => ctx.slots.register({
+    name: "settings.section", id: "android-local-model", order: 65,
+    label: () => tr("本地模型", "On-device models"),
+  }, LocalModelSection))
 
   // 「关于」分区：入口在那行版本的位置（about-entry 点击时切到本分区）。
   ctx.slots.inject('settings.section', () => ctx.slots.register({

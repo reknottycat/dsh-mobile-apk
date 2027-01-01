@@ -19,7 +19,9 @@ const ZERO = /^0+$/
 
 function git(args, cwd) {
   const result = spawnSync('git', args, {
-    cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024,
+    // Importing the Android upstream and its verified fixtures adds a 78 MB diff.
+    // Keep the entire diff and fail closed on overflow.
+    cwd, encoding: 'utf8', maxBuffer: 128 * 1024 * 1024,
     // Object-only inspection needs no host aliases/includes or global config permissions.
     env: { ...process.env, GIT_NO_REPLACE_OBJECTS: '1', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_COUNT: '0', GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null' },
   })
