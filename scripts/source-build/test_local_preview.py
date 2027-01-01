@@ -139,7 +139,7 @@ class LauncherTest(unittest.TestCase):
             out.mkdir(parents=True)
 
             def run(options, extra=None, race=""):
-                stub = "node() { echo 0.4.0-rc.1; }\n" + preflight
+                stub = "node() { echo 0.4.0-rc.2; }\n" + preflight
                 stub += 'run="$work/fixture"\n[[ -z "$suffix" && "${targets[*]}" == "x86_64 arm64" ]]\n'
                 return subprocess.run(["bash", "-c", stub + race + finish, repo / "scripts/source-build/launcher.sh",
                                        "--work-dir", work, *options], env={"PATH": os.environ["PATH"], **(extra or {})},

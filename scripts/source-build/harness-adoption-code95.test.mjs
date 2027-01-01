@@ -15,7 +15,7 @@ const json = file => JSON.parse(read(file))
 // only HEAD and differ in these two engine fields.
 function originalPlan() {
   const reconstructed = read('scripts/plugin-test-samples.json').toString()
-    .replace(NEXT, OLD).replace('"baseline": "0.4.0-rc.1"', '"baseline": "0.3.0-rc.2"')
+    .replace(json("scripts/contract.json").upstream.commit, OLD).replace('"baseline": "0.4.0-rc.2"', '"baseline": "0.3.0-rc.2"')
   if (hash(reconstructed) === PLAN) return Buffer.from(reconstructed)
   return execFileSync('git', ['show', BASE + ':scripts/plugin-test-samples.json'], { cwd: root })
 }

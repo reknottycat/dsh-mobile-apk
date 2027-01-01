@@ -7,7 +7,7 @@ import { parseArgs } from 'node:util'
 const read = file => readFileSync(file, 'utf8')
 const json = file => JSON.parse(read(file))
 export const version = json(join(import.meta.dirname, 'package.json')).peerDependencies['@deepseek-ai/dsh-cua']
-export const commit = 'a27af8b2726eccfcbdbffc1c79b5100248bb81bc'
+export const commit = '29eacede0b60be1d4943f53ab40854d55a207ffd'
 
 export function stage(out, screenId, traceTimings = false, managed = false) {
   assert(typeof traceTimings === 'boolean', 'Android CUA: invalid timing flag')
@@ -72,7 +72,7 @@ export function stage(out, screenId, traceTimings = false, managed = false) {
 export const managedCaptureAnchor = 'const toolStep = ToolStep.capture(this.loopCtx.tools, this);'
 export const managedCaptureRefresh = 'const androidCuaReady = await this.loopCtx.get("androidCuaBeforeToolCapture")?.refresh();'
 const managedCaptureFiltered = 'const toolStep = ToolStep.capture(androidCuaReady === false ? { getAll: agent => this.loopCtx.tools.getAll(agent).filter(tool => tool.name !== "cua") } : this.loopCtx.tools, this);'
-const managedCaptureMarker = '// dsh-mobile managed CUA before tool capture (0.4.0-rc.1)'
+const managedCaptureMarker = '// dsh-mobile managed CUA before tool capture (0.4.0-rc.2)'
 const managedCaptureBlock = [managedCaptureMarker, managedCaptureRefresh, 'signal.throwIfAborted();', managedCaptureFiltered].join('\n\t\t')
 
 export function patchManagedAgentLoopSource(code) {

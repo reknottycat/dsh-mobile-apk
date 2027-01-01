@@ -135,7 +135,7 @@ const versionStart = source.indexOf('function engineVersionIssues(')
 const versionEnd = source.indexOf('const fails = engineVersionIssues(', versionStart)
 assert.ok(versionStart > 0 && versionEnd > versionStart)
 const versionIssues = runInNewContext(source.slice(versionStart, versionEnd) + '\nengineVersionIssues')
-const target = { engineVersion: '0.4.0-rc.1', keepUnpublished: ['@deepseek-ai/node-addon-landlock-run (0.1.1)'] }
+const target = { engineVersion: '0.4.0-rc.2', keepUnpublished: ['@deepseek-ai/node-addon-landlock-run (0.1.1)'] }
 
 test('all installed DSH copies match the prerelease, including transitive copies and aliases', () => {
   const tools = '@deepseek-ai/dsh-tools'

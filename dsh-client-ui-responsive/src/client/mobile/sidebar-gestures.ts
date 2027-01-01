@@ -816,7 +816,7 @@ export class MobileSidebarGestures {
   private flingVelocity(start: StartPoint, endTimestamp: number): number {
     if (start.samples.length < 2) return 0
     const last = start.samples[start.samples.length - 1]!
-    const previous = start.samples[0]!
+    const previous = start.samples[start.samples.length - 2]!
     if (!(endTimestamp - last.t <= FLING_MAX_GAP_MS)) return 0
     const elapsed = last.t - previous.t
     if (!(elapsed > 0)) return 0

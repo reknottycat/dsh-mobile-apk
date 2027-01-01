@@ -125,7 +125,7 @@ it('reuses panel geometry across moves and updates a remounted dock', async () =
   document.body.innerHTML = '<section data-sidebar-right-panel="fullscreen"><div data-dockkit-empty></div></section>'
   const panel = document.body.firstElementChild!
   const rect = vi.spyOn(panel, 'getBoundingClientRect').mockReturnValue({ width: 400 } as DOMRect)
-  const queries = vi.spyOn(document, 'querySelectorAll')
+  const queries = vi.spyOn(panel, 'querySelectorAll')
   const preview = new SidebarDragPreview()
   try {
     for (let i = 0; i <= 75; i++) preview.previewRight(i / 100)
@@ -133,6 +133,9 @@ it('reuses panel geometry across moves and updates a remounted dock', async () =
     expect(queries).toHaveBeenCalledTimes(1)
     panel.innerHTML = '<div data-dockkit-host="dock"></div>'
     await Promise.resolve()
+    await new Promise<void>(done => requestAnimationFrame(() => done()))
+    expect(queries).toHaveBeenCalledTimes(2)
+    expect(rect).toHaveBeenCalledTimes(1)
     expect((panel.firstElementChild as HTMLElement).style.transform).toBe('translateX(100px)')
   } finally {
     preview.endPreview()

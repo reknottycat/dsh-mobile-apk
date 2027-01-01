@@ -190,7 +190,7 @@ test('防假绿：模拟、缺量、空滚、假预加载、输入丢失、换�
 })
 
 test('可选实包自测：原版引擎在独立空目录生成、持久化和回读两种规模', {
-  skip: !process.env.LC040_TEST_ENGINE && '指定 LC040_TEST_ENGINE 为本地 0.4.0-rc.1 包目录后运行',
+  skip: !process.env.LC040_TEST_ENGINE && '指定 LC040_TEST_ENGINE 为本地 0.4.0-rc.2 包目录后运行',
 }, async t => {
   const cwd = temporary(t)
   for (const rounds of [1000, 5000]) {

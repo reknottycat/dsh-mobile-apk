@@ -31,7 +31,7 @@ const UPSTREAM = join(REPO, 'scripts', 'patches', 'tests', 'fixtures',
 
 // 当前合同的原始产物必须在场，不能靠跳过整个表单回归放行。
 const upstream = readFileSync(UPSTREAM, 'utf8')
-if (BASELINE !== '0.4.0-rc.1') throw new Error('Unexpected settings-models fixture ' + BASELINE)
+if (BASELINE !== '0.4.0-rc.2') throw new Error('Unexpected settings-models fixture ' + BASELINE)
 
 vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
 afterAll(() => vi.unstubAllGlobals())

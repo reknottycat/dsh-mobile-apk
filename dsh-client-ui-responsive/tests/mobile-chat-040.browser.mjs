@@ -20,7 +20,7 @@ const { buildSync, transformSync } = requirePkg('esbuild')
 const sources = fileURLToPath(new URL('../src/client/', import.meta.url))
 function rcPackage(name) {
   const pkg = path.resolve(fixtureRoot, 'node_modules', '@deepseek-ai', 'dsh-client-ui-' + name)
-  assert.equal(requirePkg(path.join(pkg, 'package.json')).version, '0.4.0-rc.1', name)
+  assert.equal(requirePkg(path.join(pkg, 'package.json')).version, '0.4.0-rc.2', name)
   return pkg
 }
 // Read only the generated CSS literals. Asset URLs are immaterial to layout.

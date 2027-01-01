@@ -10,7 +10,7 @@
 // 而现场两个入口同时激活 —— 那道 !!js 判据没兜住。本仓当时的兜底是在 profile 层用**字面量**
 // `disabled: true` 定向关掉 pwsh 入口（profile 层在所有 bundle 层之后应用，不依赖任何求值）。
 //
-// 0.4.0-rc.1 的终端入口在以下两份清单中：
+// 0.4.0-rc.2 的终端入口在以下两份清单中：
 //   · experimental-terminal-bundle 里 bash / pwsh 两个入口**都删了**，该组只剩
 //     optional-terminal-registry(dsh-terminal) / optional-terminal-panel(dsh-terminal-panel) /
 //     optional-tool-terminal(dsh-tool-terminal)，共 518 字节；
@@ -109,7 +109,7 @@ const rows = (text, label) => parseCordisRows(text, label)
 
 // 通用测试可离线运行。构建检出存在时还要复核两份完整来源和实际入口。
 test('#1344 终端夹具与锁定版本的上游清单一致', () => {
-  assert.equal(upstream.rootVersion, '0.4.0-rc.1')
+  assert.equal(upstream.rootVersion, '0.4.0-rc.2')
   if (!existsSync(tree)) return
   const read = path => readFileSync(new URL('packages/' + path, tree), 'utf8').replaceAll('\r\n', '\n')
   assert.equal(read('experimental/terminal-bundle/cordis.patch.yml'), UPSTREAM_TERMINAL_BUNDLE)

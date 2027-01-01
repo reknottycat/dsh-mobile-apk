@@ -25,10 +25,10 @@ afterEach(() => { vi.unstubAllGlobals() })
 
 describe('Android workspace directory picker', () => {
   it.each([
-    ['0.4.0-rc.1', [native, auto], true],
-    ['0.4.0-rc.1', [auto], true],
-    ['0.4.0-rc.1', [], true],
-    ['0.4.0-rc.1', [native], false],
+    ['0.4.0-rc.2', [native, auto], true],
+    ['0.4.0-rc.2', [auto], true],
+    ['0.4.0-rc.2', [], true],
+    ['0.4.0-rc.2', [native], false],
     ['0.3.0-rc.2', [native], true],
     ['0.4.0', [native], true],
     ['', [native], true],
@@ -41,7 +41,7 @@ describe('Android workspace directory picker', () => {
   })
 
   it('forwards all four workspace owners only while the native picker has access', async () => {
-    const pickDirectory = host('0.4.0-rc.1')
+    const pickDirectory = host('0.4.0-rc.2')
     const ctx = new Context()
     type Outlet = (props: DirectoryFlowOwnerProps & { renderFactorySlot: ReturnType<typeof vi.fn> }) => unknown
     const declarations = new Map<DirectoryFlowSlotName, () => void>()

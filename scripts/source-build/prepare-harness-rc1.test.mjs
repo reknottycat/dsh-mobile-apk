@@ -15,10 +15,10 @@ test('candidate does not modify the production policy or marketplace source', ()
   const before = contract()
   const c = candidateContract(before)
   assert.deepEqual(before, contract())
-  assert.equal(c.baseline, '0.4.0-rc.1')
-  assert.equal(c.upstream.commit, 'a27af8b2726eccfcbdbffc1c79b5100248bb81bc')
-  assert.equal(c.upstream.tag, 'dsh-v0.4.0-rc.1')
-  assert.equal(c.upstreamRepo, '.deploy-tmp/harness-040rc1')
+  assert.equal(c.baseline, '0.4.0-rc.2')
+  assert.equal(c.upstream.commit, '29eacede0b60be1d4943f53ab40854d55a207ffd')
+  assert.equal(c.upstream.tag, 'dsh-v0.4.0-rc.2')
+  assert.equal(c.upstreamRepo, '.deploy-tmp/harness-040rc2')
   assert.deepEqual(candidates, [current])
   assert.deepEqual(candidateLock(c.baseline), lock)
   assert.deepEqual(c, before)
@@ -113,7 +113,7 @@ test('archived records are readable but never eligible in any build channel', ()
     assert.throws(() => candidateLock(archived.version), /unsupported candidate/)
     assert.throws(() => candidateRepo(archived.version), /unsupported candidate/)
   }
-  for (const invalid of ['latest', '', undefined, '0.4.0', '0.4.0-rc.2', '0.3.0-rc.3']) {
+  for (const invalid of ['latest', '', undefined, '0.4.0', '0.4.0-rc.1', '0.3.0-rc.3']) {
     assert.throws(() => candidateLock(invalid), /unsupported candidate/)
   }
 })

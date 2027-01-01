@@ -1263,7 +1263,7 @@ const PROFILE_SHARED_LINKS = [
   'undici',
 ]
 const ANDROID_CUA_PROFILE = /^ *androidCuaProfile: (?:virtual|managed)-rc2$/m.test(readFileSync(cordisTpl, 'utf8'))
-const ANDROID_CUA_VERSION = '0.4.0-rc.1'
+const ANDROID_CUA_VERSION = '0.4.0-rc.2'
 const ANDROID_CUA_PEERS = ['@deepseek-ai/dsh-cua', '@deepseek-ai/dsh-computer-use']
 if (ANDROID_CUA_PROFILE) {
   const contract = JSON.parse(readFileSync(join(ROOT, 'scripts/contract.json'), 'utf8'))

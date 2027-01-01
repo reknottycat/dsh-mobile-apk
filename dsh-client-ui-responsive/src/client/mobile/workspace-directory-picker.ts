@@ -40,7 +40,7 @@ function* workspaceOutlets(ctx: Context): Generator<() => void> {
  * and withdraw all four when directory access is revoked.
  */
 export function registerWorkspaceDirectoryPicker(ctx: Context): void {
-  if (typeof window.androidBridge?.pickDirectory !== 'function' || getEngineVersion() !== '0.4.0-rc.1') return
+  if (typeof window.androidBridge?.pickDirectory !== 'function' || getEngineVersion() !== '0.4.0-rc.2') return
   const entries = getHostBootGraph()?.entries
   if (!Array.isArray(entries)
     || !entries.some(entry => entry.id === '@deepseek-ai/dsh-client-ui-directory-picker-native')

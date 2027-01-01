@@ -23,17 +23,17 @@ PEERS = {PROFILES + "node_modules/@deepseek-ai/dsh-" + p: ENGINE + "node_modules
 
 # Independent reference bytes for the ordinary checkout (no lib/, npm or
 # temporary stage). Reproduce with cua-rc2/stage.mjs --managed --screen virtual-1
-# then the plugin's locked tsc 5.9.3. The loop is the locked 0.4.0-rc.1 npm
+# then the plugin's locked tsc 5.9.3. The loop is the locked 0.4.0-rc.2 npm
 # lib/index.js after patchManagedAgentLoopSource. Pin the entire preStep body,
 # not just the occurrence of the marker or names of the hooks.
 COMPILED = {
     ENTRY: "f618380270af99b54aec3c058abcf4ea281a0f2b879ed20293513f75f6272eab",
-    "lib/android-cua.mjs": "5897098dead0303782691c980b35aec1dd101943417b43c645fa8901cb5bfea5",
-    "lib/virtual.mjs": "47e1139dff78fe3c667411781cbb5a9642a16679df290fa6baaf1fe9d8f601c6",
+    "lib/android-cua.mjs": "7f920f65a0a2ce784d4e3561c3627a92cfdc3002ee24fa3d14904e08c2079b3c",
+    "lib/virtual.mjs": "dd11e1b9308d83fe6c594f4b0007c0a3f010de1a9eb6d4692793b9312617b018",
     "lib/native-bridge.js": "81317c92a3f258da72bccbabf0b21d391151188e2504260adec6704fbb7163c0",
     "lib/native-client.js": "82b35adb72669d051466c3349176bf109099b1ee62a8fd8c878a476f9df11c4f",
 }
-LOOP_SHA256 = "4f08ba793a624e64cd292cb6f3dedb75e74188d813e03c5bb94d1e099c9cf5b6"
+LOOP_SHA256 = "8c55b7f201cfd85449e6c8bb3160fe0b8c0bc0280386f6ec81c6ad09d0c4fbf2"
 
 PHONE = "    - id: android-phone-control\n      name: '@dsh-android/dsh-android-phone-control'\n"
 CONFIG = "      config:\n        androidCuaProfile: managed-rc2\n        screenId: virtual-1\n\n"
@@ -68,7 +68,7 @@ class ManagedSnapshot:
     """Observe only managed entries while the existing Node/Harness scan streams the tar."""
 
     def __init__(self, version):
-        if version != CURRENT_VERSION or version != "0.4.0-rc.1":
+        if version != CURRENT_VERSION or version != "0.4.0-rc.2":
             raise ValueError("managed Code 95 needs the current Harness pin")
         if set(VERIFY["MANAGED_RUNTIME"]) != set(COMPILED) | {"package.json"}:
             raise ValueError("managed runtime pin set changed")

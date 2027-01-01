@@ -511,7 +511,7 @@
       "target": "usr/lib/node_modules/@deepseek-ai/dsh/node_modules/@earendil-works/pi-ai/dist/api/openai-completions.js",
       "scope": "engine",
       "summary": "在 npm 原包上恢复上游 Gemini 工具调用签名的流式接收与回传，核对其余 provider 的原生增量处理",
-      "provenance": "dsh-v0.4.0-rc.1 a27af8b2 patches/@earendil-works__pi-ai@1.11.0.patch SHA256 ea28b0076c337ea67a1d01770a0b0721856143f595eb6ce3db9ea5699bb899da",
+      "provenance": "dsh-v0.4.0-rc.2 29eacede patches/@earendil-works__pi-ai@1.11.0.patch SHA256 ea28b0076c337ea67a1d01770a0b0721856143f595eb6ce3db9ea5699bb899da",
       "marker": "official pi-ai streaming state checked by exact pinned contexts",
       "verifier": "pi-upstream-streaming-020",
       "test": "scripts/patches/tests/reasoning-envelope-1304.integration.mjs"

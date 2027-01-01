@@ -2,7 +2,7 @@ import { sessionHeaderMenu } from './header-popups.ts'
 import { visibleViewport } from '../composer-popup-guard.ts'
 
 /**
- * DSH 0.4.0-rc.1 owns the toggle, panel, shared visibility and row
+ * DSH 0.4.0-rc.2 owns the toggle, panel, shared visibility and row
  * actions. Position its *actual* button over the right end of the tab row.
  * Never reparent React nodes or maintain a second copy of the Session state.
  */

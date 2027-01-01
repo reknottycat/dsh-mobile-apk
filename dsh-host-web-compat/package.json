@@ -20,7 +20,7 @@
     "directory": "dsh-host-web-compat"
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh": "0.4.0-rc.1"
+    "@deepseek-ai/dsh": "0.4.0-rc.2"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/dsh": {

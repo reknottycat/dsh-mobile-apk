@@ -6,7 +6,7 @@ import { createRequire } from 'node:module'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
-export const VERSION = '0.4.0-rc.1'
+export const VERSION = '0.4.0-rc.2'
 export const SCALES = [1000, 5000]
 
 export async function requireEmptyRoot(root) {

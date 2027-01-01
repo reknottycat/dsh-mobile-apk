@@ -86,8 +86,8 @@ class Origin(unittest.TestCase):
                 validate_source(run, art | change, sha, 100, 200)
 
     def test_only_pinned_rc_with_the_exact_commit_and_shell_identity(self):
-        proof = dict(source=sha, apkSha256=digest, abi='x86_64', version='0.4.0-rc.1',
-                     commit='a27af8b2726eccfcbdbffc1c79b5100248bb81bc',
+        proof = dict(source=sha, apkSha256=digest, abi='x86_64', version='0.4.0-rc.2',
+                     commit='29eacede0b60be1d4943f53ab40854d55a207ffd',
                      nodeVersion='24.24.0', versionName=VERSION, versionCode=87)
         verify_proof(proof, sha, digest)
         for field in proof:

@@ -34,7 +34,7 @@ test('chat retains hidden ancestors, first match, list.item and native query sem
 
 test('rc.1 inline HoverCard checks focus-visible support without masking native failures', () => {
   const src = readFileSync(new URL(
-    './patches/tests/fixtures/dsh-client-ui-primitives-0.4.0-rc.1/lib/client.js', import.meta.url,
+    './patches/tests/fixtures/dsh-client-ui-primitives-0.4.0-rc.2/lib/client.js', import.meta.url,
   ), 'utf8')
   const out = lower(bundle, src)
   const focus = (text, supports, matches, disabled = false) => {

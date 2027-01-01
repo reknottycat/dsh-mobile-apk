@@ -23,9 +23,9 @@ BASE = {
 
 class HarnessPinTest(unittest.TestCase):
     def test_current_framework_matches_upstream(self):
-        lock = candidate_lock("0.4.0-rc.1")
+        lock = candidate_lock("0.4.0-rc.2")
         self.assertEqual(lock, candidate_lock(None))
-        self.assertEqual(lock["commit"], "a27af8b2726eccfcbdbffc1c79b5100248bb81bc")
+        self.assertEqual(lock["commit"], "29eacede0b60be1d4943f53ab40854d55a207ffd")
         self.assertEqual(lock["piAi"], "1.11.0")
         self.assertEqual(lock["components"]["node-addon-require-builtin"], "0.1.10")
         self.assertEqual(framework_packages(lock), {
@@ -45,7 +45,7 @@ class HarnessPinTest(unittest.TestCase):
             self.assertNotEqual(archived["commit"], current["commit"])
             with self.assertRaisesRegex(ValueError, "unsupported candidate"):
                 candidate_lock(archived["version"])
-        for version in ("", "latest", "0.4.0", "0.4.0-rc.2", "0.3.0-rc.3", "../harness-rc4.json"):
+        for version in ("", "latest", "0.4.0", "0.4.0-rc.1", "0.3.0-rc.3", "../harness-rc4.json"):
             with self.assertRaisesRegex(ValueError, "unsupported candidate"):
                 candidate_lock(version)
 

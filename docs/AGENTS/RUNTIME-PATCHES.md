@@ -2,7 +2,7 @@
 
 > 职责：设备端完整覆盖资产与构建期补丁登记。活动构建期清单由 `scripts/patches/registry.json` 生成；运行 `node scripts/check-maintenance-docs.mjs --write` 更新，省略 `--write` 检查。§2 的尺寸/hash 按各行实测日期登记（夹具复算 + 现产物对账）；历史重出章节里的数字是当时批次记录；当前产物同源性与验收状态见对应版本阶段交接和最终产物证据。
 >
-> 默认引擎采用官方预发布版本 `dsh-v0.4.0-rc.1`，提交 `a27af8b2726eccfcbdbffc1c79b5100248bb81bc`。构建输入见 `scripts/contract.json` 和 `scripts/snapshot-config/engine-overlay.json`。
+> 默认引擎采用官方预发布版本 `dsh-v0.4.0-rc.2`，提交 `29eacede0b60be1d4943f53ab40854d55a207ffd`。构建输入见 `scripts/contract.json` 和 `scripts/snapshot-config/engine-overlay.json`。
 
 ## 1. 机制（EngineManager.kt）
 
@@ -16,13 +16,13 @@
 
 ## 2. 文件逐项登记
 
-下表为 0.4.0-rc.1 的目标资产，尺寸和摘要来自对 npm 原始文件按 registry 顺序施加全部引擎补丁后的结果。集成时须同步出厂资产，再与最终快照核对。目标根为快照内的 `usr/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai`。构建时按目标 ABI 对每个快照逐字节复检，旧版重锚记录保留在后文。
+下表为 0.4.0-rc.2 的目标资产，尺寸和摘要来自对 npm 原始文件按 registry 顺序施加全部引擎补丁后的结果。集成时须同步出厂资产，再与最终快照核对。目标根为快照内的 `usr/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai`。构建时按目标 ABI 对每个快照逐字节复检，旧版重锚记录保留在后文。
 
 | asset 文件（字节） | 目标快照路径（注册行） | 状态 | 作用 / 来源线索 |
 |---|---|---|---|
-| attachment-local-index.js（**52,718**，SHA-256 `4961c13f421ff89d2dc6920177d5fa7add766f2bfc047adf0e0c1d5e5d871bdd`，`0.4.0-rc.1`） | dsh-attachment-local/lib/index.js（applyRuntimePatches） | 生效 | F2持久化保护继续保留；P1取消请求原字节透传，E1增加主动访问时间及手动清理兼容声明。与构建期快照逐字节同源，避免启动时回退旧实现。本地归一化默认像素预算2048²、最长边8192，与请求预览长边1600是两层不同策略。验证记录见 `docs/contrib/kelai141/2026-11-01-image-preview-and-manual-reclaim.md` |
-| session-persistence-jsonl-index.js（**169,334**，SHA-256 `d6f22eb6b92433b07dc7f77f849e11a5957e1b559e648cc811ab4d46c707652b`，`0.4.0-rc.1`） | dsh-session-persistence-jsonl/lib/index.js（applyRuntimePatches） | 生效 | 0.13.7 重出 + 0.13.8-b 追加 F5/F7（与构建期同源）+ 0.14.2 随引擎 0.1.7-rc.1 换代重建（§7.4）：两处 link(2) 站点带 EACCES/EPERM/ENOTSUP → rename 回退，发布独占语义由模块级 `dshMobileClaimExclusive/ReleaseClaim` 恢复（O_EXCL 占位 + 失败回收）。**0.14.0 review C1 实锤**：v0.14.0-preview 资产曾是「内联占位 + helper 占位」双占位坏版本（恒 EEXIST 恒 false，旧会话迁移永久失败并留 0 字节毒文件）——修复 = F7 补丁增加 v1→v2 收敛分支 + 本资产从快照重出 + 门禁升级为逐字节比对。行为回归 `scripts/patches/tests/{spj-migration-link-f5,publish-exclusive-reclaim}.test.mjs`（后者支持 `--asset` 直测资产本体） Discovery excludes timestamped delete bins and same-project tombstones whose original path matches the decoded header. Direct reads still validate the full identity. See `scripts/patches/tests/session-delete-staging.test.mjs`. |
-| fs-local-index.js（**22,205**，SHA-256 `ce5673416dd02aa9ee6189750c3b19c02511ae6ebcb718faf14b0fede4bd274f`，`0.4.0-rc.1`） | dsh-fs-local/lib/index.js（applyRuntimePatches） | 生效 | **0.14.1 重新入册**（apk issue #246）：`writeFileAtomic` 的 `createIfAbsent` 发布站点是全包唯一的 `link(2)` 调用，且该分支失败即抛、无任何回退 → Android 应用域恒拒 hardlink ⇒ 真机上 `write` 工具建不了任何新文件（覆盖已存在文件走 `rename`，正常）。与构建期 `fs-local-link-F8` 逐字节同源。**本资产是 0.13.3 退役资产的重新入册**——当年退役理由「上游 0.1.2-rc.1 已原生覆盖 rename 回退」对 `createIfAbsent` 站点不成立（0.1.5-rc.1 实测：全文仅此一处 `link` 调用，`EACCES`/`EPERM`/`ENOTSUP` 无任何处理）。补丁判定走内容指纹而非内嵌标记。行为回归 `scripts/patches/tests/fs-local-link-f8.test.mjs`（支持 `--asset` 直测资产本体） | **0.14.2 追加 `fs-local-digest-guard-B`**（版本守卫摘要 CAS 兜底）：资产必须同时含 F8+B 两个 marker，否则引擎启动时会把 B 覆盖回「只有 F8」的旧字节 ⇒ 真机上 B 等于没修（实测踩到：旧资产 43,405 B 与当时快照逐字节一致，门禁因快照陈旧而不响）。重建方式 = 取出厂态 fixture 按 registry 顺序施加该文件全部 engine 补丁（0.14.2 批产物 47,793 B，后续批次为 47,826 B），**禁止手改**；门禁见 §7.5 |
+| attachment-local-index.js（**52,718**，SHA-256 `4961c13f421ff89d2dc6920177d5fa7add766f2bfc047adf0e0c1d5e5d871bdd`，`0.4.0-rc.2`） | dsh-attachment-local/lib/index.js（applyRuntimePatches） | 生效 | F2持久化保护继续保留；P1取消请求原字节透传，E1增加主动访问时间及手动清理兼容声明。与构建期快照逐字节同源，避免启动时回退旧实现。本地归一化默认像素预算2048²、最长边8192，与请求预览长边1600是两层不同策略。验证记录见 `docs/contrib/kelai141/2026-11-01-image-preview-and-manual-reclaim.md` |
+| session-persistence-jsonl-index.js（**169,334**，SHA-256 `d6f22eb6b92433b07dc7f77f849e11a5957e1b559e648cc811ab4d46c707652b`，`0.4.0-rc.2`） | dsh-session-persistence-jsonl/lib/index.js（applyRuntimePatches） | 生效 | 0.13.7 重出 + 0.13.8-b 追加 F5/F7（与构建期同源）+ 0.14.2 随引擎 0.1.7-rc.1 换代重建（§7.4）：两处 link(2) 站点带 EACCES/EPERM/ENOTSUP → rename 回退，发布独占语义由模块级 `dshMobileClaimExclusive/ReleaseClaim` 恢复（O_EXCL 占位 + 失败回收）。**0.14.0 review C1 实锤**：v0.14.0-preview 资产曾是「内联占位 + helper 占位」双占位坏版本（恒 EEXIST 恒 false，旧会话迁移永久失败并留 0 字节毒文件）——修复 = F7 补丁增加 v1→v2 收敛分支 + 本资产从快照重出 + 门禁升级为逐字节比对。行为回归 `scripts/patches/tests/{spj-migration-link-f5,publish-exclusive-reclaim}.test.mjs`（后者支持 `--asset` 直测资产本体） Discovery excludes timestamped delete bins and same-project tombstones whose original path matches the decoded header. Direct reads still validate the full identity. See `scripts/patches/tests/session-delete-staging.test.mjs`. |
+| fs-local-index.js（**22,205**，SHA-256 `ce5673416dd02aa9ee6189750c3b19c02511ae6ebcb718faf14b0fede4bd274f`，`0.4.0-rc.2`） | dsh-fs-local/lib/index.js（applyRuntimePatches） | 生效 | **0.14.1 重新入册**（apk issue #246）：`writeFileAtomic` 的 `createIfAbsent` 发布站点是全包唯一的 `link(2)` 调用，且该分支失败即抛、无任何回退 → Android 应用域恒拒 hardlink ⇒ 真机上 `write` 工具建不了任何新文件（覆盖已存在文件走 `rename`，正常）。与构建期 `fs-local-link-F8` 逐字节同源。**本资产是 0.13.3 退役资产的重新入册**——当年退役理由「上游 0.1.2-rc.1 已原生覆盖 rename 回退」对 `createIfAbsent` 站点不成立（0.1.5-rc.1 实测：全文仅此一处 `link` 调用，`EACCES`/`EPERM`/`ENOTSUP` 无任何处理）。补丁判定走内容指纹而非内嵌标记。行为回归 `scripts/patches/tests/fs-local-link-f8.test.mjs`（支持 `--asset` 直测资产本体） | **0.14.2 追加 `fs-local-digest-guard-B`**（版本守卫摘要 CAS 兜底）：资产必须同时含 F8+B 两个 marker，否则引擎启动时会把 B 覆盖回「只有 F8」的旧字节 ⇒ 真机上 B 等于没修（实测踩到：旧资产 43,405 B 与当时快照逐字节一致，门禁因快照陈旧而不响）。重建方式 = 取出厂态 fixture 按 registry 顺序施加该文件全部 engine 补丁（0.14.2 批产物 47,793 B，后续批次为 47,826 B），**禁止手改**；门禁见 §7.5 |
 
 已退役资产（不在 `assets/patched/`，`applyAssetPatch` 注册行同步移除，勿再引用）：`primitives-index.js`、`fs-local-index.js`（0.13.3 批退役，d377abc——link(2) 回退族改由构建期补丁承担；**0.14.1 已重新入册，见 §2 的 fs-local-index.js 行与 §7.1 的 `fs-local-link-F8`**——退役时该回退并未真正落到构建期补丁，`createIfAbsent` 站点成了覆盖空洞）；`web-frontend-index.html`（0.13.7fx-1 退役，§8）；`llm-deepseek-index.js`（rc.2 起遗留死资产，随重出批删除）。
 
@@ -164,7 +164,7 @@
 
 S1 的三张 Map 只属于一次 BFS 扫描的局部 `dshMobileScan`。`collectInstallationScopePackages` 与 `dependencyClosure` 各自创建上下文，并把同一对象传给本次扫描的 `realModuleDirectory` / `packageDirFromAnchor` 调用。源码中不保留模块级缓存，因此下一轮扫描和并发扫描都不继承旧结果；非扫描路径仍直接 realpath，符号链接仍走完整 realpath。回归断言同时检查无模块级变量、两个入口各有局部上下文，以及两处调用各出现两次。[生命周期说明与实现](<scripts/patches/data/appboot-scope-fastpath-S1.mjs#L21-L24>)、[入口上下文](<scripts/patches/data/appboot-scope-fastpath-S1.mjs#L90-L116>)、[回归](<scripts/patches/tests/appboot-scope-fastpath-s1.test.mjs#L65-L79>)。
 
-### 6.3 引擎 0.4.0-rc.1 的补丁与验证
+### 6.3 引擎 0.4.0-rc.2 的补丁与验证
 
 当前夹具取自 45 个 npm 发布包中的 104 份未修改文件。保存 tarball、文件、登记表和 overlay 的 SHA-256，并在 `manifest.json` 中标明来源。旧版夹具留作历史对照。运行 `node scripts/probe-engine-anchors.mjs --fixtures` 会重新采集并按登记顺序实际施加引擎补丁。`--capture-only` 只采集，不能用作施加成功的证据。
 
@@ -192,7 +192,7 @@ S1 的三张 Map 只属于一次 BFS 扫描的局部 `dshMobileScan`。`collectI
 | 会话释放 `session-stop-handles` | Web 控制器按 Agent 实例保存创建、恢复、复用和分支生成的句柄。在工作区请求停止时等待空闲实例释放 | 删除和显式要求停止活动的归档都会派发该事件。运行中或由其他控制器持有的 Agent 仍由原有逻辑管理。工作区保留锁检查与超时判定 |
 | 草稿 `draft-persistence` | 只合并前台、非空、仅草稿变化的同步存储，第一笔起 200 ms 内按最新值写入 | 清空、发送、切换和页面生命周期边界主动提交。删除持久化记录时立即取消待写并释放当前写入者。普通卸载保留同一存储的重挂能力。支持 `FinalizationRegistry` 时，废弃写入者被回收后按身份清理索引，不影响同名新实例。系统强行终止进程时仍可能损失尚未提交的编辑 |
 
-七个补丁共用 0.4.0-rc.1 的真实发布夹具，草稿的存储和生命周期入口是一对。多条补丁作用于同一个文件时，`check-engine-overlay.mjs` 对每条补丁的标记取并集，精确验证器独立执行。仅保留输入区标记且缺少草稿生命周期标记的会话文件会被拒绝。回退时同步移除对应实现登记、测试、夹具记录和生成的活动清单并重建快照。无需修改用户数据格式。升级上游时先运行 `node scripts/probe-engine-anchors.mjs` 和 `node --test --test-concurrency=1 "scripts/patches/tests/*.test.mjs"`，再用实际快照核对补丁命中。
+七个补丁共用 0.4.0-rc.2 的真实发布夹具，草稿的存储和生命周期入口是一对。多条补丁作用于同一个文件时，`check-engine-overlay.mjs` 对每条补丁的标记取并集，精确验证器独立执行。仅保留输入区标记且缺少草稿生命周期标记的会话文件会被拒绝。回退时同步移除对应实现登记、测试、夹具记录和生成的活动清单并重建快照。无需修改用户数据格式。升级上游时先运行 `node scripts/probe-engine-anchors.mjs` 和 `node --test --test-concurrency=1 "scripts/patches/tests/*.test.mjs"`，再用实际快照核对补丁命中。
 
 `streaming-markdown-budget.test.mjs` 以发布版解析器和可控时钟检查 256 次、每次 64 字符的追加，要求流式稳定后及完成态语法树与原实现一致，累计解析量低于原来的四分之一。只统计解析器输入，设备帧率和真实会话延迟须另外测量。
 

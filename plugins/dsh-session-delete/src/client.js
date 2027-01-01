@@ -262,7 +262,7 @@
           'error': 'Delete failed: {message}',
           'error.conflict': 'The workspace cannot delete this conversation. Refresh and check ownership and active tasks.',
           'error.writerBusy': 'This conversation or a child conversation is still locked for writing. Try again when writing finishes.',
-          'error.releaseTimeout': 'Timed out waiting for the conversation or its tasks to stop. Refresh and try again later.'
+          'error.releaseTimeout': 'Timed out waiting for the conversation or its tasks to stop. Refresh and try again later.',
           'error.registry': 'Deletion was incomplete. Refresh to see which conversations remain.',
           'error.active': 'This conversation is running. Stop it before deleting.',
           'error.unknown': 'Could not confirm the conversation is idle, so it was not deleted.',

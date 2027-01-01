@@ -121,12 +121,12 @@ class CandidateIdentityTest(unittest.TestCase):
         env = dict(DSH_CUA_EXPECTED_SCREEN="virtual-1", DSH_CUA_EXPECTED_TIMINGS="false")
         check = verifier["check_local_cua_source"]
         for abi in ("arm64", "x86_64"):
-            check(abi, "0.4.0-rc.1", source, source, env)
+            check(abi, "0.4.0-rc.2", source, source, env)
         for abi, version, head, overrides in [
-            ("x64", "0.4.0-rc.1", source, {}), ("arm64", "0.3.0-rc.4", source, {}),
-            ("arm64", "0.4.0-rc.1", "b" * 40, {}), ("x86_64", "0.4.0-rc.1", source, {"GITHUB_ACTIONS": "true"}),
-            ("arm64", "0.4.0-rc.1", source, {"DSH_CUA_EXPECTED_SCREEN": "real"}),
-            ("arm64", "0.4.0-rc.1", source, {"DSH_CUA_EXPECTED_TIMINGS": "true"}),
+            ("x64", "0.4.0-rc.2", source, {}), ("arm64", "0.3.0-rc.4", source, {}),
+            ("arm64", "0.4.0-rc.2", "b" * 40, {}), ("x86_64", "0.4.0-rc.2", source, {"GITHUB_ACTIONS": "true"}),
+            ("arm64", "0.4.0-rc.2", source, {"DSH_CUA_EXPECTED_SCREEN": "real"}),
+            ("arm64", "0.4.0-rc.2", source, {"DSH_CUA_EXPECTED_TIMINGS": "true"}),
         ]:
             with self.subTest(abi=abi, version=version, head=head, overrides=overrides), self.assertRaises(ValueError):
                 check(abi, version, source, head, env | overrides)
@@ -220,14 +220,14 @@ class CandidateIdentityTest(unittest.TestCase):
         env = dict(GITHUB_REF="refs/heads/main", GITHUB_EVENT_NAME="push", GITHUB_SHA=source,
                    DSH_CUA91_EXPECTED_SHA=source, DSH_CUA_EXPECTED_SCREEN="virtual-1", DSH_CUA_EXPECTED_TIMINGS="false")
         check = verifier["check_cua91_source"]
-        check("arm64", "0.4.0-rc.1", source, env)
-        check("arm64", "0.4.0-rc.1", source, dict(env, GITHUB_EVENT_NAME="workflow_dispatch"))
+        check("arm64", "0.4.0-rc.2", source, env)
+        check("arm64", "0.4.0-rc.2", source, dict(env, GITHUB_EVENT_NAME="workflow_dispatch"))
         for key, value in [("GITHUB_REF", "refs/tags/v0.15.0-preview-2"), ("GITHUB_EVENT_NAME", "pull_request"),
                            ("GITHUB_SHA", "b" * 40), ("DSH_CUA91_EXPECTED_SHA", ""), ("DSH_CUA_EXPECTED_SCREEN", ""),
                            ("DSH_CUA_EXPECTED_SCREEN", "virtual-2"), ("DSH_CUA_EXPECTED_TIMINGS", "true")]:
             with self.subTest(key=key, value=value), self.assertRaises(ValueError):
-                check("arm64", "0.4.0-rc.1", source, {**env, key: value})
-        for abi, version in [("x86_64", "0.4.0-rc.1"), ("arm64", "0.3.0-rc.4"), ("arm64", "0.3.0-rc.5")]:
+                check("arm64", "0.4.0-rc.2", source, {**env, key: value})
+        for abi, version in [("x86_64", "0.4.0-rc.2"), ("arm64", "0.3.0-rc.4"), ("arm64", "0.3.0-rc.5")]:
             with self.assertRaises(ValueError):
                 check(abi, version, source, env)
 
@@ -246,14 +246,14 @@ class CandidateIdentityTest(unittest.TestCase):
         env = dict(GITHUB_REF="refs/heads/main", GITHUB_EVENT_NAME="push", GITHUB_SHA=source,
                    DSH_CUA92_EXPECTED_SHA=source, DSH_CUA_EXPECTED_SCREEN="virtual-1", DSH_CUA_EXPECTED_TIMINGS="false")
         check = verifier["check_cua92_source"]
-        check("arm64", "0.4.0-rc.1", source, env)
-        check("arm64", "0.4.0-rc.1", source, dict(env, GITHUB_EVENT_NAME="workflow_dispatch"))
+        check("arm64", "0.4.0-rc.2", source, env)
+        check("arm64", "0.4.0-rc.2", source, dict(env, GITHUB_EVENT_NAME="workflow_dispatch"))
         for key, value in [("GITHUB_REF", "refs/tags/v0.15.0-preview-2"), ("GITHUB_EVENT_NAME", "pull_request"),
                            ("GITHUB_SHA", "b" * 40), ("DSH_CUA92_EXPECTED_SHA", ""), ("DSH_CUA_EXPECTED_SCREEN", ""),
                            ("DSH_CUA_EXPECTED_SCREEN", "virtual-2"), ("DSH_CUA_EXPECTED_TIMINGS", "true")]:
             with self.subTest(key=key, value=value), self.assertRaises(ValueError):
-                check("arm64", "0.4.0-rc.1", source, {**env, key: value})
-        for abi, version in [("x86_64", "0.4.0-rc.1"), ("arm64", "0.3.0-rc.4"), ("arm64", "0.3.0-rc.5")]:
+                check("arm64", "0.4.0-rc.2", source, {**env, key: value})
+        for abi, version in [("x86_64", "0.4.0-rc.2"), ("arm64", "0.3.0-rc.4"), ("arm64", "0.3.0-rc.5")]:
             with self.assertRaises(ValueError):
                 check(abi, version, source, env)
 
@@ -273,15 +273,15 @@ class CandidateIdentityTest(unittest.TestCase):
         env = dict(GITHUB_REF="refs/heads/main", GITHUB_EVENT_NAME="push", GITHUB_SHA=source,
                    DSH_CUA93_EXPECTED_SHA=source, DSH_CUA_EXPECTED_SCREEN="virtual-1", DSH_CUA_EXPECTED_TIMINGS="false")
         check = verifier["check_cua93_source"]
-        check("arm64", "0.4.0-rc.1", source, env)
+        check("arm64", "0.4.0-rc.2", source, env)
         with self.assertRaises(ValueError):
-            check("arm64", "0.4.0-rc.1", source, dict(env, GITHUB_EVENT_NAME="workflow_dispatch"))
+            check("arm64", "0.4.0-rc.2", source, dict(env, GITHUB_EVENT_NAME="workflow_dispatch"))
         for key, value in [("GITHUB_REF", "refs/tags/v0.15.0-preview-2"), ("GITHUB_EVENT_NAME", "pull_request"),
                            ("GITHUB_SHA", "b" * 40), ("DSH_CUA93_EXPECTED_SHA", ""), ("DSH_CUA_EXPECTED_SCREEN", ""),
                            ("DSH_CUA_EXPECTED_SCREEN", "virtual-2"), ("DSH_CUA_EXPECTED_TIMINGS", "true")]:
             with self.subTest(key=key, value=value), self.assertRaises(ValueError):
-                check("arm64", "0.4.0-rc.1", source, {**env, key: value})
-        for abi, version in [("x86_64", "0.4.0-rc.1"), ("arm64", "0.3.0-rc.4"), ("arm64", "0.3.0-rc.5")]:
+                check("arm64", "0.4.0-rc.2", source, {**env, key: value})
+        for abi, version in [("x86_64", "0.4.0-rc.2"), ("arm64", "0.3.0-rc.4"), ("arm64", "0.3.0-rc.5")]:
             with self.assertRaises(ValueError):
                 check(abi, version, source, env)
 
@@ -725,7 +725,7 @@ class CuaInventoryTest(unittest.TestCase):
                 expected[verifier["LOOP"]] = sha256(b"unpatched").hexdigest()
             if packaged_managed and bad_capture != "missing":
                 code = (b'async preStep(target, position) {\n'
-                        b'// dsh-mobile managed CUA before tool capture (0.4.0-rc.1)\n'
+                        b'// dsh-mobile managed CUA before tool capture (0.4.0-rc.2)\n'
                         b'const androidCuaReady = await this.loopCtx.get("androidCuaBeforeToolCapture")?.refresh();\n'
                         b'signal.throwIfAborted();\n'
                         b'const toolStep = ToolStep.capture(androidCuaReady === false ? { getAll: agent => this.loopCtx.tools.getAll(agent).filter(tool => tool.name !== "cua") } : this.loopCtx.tools, this);\n'
@@ -735,7 +735,7 @@ class CuaInventoryTest(unittest.TestCase):
                 if bad_capture == "changed":
                     code += b"// unreviewed edit outside the hook"
                 if bad_capture == "stale":
-                    code = code.replace(b"(0.4.0-rc.1)", b"(RC2)")
+                    code = code.replace(b"(0.4.0-rc.2)", b"(RC2)")
                 if bad_capture == "late":
                     before, tail = code.split(b'const toolStep', 1)
                     code = before.split(b'// dsh-mobile managed')[0] + b'const toolStep' + tail + before[before.index(b'// dsh-mobile managed'):]
@@ -780,7 +780,7 @@ class CuaInventoryTest(unittest.TestCase):
                     tar.addfile(entry)
         return bytes_.getvalue(), expected, compiled
 
-    def check(self, target="virtual-4", packaged="virtual-4", timings=True, version="0.4.0-rc.1",
+    def check(self, target="virtual-4", packaged="virtual-4", timings=True, version="0.4.0-rc.2",
               managed=False, abi="arm64", **options):
         data, expected, compiled = self.inventory(abi, version, managed, packaged, timings, **options)
         with tarfile.open(fileobj=io.BytesIO(data), mode="r|") as tar:

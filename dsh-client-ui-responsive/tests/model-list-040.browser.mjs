@@ -13,7 +13,7 @@ const { chromium } = require(legacy === '--legacy' ? 'pw110' : 'playwright-core'
 const { buildSync } = require('esbuild')
 const client = resolve(dirname(fileURLToPath(import.meta.url)), '../src/client')
 for (const name of ['ui-primitives', 'ui-model-selection', 'ui-renderer', 'store']) {
-  assert.equal(require('@deepseek-ai/dsh-client-' + name + '/package.json').version, '0.4.0-rc.1')
+  assert.equal(require('@deepseek-ai/dsh-client-' + name + '/package.json').version, '0.4.0-rc.2')
 }
 
 const bootstrap = buildSync({

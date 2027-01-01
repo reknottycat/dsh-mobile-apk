@@ -69,7 +69,7 @@ ShizukuSupport/ShizukuProbe仍反射探活，授权只能由用户在Shizuku中�
 
 ## 4. 引擎、npm与许可的第二依赖面
 
-当前引擎为官方 `dsh-v0.4.0-rc.1`，提交 `a27af8b2726eccfcbdbffc1c79b5100248bb81bc`。默认快照使用 Node 24.24.0、Cordis 4.3.0、Schemastery 3.21.0、Pi AI 与 Telemetry 1.11.0。插件按提交的依赖锁编译。运行时按 [合同](../../scripts/contract.json) 和 [装配清单](../../scripts/snapshot-config/engine-overlay.json) 核对，两个 ABI 分别选择 Koffi 3.2.1 的同架构绑定。Android 8.0 和 8.1 缺少该绑定要求的 `getentropy@LIBC_P`。
+当前引擎为官方 `dsh-v0.4.0-rc.2`，提交 `29eacede0b60be1d4943f53ab40854d55a207ffd`。默认快照使用 Node 24.24.0、Cordis 4.3.0、Schemastery 3.21.0、Pi AI 与 Telemetry 1.11.0。插件按提交的依赖锁编译。运行时按 [合同](../../scripts/contract.json) 和 [装配清单](../../scripts/snapshot-config/engine-overlay.json) 核对，两个 ABI 分别选择 Koffi 3.2.1 的同架构绑定。Android 8.0 和 8.1 缺少该绑定要求的 `getentropy@LIBC_P`。
 
 npm 归档没有自动应用上游 pnpm 补丁。构建使用 `scripts/patches/upstream/pi-ai-1.11.0.patch`，SHA-256 为 `ea28b0076c337ea67a1d01770a0b0721856143f595eb6ce3db9ea5699bb899da`。Android PTC 仍需同步 host、child 和副本。详见[运行时补丁台账](RUNTIME-PATCHES.md)。
 

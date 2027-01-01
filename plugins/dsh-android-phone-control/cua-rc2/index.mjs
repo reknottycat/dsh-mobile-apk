@@ -22,7 +22,7 @@ export function apply(ctx, config) {
 export function checkOfficialVersions() {
   const require = createRequire(import.meta.url)
   for (const pkg of ['@deepseek-ai/dsh-cua', '@deepseek-ai/dsh-computer-use']) {
-    if (require(pkg + '/package.json').version !== '0.4.0-rc.1') throw Error('Android CUA: wrong version of ' + pkg)
+    if (require(pkg + '/package.json').version !== '0.4.0-rc.2') throw Error('Android CUA: wrong version of ' + pkg)
   }
 }
 

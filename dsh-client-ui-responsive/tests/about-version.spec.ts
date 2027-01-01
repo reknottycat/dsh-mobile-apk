@@ -37,16 +37,16 @@ function addLegacyVersionRow(): void {
 
 describe('About release identity', () => {
   it('renders the Host release on a direct visit before General settings is mounted', async () => {
-    vi.stubGlobal('__DSH_BOOT__', { release: { version: '0.4.0-rc.1' } })
+    vi.stubGlobal('__DSH_BOOT__', { release: { version: '0.4.0-rc.2' } })
     expect(document.querySelector('[data-dsh-about-source]')).toBeNull()
-    expect(await renderVersion()).toContain('0.4.0-rc.1')
+    expect(await renderVersion()).toContain('0.4.0-rc.2')
   })
 
   it('uses the same Host release when the General settings row contains an older version', async () => {
-    vi.stubGlobal('__DSH_BOOT__', { release: { version: '0.4.0-rc.1' } })
+    vi.stubGlobal('__DSH_BOOT__', { release: { version: '0.4.0-rc.2' } })
     addLegacyVersionRow()
     const version = await renderVersion()
-    expect(version).toContain('0.4.0-rc.1')
+    expect(version).toContain('0.4.0-rc.2')
     expect(version).not.toContain('0.2.1-rc.2')
   })
 
