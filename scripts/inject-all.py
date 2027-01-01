@@ -21,10 +21,15 @@ profile（web + headless），不再只覆盖 web——见 PROFILES / NEGATIVE_C
 """
 import io
 import json as _json
-import lzma
 import os
 import sys
 import tarfile
+
+from runtime_peers import runtime_manifest
+from snapshot_archive import SnapshotEntry, rewriting_snapshot
+from snapshot_desktop_payload import (
+    HEADER_LIMIT, confirms_desktop_binary, desktop_binary_kind,
+)
 
 # 真实装配 profile（0.13.8-b ST-05 / F-ENV-02）：权威 patch 与注入包必须覆盖这里的每一个，
 # 否则 profile 的 cordis.patch.yml 会永久停在旧值（历史实证：headless 的 bashPath 停在
@@ -35,6 +40,39 @@ PROFILES = ("web", "headless")
 NEGATIVE_CONTROL_PROFILES = ("headless-bad",)
 DSH_ANDROID_NS = "node_modules/@dsh-android/"
 EXT_INCLUDE_FILES = ("package.json", "cordis.patch.yml", "spec.json", "README.md", "README.zh-CN.md", "LICENSE")
+
+
+def retired_packages(manifest_path):
+    """Retired local packages must disappear even when inherited from an older base archive."""
+    with open(manifest_path, encoding="utf-8-sig") as handle:
+        manifest = _json.load(handle)
+    retired = set()
+    for directory in manifest.get("retiredDirs", []):
+        if not isinstance(directory, str) or not directory.startswith("plugins/") or \
+                directory.count("/") != 1 or not directory[8:].startswith("dsh-"):
+            raise ValueError("invalid retired local package directory")
+        if directory in manifest.get("dirs", []):
+            raise ValueError("retired package remains in active injection list: " + directory)
+        retired.add(directory[8:])
+    return retired
+
+
+def is_retired_member(name, retired):
+    parts = name.removeprefix("./").split("/")
+    return len(parts) >= 7 and parts[:3] == ["home", ".dsh", "profiles"] and \
+        parts[4:6] == ["node_modules", "@dsh-android"] and parts[6] in retired
+
+
+def strip_retired_dependencies(data, retired):
+    manifest = _json.loads(data)
+    changed = False
+    for section in ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies"):
+        for package in retired:
+            key = "@dsh-android/" + package
+            if key in manifest.get(section, {}):
+                del manifest[section][key]
+                changed = True
+    return (_json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode() if changed else data
 
 
 def parse_args(argv):
@@ -61,10 +99,24 @@ def parse_args(argv):
 
 
 def build_dsh_replacements(pkg_dirs):
-    """@dsh-android 包名 -> {lib 相对路径 -> bytes} + package.json bytes"""
+    """node_modules/@dsh-android/<段> -> {lib 相对路径 -> bytes} + package.json bytes
+
+    段名取自 package.json 的 name（去掉 @dsh-android/ 前缀），**不是**目录名：
+    历史缺陷（linux-bootstrap）目录叫 dsh-linux-bootstrap，真实包名是
+    @dsh-android/linux-bootstrap —— 按目录名注入会落到
+    node_modules/@dsh-android/dsh-linux-bootstrap/，与 loader 的 import 名对不上，
+    包在快照里却永远解析不到。name 不是 @dsh-android/* 时退回目录名（保持旧行为）。
+    """
     out = {}
     for d in pkg_dirs:
-        name = os.path.basename(os.path.normpath(d))
+        fallback = os.path.basename(os.path.normpath(d))
+        try:
+            with open(os.path.join(d, "package.json"), "rb") as f:
+                declared = _json.load(f).get("name") or ""
+        except Exception:
+            declared = ""
+        prefix = "@dsh-android/"
+        name = declared[len(prefix):] if declared.startswith(prefix) else fallback
         files = {}
         lib = os.path.join(d, "lib")
         for root, _dirs, fnames in os.walk(lib):
@@ -76,7 +128,7 @@ def build_dsh_replacements(pkg_dirs):
                 with open(full, "rb") as f:
                     files["lib/" + rel] = f.read()
         with open(os.path.join(d, "package.json"), "rb") as f:
-            files["package.json"] = f.read()
+            files["package.json"] = runtime_manifest(f.read())
         out[name] = files
     return out
 
@@ -159,6 +211,9 @@ def main():
     ext_repl = build_ext_replacements(ext_dirs)
     dsh_names = set(dsh_repl.keys())
     ext_names = set(ext_repl.keys())
+    retired = retired_packages(os.path.join(os.path.dirname(__file__), "plugin-dirs.json"))
+    if dsh_names & retired:
+        raise ValueError("cannot inject a retired package")
     # ST-05：权威 patch 与注入包的覆盖面 = 全部真实装配 profile（默认行为，不再只写 web）。
     target_profiles = list(PROFILES)
     print(f"inject-all: preset={preset} | assembly profiles: {target_profiles} "
@@ -167,12 +222,11 @@ def main():
     if all_profiles:
         print("  --all-profiles: 全覆盖已是默认行为（该开关为兼容保留）")
 
-    with lzma.open(src, "rb") as f:
-        raw = f.read()
-    outbuf = io.BytesIO()
     replaced = 0
     added_files = 0
     pruned = 0
+    desktop_pruned = 0
+    desktop_pruned_bytes = 0
     # 逐 profile 记账：包名可能与某个 profile 已在场、另一个 profile 缺席
     # （历史实证：headless 只有 3 个 @dsh-android 包，web 已有 8 个——旧的全局 seen 集合
     #  让「web 有就等于全树有」，缺席的 profile 永远补不上）。
@@ -184,8 +238,7 @@ def main():
     # rel 集合，循环结束后把该包**其余** rel 全部补 push（含 lib/types/**；.map 本就被排除）。
     seen_rels = {}
     seen_dirs = set()
-    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:*") as tin, \
-            tarfile.open(fileobj=outbuf, mode="w", format=tarfile.PAX_FORMAT) as tout:
+    with rewriting_snapshot(src, dst, preset) as (tin, tout):
 
         def mode_for(data):
             # 权限归一化（0.13.3）：快照源树在 WSL 9p 挂载上恒为 0777（chmod 无效），
@@ -194,7 +247,7 @@ def main():
             return 0o700 if data.startswith(b'\x7fELF') or data.startswith(b'#!') else 0o600
 
         def push(data, name, mtime):
-            newm = tarfile.TarInfo(name)
+            newm = SnapshotEntry(name)
             newm.size = len(data)
             newm.mtime = mtime
             newm.mode = mode_for(data)
@@ -224,8 +277,21 @@ def main():
 
         for member in tin:
             name = member.name
+            if is_retired_member(name, retired):
+                pruned += 1
+                continue
             if member.isfile():
                 data = None
+                parts = name.removeprefix("./").split("/")
+                if len(parts) == 5 and parts[:3] == ["home", ".dsh", "profiles"] and parts[4] == "package.json":
+                    original = tin.extractfile(member).read()
+                    cleaned = strip_retired_dependencies(original, retired)
+                    if cleaned != original:
+                        push(cleaned, name, int(member.mtime))
+                        replaced += 1
+                        continue
+                    # Already consumed from the forward-only tar stream.
+                    data = original
                 # 修剪：工厂包目录内、源包已不存在的成员一律丢弃（否则「注入后 == 源包」不成立）
                 fr = factory_rel(name)
                 if fr is not None:
@@ -260,13 +326,16 @@ def main():
                         continue
                     print("  skip (not an assembly profile):", name)
                 if data is None:
-                    # 流式复制 + 只读前 4 字节判定权限（勿整文件读进内存：51k 文件 / 743MB 白花几分钟）
-                    handle = tin.extractfile(member)
-                    prefix = handle.read(4) if handle is not None else b''
-                    if handle is not None:
-                        handle.seek(0)
-                    member.mode = mode_for(prefix)
-                    tout.addfile(member, handle)
+                    # 一次打开、前瞻，不回退重解 XZ。只有审核过的桌面路径和文件头同时匹配才裁剪。
+                    with tin.extractfile(member) as handle:
+                        kind = desktop_binary_kind(name)
+                        head = handle.peek(HEADER_LIMIT if kind else 4)
+                        if kind and confirms_desktop_binary(kind, head[:HEADER_LIMIT]):
+                            desktop_pruned += 1
+                            desktop_pruned_bytes += member.size
+                            continue
+                        member.mode = mode_for(head)
+                        tout.addfile(member, handle)
                 else:
                     member.mode = mode_for(data)
                     tout.addfile(member, io.BytesIO(data))
@@ -337,9 +406,8 @@ def main():
                     added_files += 1
                 print(f"  [add] {prof}: {pkg} ({len(ext_repl[pkg])} files)")
 
-    with lzma.open(dst, "wb", preset=preset) as f:
-        f.write(outbuf.getvalue())
     print(f"replaced entries: {replaced} | added files: {added_files} | pruned stale: {pruned} | preset={preset}")
+    print(f"Android-only snapshot: {desktop_pruned} desktop native/symbol files removed ({desktop_pruned_bytes} raw bytes)")
     print("written:", dst, os.path.getsize(dst), "bytes")
 
 

@@ -6,18 +6,22 @@ import { basename, dirname, isAbsolute, join, parse, resolve, toNamespacedPath }
 import { performance } from "node:perf_hooks";
 import { scheduler } from "node:timers/promises";
 import { createHash, randomBytes } from "node:crypto";
-import { SessionAlreadyExistsError, SessionAlreadyOwnedError, SessionFormatUnsupportedError, SessionHandleClosedError, SessionPersistence, SessionPersistenceCorruptionError, SessionPersistenceNotFoundError, SessionPersistenceRevision, SessionReadOnlyError, assertContiguous, assertStoredId, materializeAppendBatch, materializeCreateHeader, sessionFormatVersionRefusal, validateStoredEvents } from "@deepseek-ai/dsh-session-persistence";
-import { BlockAssembler, errorChain, expandAssistantStream } from "@deepseek-ai/dsh-llm";
+import { constants, createZstdCompress, createZstdDecompress, zstdCompress, zstdDecompress, zstdDecompressSync } from "node:zlib";
+import pLimit from "p-limit";
+import { SESSION_FORK_INHERITED_COUNT_MISMATCH, SessionAlreadyExistsError, SessionAlreadyOwnedError, SessionFormatUnsupportedError, SessionHandleClosedError, SessionPersistence, SessionPersistenceCorruptionError, SessionPersistenceNotFoundError, SessionReadOnlyError, assertContiguous, assertStoredId, checkForkSource, materializeAppendBatch, materializeCreateHeader, sessionFormatVersionRefusal, validateStoredEvents } from "@deepseek-ai/dsh-session-persistence";
+import { brandString } from "@deepseek-ai/dsh-brand";
+import { BlockAssembler, HarnessError, errorChain, expandAssistantStream } from "@deepseek-ai/dsh-llm";
 import { tryLockExclusive } from "@deepseek-ai/node-addon-system/flock";
-import { KNOWN_SESSION_EVENT_TYPES, SESSION_FORMAT_VERSION, Session, SessionId, SessionLogOffset } from "@deepseek-ai/dsh-session";
+import { KNOWN_SESSION_EVENT_TYPES, SESSION_FORMAT_VERSION, SessionLogOffset } from "@deepseek-ai/dsh-session";
 import { SessionFormatError, SessionFormatUnsupportedMigrationError as SessionFormatUnsupportedMigrationError$1, parseSessionFormatLogFilename, sessionFormatLogFilename } from "@deepseek-ai/dsh-session-format";
 import { assertReleasedV4Relationships, assertV4RowAdmission, historicalChildCatalogSource } from "@deepseek-ai/dsh-session-format-v3-to-v4";
-import { constants, createZstdCompress, createZstdDecompress, zstdCompress, zstdDecompress, zstdDecompressSync } from "node:zlib";
 import { isDeepStrictEqual, promisify } from "node:util";
 import { constants as constants$1 } from "node:buffer";
+import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 import { currentSessionMessageProjections } from "@deepseek-ai/dsh-session-format-catalog/message-projections";
 import { Readable, pipeline } from "node:stream";
+import { validateSessionLog } from "@deepseek-ai/dsh-session-store";
 /**
 * The JSONL session handle. Mutations serialize on a per-handle promise
 * chain; reads re-scan the artifact on demand and never observe a shorter log
@@ -40,8 +44,10 @@ var JsonlSessionHandle = class {
 	/** Set when a drain failed; the automatic timer stays quiet until the next drain. */
 	drainPaused = false;
 	draining;
+	compactionSummaries = /* @__PURE__ */ new Map();
 	constructor(storage, id, header, access, state, lease) {
 		this.storage = storage;
+		if (Array.isArray(state?.primed?.events)) dshMobileCollectCompactionSummaries(state.primed.events, this.compactionSummaries);
 		this.id = id;
 		this.header = header;
 		this.access = access;
@@ -51,6 +57,10 @@ var JsonlSessionHandle = class {
 	/** Exact fork-inherited prefix length stored with this session's log. */
 	get inheritedEventCount() {
 		return this.state.inheritedEventCount;
+	}
+	/** Completion of an already-started close, including its final durability drain. */
+	get closeCompletion() {
+		return this.closing;
 	}
 	/**
 	* Read a slice of the valid contiguous logical log; see the seam contract.
@@ -232,7 +242,8 @@ var JsonlSessionHandle = class {
 			if (this.state.recoveredTail.length > 0) await this.storage.persistBatch(this.header, this.state.recoveredTail, this.state.materialized, this.state.inheritedEventCount);
 			this.state.recoveredTail = void 0;
 		}
-		await this.storage.persistBatch(this.header, batch, this.state.materialized, this.state.inheritedEventCount);
+		await this.storage.persistBatch(this.header, batch, this.state.materialized, this.state.inheritedEventCount, this.compactionSummaries);
+		dshMobileCollectCompactionSummaries(batch, this.compactionSummaries);
 		this.state.materialized = true;
 		this.state.cursor += batch.length;
 		this.state.primed = void 0;
@@ -279,6 +290,8 @@ var JsonlBackendTracker = class {
 	/** `null` marks a claim whose handle is still being constructed. */
 	writers = /* @__PURE__ */ new Map();
 	pending = /* @__PURE__ */ new Map();
+	/** Held deletion reservations; teardown releases what a caller left behind. */
+	reservations = /* @__PURE__ */ new Map();
 	counter = 0;
 	/** @param name - backend label used in in-memory revision tokens and teardown errors. */
 	constructor(name) {
@@ -301,7 +314,7 @@ var JsonlBackendTracker = class {
 		this.writers.set(header.id, null);
 		this.pending.set(header.id, {
 			header,
-			revision: SessionPersistenceRevision(`memory:${this.name}:${++this.counter}`),
+			revision: brandString(`memory:${this.name}:${++this.counter}`),
 			inheritedEventCount
 		});
 	}
@@ -315,11 +328,27 @@ var JsonlBackendTracker = class {
 		this.writers.set(id, null);
 	}
 	/**
-	* Roll a failed write open back.
+	* Drop a write claim: roll a failed write open, unmaterialized creation, or deletion reservation back.
 	* @param id - the session whose claim is dropped.
 	*/
 	releaseClaim(id) {
 		this.writers.delete(id);
+		this.pending.delete(id);
+	}
+	/**
+	* Track a held deletion reservation so teardown can release it.
+	* @param reservation - the reservation the backend just constructed.
+	* @param id - the reserved session.
+	*/
+	adoptDeletion(reservation, id) {
+		this.reservations.set(id, reservation);
+	}
+	/**
+	* Forget a reservation that ended through `delete` or `release`.
+	* @param id - the reserved session.
+	*/
+	dropDeletion(id) {
+		this.reservations.delete(id);
 	}
 	/**
 	* The pending entry for a created-but-unmaterialized session, if any.
@@ -336,6 +365,37 @@ var JsonlBackendTracker = class {
 	*/
 	hasPending(id) {
 		return this.pending.has(id);
+	}
+	/**
+	* Join an already-started writer close before reading its stored history.
+	* @param id - Session whose writer may still be draining.
+	* @returns completion of that writer's close, or undefined when no close is active.
+	*/
+	closeCompletion(id) {
+		return this.writers.get(id)?.closeCompletion;
+	}
+	/**
+	* Store everything an open writer of one Session has accepted: join its
+	* close when one has started, otherwise drain its routed live buffer and
+	* flush. Does nothing when this process holds no writer for the Session.
+	* @param id - Session whose stored log a fork is about to read.
+	* @returns settlement of the writer's drain; rejects when the drain or flush fails.
+	*/
+	async settleWriter(id) {
+		const writer = this.writers.get(id);
+		if (writer === null || writer === void 0) return;
+		const closing = writer.closeCompletion;
+		if (closing !== void 0) return closing;
+		await writer.drainLive();
+		try {
+			await writer.flush();
+		} catch (error) {
+			if (error instanceof SessionHandleClosedError) {
+				await writer.closeCompletion;
+				return;
+			}
+			throw error;
+		}
 	}
 	/**
 	* Iterate the pending sessions for listing.
@@ -398,42 +458,53 @@ var JsonlBackendTracker = class {
 	/**
 	* Install the backend's live session routing and teardown. Persistence
 	* enforces one active write handle per id, so the listeners route published
-	* sessions' events by id; the teardown effect closes every open handle —
-	* close drains the routed buffer — and aggregates failures. This provider
-	* owns no separate storage connection, so closing handles is the complete
-	* teardown. Registrations are effects of the current fiber.
-	* @param ctx - the backend's context.
+	* sessions' events by id; the teardown effect releases held deletion
+	* reservations, then closes every open handle — close drains the routed
+	* buffer — and aggregates failures. This provider owns no separate storage
+	* connection, so releasing reservations and closing handles is the complete
+	* teardown. The returned effect removes listeners before closing handles.
+	* @param ctx - the backend's resource-owning context.
+	* @returns the disposer to run after persistence consumers finish unloading.
 	*/
 	install(ctx) {
-		ctx.on("session/event", (session, event) => {
-			this.writers.get(session.id)?.enqueueLive(event, (error) => {
-				ctx.logger.warn(`session-persistence: background write for session "${session.id}" failed (buffered events retained): ${String(error)}`);
+		const { writers, openHandles, reservations, name } = this;
+		return ctx.effect(function* () {
+			yield async () => {
+				const errors = [];
+				for (const reservation of [...reservations.values()]) try {
+					await reservation.release();
+				} catch (error) {
+					errors.push(error);
+				}
+				reservations.clear();
+				for (const handle of [...openHandles]) try {
+					await handle.close();
+				} catch (error) {
+					errors.push(error);
+				}
+				if (errors.length > 0) throw new AggregateError(errors, `${name} dispose failed`);
+			};
+			yield ctx.on("session/event", (session, event) => {
+				writers.get(session.id)?.enqueueLive(event, (error) => {
+					ctx.logger.warn(`session-persistence: background write for session "${session.id}" failed (buffered events retained): ${String(error)}`);
+				});
 			});
-		});
-		ctx.on("session/flush", (session) => {
-			const writer = this.writers.get(session.id);
-			if (writer === null || writer === void 0) return void 0;
-			return (async () => {
-				await writer.drainLive();
-				await writer.flush();
-			})();
-		});
-		ctx.on("session/disposed", (session) => {
-			const writer = this.writers.get(session.id);
-			if (writer === null || writer === void 0) return;
-			writer.close().catch((error) => {
-				ctx.logger.warn(`session-persistence: final drain for session "${session.id}" failed: ${String(error)}`);
+			yield ctx.on("session/flush", (session) => {
+				const writer = writers.get(session.id);
+				if (writer === null || writer === void 0) return void 0;
+				return (async () => {
+					await writer.drainLive();
+					await writer.flush();
+				})();
 			});
-		});
-		ctx.effect(() => async () => {
-			const errors = [];
-			for (const handle of [...this.openHandles]) try {
-				await handle.close();
-			} catch (error) {
-				errors.push(error);
-			}
-			if (errors.length > 0) throw new AggregateError(errors, `${this.name} dispose failed`);
-		}, `${this.name} open handles`);
+			yield ctx.on("session/disposed", (session) => {
+				const writer = writers.get(session.id);
+				if (writer === null || writer === void 0) return;
+				writer.close().catch((error) => {
+					ctx.logger.warn(`session-persistence: final drain for session "${session.id}" failed: ${String(error)}`);
+				});
+			});
+		}, `${this.name} live routing and open handles`);
 	}
 };
 //#endregion
@@ -450,6 +521,8 @@ var JsonlBackendTracker = class {
 *
 * @module dsh-session-persistence-jsonl/win32
 */
+/** Prefix of transient staging directories created by {@link ensureDurableDirectoryWin32}. */
+const DURABLE_MKDIR_STAGING_PREFIX = ".dsh-mkdir-";
 const MOVEFILE_WRITE_THROUGH = 8;
 const WAIT_OBJECT_0 = 0;
 const WAIT_TIMEOUT = 258;
@@ -596,7 +669,7 @@ async function ensureDurableDirectoryWin32(target) {
 	}
 }
 async function createLeafDirectoryWin32(parent, target) {
-	const staging = await mkdtemp(toNamespacedPath(join(parent, ".dsh-mkdir-")));
+	const staging = await mkdtemp(toNamespacedPath(join(parent, DURABLE_MKDIR_STAGING_PREFIX)));
 	try {
 		await publishNewFileWin32(staging, target);
 	} catch (error) {
@@ -611,32 +684,10 @@ async function createLeafDirectoryWin32(parent, target) {
 //#endregion
 //#region lib/types/lease.js
 /**
-* Cross-process write-ownership lock for one session's artifact directory,
-* held for the whole life of a write handle. The arbiter is the kernel:
-* POSIX takes a non-blocking `flock(2)` via native system support on `session.lock`
-* beside the log, and Windows holds a named kernel semaphore derived from
-* that path — never a file lock or handle, so readers, searches, and
-* directory removal proceed freely while the lock is held. Contention maps
-* to `SessionAlreadyOwnedError`; the kernel releases the lock when the
-* holder's descriptor or last object handle closes, including on any process
-* death, so a crashed holder never blocks a successor. A live but wedged
-* holder keeps the lock until its process exits: there is deliberately no
-* expiry that could expropriate a stalled writer whose resumed appends would
-* tear the log.
-* A POSIX lock names an inode, not a path, so after locking the holder
-* verifies the locked inode is still the file at the lock path and retries
-* otherwise: an unlinked-and-recreated lock file carries a fresh inode, and
-* a lock on the orphaned one proves nothing. Removing a live session's lock
-* file therefore forfeits exclusion on POSIX (nothing in the harness does
-* so); Windows has no lock file at all. Readers never touch the lock.
-* The lock is acquired at write-open of an existing artifact and, for a
-* created session, only right before its first materializing write — an
-* unmaterialized session has no filesystem footprint. Release never removes
-* the POSIX lock file: every acquired lock belongs to a materialized or
-* materializing session, and the surviving file keeps the stable inode later
-* lockers verify against. The browser worker stubs the native flock entry to
-* immediate success: it is single-process, so the in-process write claim
-* already excludes every writer.
+* Excludes competing Session writers without blocking readers. The kernel releases the lock on close or
+* process death. Never expire a stalled writer or unlink a live POSIX lock file. A new Session takes the
+* lock only when it first writes.
+* @see [Cross-process Session write lease](../../../../.agents/notes/implemented/feature/2026-08-31-cross-process-session-write-lease.md)
 * @module @deepseek-ai/dsh-session-persistence-jsonl/lease
 */
 /** Base name of the kernel lock file inside a session's directory. */
@@ -726,6 +777,104 @@ var SessionWriteLease = class SessionWriteLease {
 		}
 		/* v8 ignore stop */
 		await this.held.handle.close();
+	}
+};
+//#endregion
+//#region lib/types/deletion.js
+/**
+* Deletion reservations for JSONL session directories. A reservation holds
+* the in-process write claim and, for a stored session, the kernel write
+* lock. Deletion first renames the session directory to a sibling residue
+* name, which removes the session from every lookup in one step, then
+* releases the lock and claim and removes the residue recursively. A crash
+* after the rename leaves only residue, which the next listing of the
+* project directory removes.
+* @module @deepseek-ai/dsh-session-persistence-jsonl/deletion
+*/
+/**
+* Infix of a renamed session directory awaiting removal. `encodeSegment`
+* writes `~` only before four uppercase hexadecimal digits, so no encoded
+* session id contains this infix.
+*/
+const DELETION_RESIDUE_INFIX = "~deleting-";
+/**
+* Whether a directory entry name is deletion residue rather than a session directory.
+* @param name - one directory entry name inside a project directory.
+* @returns true for a renamed directory awaiting removal.
+*/
+function isDeletionResidue(name) {
+	return name.includes(DELETION_RESIDUE_INFIX);
+}
+/** {@link SessionDeletionReservation} over one JSONL session directory. */
+var JsonlSessionDeletionReservation = class {
+	owner;
+	id;
+	dir;
+	lease;
+	state = "held";
+	/** The in-flight deletion; `release` waits for it so the lock outlives the rename. */
+	deleting;
+	/**
+	* @param owner - backend bookkeeping updated when the reservation ends.
+	* @param id - the reserved session.
+	* @param dir - the session directory, absent when the session has no stored history.
+	* @param lease - the held kernel lock for `dir`.
+	*/
+	constructor(owner, id, dir, lease) {
+		this.owner = owner;
+		this.id = id;
+		this.dir = dir;
+		this.lease = lease;
+	}
+	/**
+	* Rename the session directory to residue, end the reservation, and remove the residue.
+	* @returns resolution after the rename and the reservation's release.
+	*/
+	delete() {
+		if (this.state !== "held") return Promise.reject(/* @__PURE__ */ new Error(`session "${this.id}": the deletion reservation is already ${this.state}`));
+		this.deleting ??= this.removeHistory();
+		return this.deleting;
+	}
+	async removeHistory() {
+		const dir = this.dir;
+		if (dir === void 0) {
+			this.state = "deleted";
+			await this.owner.endReservation(this.id, this.lease);
+			return;
+		}
+		const residue = `${dir}${DELETION_RESIDUE_INFIX}${randomBytes(6).toString("hex")}`;
+		await rename(dir, residue);
+		this.state = "deleted";
+		this.owner.forgetDeleted(this.id, dir);
+		await this.owner.endReservation(this.id, this.lease);
+		try {
+			await rm(residue, {
+				recursive: true,
+				force: true
+			});
+		} catch (error) {
+			this.owner.reportResidue(residue, error);
+		}
+	}
+	/**
+	* Release the reservation without touching the session directory. A
+	* deletion already in flight finishes first, so its lock covers the rename.
+	* @returns resolution once the claim and lock are released.
+	*/
+	async release() {
+		if (this.deleting !== void 0) try {
+			await this.deleting;
+		} catch (error) {}
+		if (this.state !== "held") return;
+		this.state = "released";
+		await this.owner.endReservation(this.id, this.lease);
+	}
+	/**
+	* Release the reservation; see {@link release}.
+	* @returns resolution once released.
+	*/
+	[Symbol.asyncDispose]() {
+		return this.release();
 	}
 };
 //#endregion
@@ -837,7 +986,7 @@ function fromHeaderLine(line) {
 }
 /** Type guard: a parsed first line is a well-formed session header. */
 function isHeaderLine(value) {
-	return typeof value === "object" && value !== null && !Array.isArray(value) && HEADER_REQUIRED_KEYS.every((key) => Object.hasOwn(value, key)) && Object.keys(value).every((key) => HEADER_KEYS.has(key)) && value.type === "session" && typeof value.version === "number" && typeof value.id === "string" && typeof value.createdAt === "number" && Number.isSafeInteger(value.createdAt) && value.createdAt >= 0 && !Object.is(value.createdAt, -0) && typeof value.delegationDepth === "number" && Number.isSafeInteger(value.delegationDepth) && value.delegationDepth >= 0 && !Object.is(value.delegationDepth, -0) && (value.cwd === void 0 || typeof value.cwd === "string" && isAbsolute(value.cwd)) && (value.parentSession === void 0 || typeof value.parentSession === "string") && typeof value.isSeeded === "boolean" && (value.origin === void 0 || value.origin === "subagent") && (value.agentPreset === void 0 || typeof value.agentPreset === "string");
+	return typeof value === "object" && value !== null && !Array.isArray(value) && HEADER_REQUIRED_KEYS.every((key) => Object.hasOwn(value, key)) && Object.keys(value).every((key) => HEADER_KEYS.has(key)) && value.type === "session" && typeof value.version === "number" && typeof value.id === "string" && typeof value.createdAt === "number" && Number.isSafeInteger(value.createdAt) && value.createdAt >= 0 && !Object.is(value.createdAt, -0) && typeof value.delegationDepth === "number" && Number.isSafeInteger(value.delegationDepth) && value.delegationDepth >= 0 && !Object.is(value.delegationDepth, -0) && (value.cwd === void 0 || typeof value.cwd === "string" && isAbsolute(value.cwd)) && (value.parentSession === void 0 || typeof value.parentSession === "string") && typeof value.isSeeded === "boolean" && (value.origin === void 0 || value.origin === "subagent" || value.origin === "side" || value.origin === "rewind") && (value.agentPreset === void 0 || typeof value.agentPreset === "string");
 }
 /**
 * Encode an arbitrary string as a single safe path segment, injectively over ALL JS (UTF-16)
@@ -914,6 +1063,14 @@ function projectDir(root, cwd) {
 function sessionDir(root, cwd, id) {
 	return join(projectDir(root, cwd), encodeSegment(id));
 }
+/* dsh-mobile session delete staging */
+function dshMobileIsDeleteStage(root, path, header) {
+	if (!path.includes(".deleting-")) return false;
+	const dir = dirname(path);
+	const suffix = /(?:\.deleting-[0-9a-z]+)+$/.exec(dir);
+	if (!suffix || !/^session-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(header.id)) return false;
+	return dir.slice(0, suffix.index) === sessionDir(root, header.cwd, header.id);
+}
 /**
 * Build one immutable Session format generation path.
 * @param root - the backend's session root directory.
@@ -943,16 +1100,104 @@ function logPath(root, cwd, id, compression) {
 * @param events - the batch to serialize, in log order.
 * @returns the batch's JSONL text; the writer adds the final newline.
 */
-function eventLines(events) {
-	return events.map(eventLine).join("\n");
+/* dsh-mobile compaction dedup (C5): avoid writing duplicate summary copies across compaction/summary.rawOutput and checkpoint user/message. */
+function dshMobileCollectCompactionSummaries(events, targetMap) {
+	if (!Array.isArray(events)) return targetMap;
+	for (const event of events) {
+		if (!event || event.type !== "compaction/summary") continue;
+		const data = event.data;
+		if (data && typeof data === "object" && !Array.isArray(data) && typeof data.compactionId === "string" && Array.isArray(data.summary)) {
+			targetMap.set(data.compactionId, data.summary);
+		}
+	}
+	return targetMap;
+}
+function dshMobileDeduplicateCompactionEncoded(encoded, compactionSummaries) {
+	if (!encoded || typeof encoded !== "object" || Array.isArray(encoded)) return encoded;
+	const data = encoded.data;
+	if (!data || typeof data !== "object" || Array.isArray(data)) return encoded;
+	if (encoded.type === "compaction/summary") {
+		const cid = data.compactionId;
+		const summary = data.summary;
+		if (typeof cid === "string" && Array.isArray(summary)) {
+			if (compactionSummaries) compactionSummaries.set(cid, summary);
+			if (data.rawOutput !== void 0 && isDeepStrictEqual(data.rawOutput, summary)) {
+				const nextData = { ...data };
+				delete nextData.rawOutput;
+				nextData.dshCompactDedup = { rawOutputSameAsSummary: true };
+				return { ...encoded, data: nextData };
+			}
+		}
+		return encoded;
+	}
+	if (encoded.type === "user/message" && compactionSummaries) {
+		const source = data.source;
+		if (source && typeof source === "object" && source.kind === "compact-checkpoint" && typeof source.compactionId === "string") {
+			const knownSummary = compactionSummaries.get(source.compactionId);
+			const content = data.content;
+			if (knownSummary !== void 0 && Array.isArray(content) && content.length === knownSummary.length + 2
+				&& content[0] && typeof content[0] === "object" && content[0].type === "text"
+				&& content[content.length - 1] && typeof content[content.length - 1] === "object" && content[content.length - 1].type === "text"
+				&& isDeepStrictEqual(content.slice(1, -1), knownSummary)) {
+				return {
+					...encoded,
+					data: {
+						...data,
+						content: [content[0], content[content.length - 1]],
+						dshCompactCheckpointRef: source.compactionId
+					}
+				};
+			}
+		}
+	}
+	return encoded;
+}
+function dshMobileHydrateCompactionRow(row, compactionSummaries) {
+	if (!row || typeof row !== "object" || Array.isArray(row)) return row;
+	const data = row.data;
+	if (!data || typeof data !== "object" || Array.isArray(data)) return row;
+	if (row.type === "compaction/summary") {
+		if (data.dshCompactDedup !== void 0) {
+			if (!Array.isArray(data.summary)) throw new Error("corrupt compact-dedup compaction/summary record");
+			const nextData = { ...data };
+			if (data.dshCompactDedup && data.dshCompactDedup.rawOutputSameAsSummary === true && nextData.rawOutput === void 0) {
+				nextData.rawOutput = structuredClone(data.summary);
+			}
+			delete nextData.dshCompactDedup;
+			row.data = nextData;
+		}
+		if (typeof row.data.compactionId === "string" && Array.isArray(row.data.summary)) {
+			compactionSummaries.set(row.data.compactionId, row.data.summary);
+		}
+		return row;
+	}
+	if (row.type === "user/message" && data.dshCompactCheckpointRef !== void 0) {
+		const cid = data.dshCompactCheckpointRef;
+		const knownSummary = typeof cid === "string" ? compactionSummaries.get(cid) : void 0;
+		if (knownSummary === void 0 || !Array.isArray(data.content) || data.content.length !== 2) {
+			throw new Error(`corrupt compaction checkpoint reference "${String(cid)}"`);
+		}
+		const nextData = {
+			...data,
+			content: [data.content[0], ...structuredClone(knownSummary), data.content[1]]
+		};
+		delete nextData.dshCompactCheckpointRef;
+		row.data = nextData;
+	}
+	return row;
+}
+function eventLines(events, committedSummaries) {
+	const workingSummaries = new Map(committedSummaries);
+	return events.map((event) => eventLine(event, workingSummaries)).join("\n");
 }
 /**
 * Serialize one current event as one JSONL record without its trailing newline.
 * @param event - current event to encode.
+* @param compactionSummaries - optional per-log compaction summary table.
 * @returns one physical JSON record.
 */
-function eventLine(event) {
-	return JSON.stringify(sessionFormatCatalog.encodeCurrentEvent(event));
+function eventLine(event, compactionSummaries) {
+	return JSON.stringify(dshMobileDeduplicateCompactionEncoded(sessionFormatCatalog.encodeCurrentEvent(event), compactionSummaries));
 }
 /**
 * Refuse a header carrying a format version this build does not read BEFORE
@@ -1009,6 +1254,7 @@ var SessionLogScanner = class {
 	fragmentBytes = 0;
 	inputBytes;
 	committedBytes;
+	dshCompactionSummaries = /* @__PURE__ */ new Map();
 	eventLine = 0;
 	issue;
 	finished = false;
@@ -1089,6 +1335,12 @@ var SessionLogScanner = class {
 			this.issue ??= issue;
 			return;
 		}
+		let hydrationError;
+		try {
+			dshMobileHydrateCompactionRow(decoded, this.dshCompactionSummaries);
+		} catch (error) {
+			hydrationError = error instanceof Error ? error : new Error(String(error));
+		}
 		try {
 			assertV4RowAdmission(decoded, KNOWN_SESSION_EVENT_TYPES);
 		} catch (error) {
@@ -1100,6 +1352,7 @@ var SessionLogScanner = class {
 			return;
 		}
 		try {
+			if (hydrationError !== void 0) throw hydrationError;
 			this.restore.decodeRow(decoded);
 		} catch (error) {
 			/* v8 ignore next -- every production Session format decoder rejects with Error. */
@@ -1141,7 +1394,7 @@ function privateZstdStream(stream) {
 	const candidate = stream;
 	const handle = candidate._handle;
 	const errorKey = Reflect.ownKeys(stream).find((key) => typeof key === "symbol" && key.description === "kError");
-	/* v8 ignore next -- one test runtime exposes one Node-private shape; the Node 22/24/26 matrix checks compatibility. */
+	/* v8 ignore next -- one test runtime exposes one Node-private shape; the Node 24/26 matrix checks compatibility. */
 	if (typeof handle !== "object" || handle === null || typeof handle.writeSync !== "function" || !(candidate._writeState instanceof Uint32Array) || candidate._writeState.length < 2 || typeof candidate._defaultFlushFlag !== "number" || errorKey === void 0 || candidate[errorKey] !== null) return void 0;
 	return {
 		stream,
@@ -1370,15 +1623,7 @@ async function compressZstdFrame(input) {
 	return zstdCompressAsync(input, CHECKSUM_OPTIONS);
 }
 /**
-* Decompress one complete frame and validate its checksum.
-* @param input - one structurally complete Zstandard frame.
-* @returns the frame plaintext.
-*/
-async function decompressZstdFrame(input) {
-	return zstdDecompressAsync(input);
-}
-/**
-* Select the shared private decoder when the running Node 22/24/26 shape is
+* Select the shared private decoder when the running Node 24/26 shape is
 * compatible, otherwise preserve correctness with the public one-shot API.
 * @returns a synchronous decoder with an implementation-independent lifecycle.
 */
@@ -1446,7 +1691,7 @@ const verificationScheduler = new VerificationScheduler();
 function workerSpawn(request) {
 	/* v8 ignore next 3 -- built-worker coverage owns the bundled path. */
 	if (!import.meta.url.endsWith(".ts")) return {
-		entry: new URL("./worker.cjs", import.meta.url),
+		entry: fileURLToPath(new URL("./worker.cjs", import.meta.url)),
 		options: {
 			workerData: request,
 			execArgv: []
@@ -1476,7 +1721,7 @@ function workerSpawn(request) {
 * @param expectedEventCount - exact logical event count expected after decoding.
 * @param expectedPrefix - verified physical prefix; an append tail may be present and is not validated.
 * @param signal - optional cancellation for scheduler wait and Worker execution.
-* @returns stable physical identity and digest observed by the worker.
+* @returns the worker's physical identity and digest after its natural zero exit.
 */
 function verifyCurrentGenerationInWorker(path, compression, expectedId, expectedEventCount, expectedPrefix, signal) {
 	return verificationScheduler.run(() => runVerificationWorker(path, compression, expectedId, expectedEventCount, expectedPrefix, signal), signal);
@@ -1493,6 +1738,7 @@ function runVerificationWorker(path, compression, expectedId, expectedEventCount
 	const worker = new Worker(entry, options);
 	return new Promise((resolve, reject) => {
 		let settled = false;
+		let success;
 		const cleanup = () => {
 			signal?.removeEventListener("abort", abort);
 		};
@@ -1521,17 +1767,16 @@ function runVerificationWorker(path, compression, expectedId, expectedEventCount
 				fail(error);
 				return;
 			}
-			settled = true;
-			cleanup();
-			worker.terminate().then(() => {
-				resolve(response.result);
-			}, (error) => {
-				reject(error instanceof Error ? error : new Error(String(error)));
-			});
+			success = response;
 		});
 		worker.once("error", fail);
 		worker.once("exit", (code) => {
-			if (!settled) fail(/* @__PURE__ */ new Error(`migration verifier exited before reporting a result (code ${code})`));
+			if (settled) return;
+			settled = true;
+			cleanup();
+			if (success === void 0) reject(/* @__PURE__ */ new Error(`migration verifier exited before reporting a result (code ${code})`));
+			else if (code !== 0) reject(/* @__PURE__ */ new Error(`migration verifier exited after reporting a result (code ${code})`));
+			else resolve(success.result);
 		});
 		const abort = () => {
 			fail(verifierAbortError(signal));
@@ -1686,6 +1931,7 @@ var MigratingJsonlRows = class {
 	fragmentBytes = 0;
 	rowIndex = 0;
 	issue;
+	dshCompactionSummaries = /* @__PURE__ */ new Map();
 	constructor(restore) {
 		this.restore = restore;
 	}
@@ -1731,6 +1977,7 @@ var MigratingJsonlRows = class {
 			if (typeof row === "object" && row !== null && row.type === "turn/end") throw this.issue;
 			return;
 		}
+		dshMobileHydrateCompactionRow(row, this.dshCompactionSummaries);
 		this.restore.decodeRow(row);
 	}
 };
@@ -1821,7 +2068,7 @@ async function verifyCurrentGeneration(path, compression, expectedId, expectedEv
 	});
 	if (generation.meta.id !== expectedId) throw new Error(`current session generation contains id "${generation.meta.id}", expected "${expectedId}"`);
 	if (generation.events.length !== expectedEventCount) throw new Error(`current session generation contains ${generation.events.length} events, expected ${expectedEventCount}`);
-	Session.fromRestore(generation.meta.id, generation.events, generation.meta, generation.inheritedEventCount, "detached", currentSessionMessageProjections);
+	validateSessionLog(generation.meta, generation.events, generation.inheritedEventCount, "detached", currentSessionMessageProjections);
 	assertCurrentAssistantStreams(generation.events);
 	return {
 		identity: snapshot.identity,
@@ -1913,10 +2160,12 @@ async function syncDirectory(path, internals) {
 /** Produce bounded JSONL chunks while yielding between main-thread encoding slices. */
 async function* encodeMigrationRows(artifact, format, signal) {
 	signal?.throwIfAborted();
+	const compactionSummaries = /* @__PURE__ */ new Map();
 	let lines = [];
 	let bytes = 0;
 	for (const value of artifact.events) {
-		const line = `${stringifyJson(format.encodeEvent(value), `migrated Session event ${value.seq}`)}\n`;
+		const encoded = dshMobileDeduplicateCompactionEncoded(format.encodeEvent(value), compactionSummaries);
+		const line = `${stringifyJson(encoded, `migrated Session event ${value.seq}`)}\n`;
 		const lineBytes = Buffer.byteLength(line);
 		if (bytes > 0 && bytes + lineBytes > MIGRATION_WORK_CHUNK_BYTES) {
 			yield Buffer.from(lines.join(""));
@@ -2018,7 +2267,7 @@ async function removeTemporary(path, primaryFailure, internals) {
 async function removeCommittedTemporary(path, internals) {
 	try {
 		await internals.fs.rm(path);
-	} catch {}
+	} catch (_redundantStageRemoveFailed) {}
 }
 /* dsh-mobile exclusive publish (F7): rename() silently replaces an existing target, so the
    EEXIST semantics link(2) gave us would vanish. Claim the destination with O_EXCL first:
@@ -2325,6 +2574,8 @@ function assertZstdHeaderFrame(plaintext) {
 }
 /** Loader schema for the JSONL artifact's physical encoding. */
 const JsonlCompressionSchema = z.union([z.const("zstd"), z.const("none")]).default(DEFAULT_COMPRESSION);
+/** Default maximum listing filesystem operations in flight per backend. */
+const DEFAULT_LIST_CONCURRENCY = 3;
 /** Deep-freeze acyclic stored JSON; its arrays contain only indexed JSON values. */
 function freezeStoredEvent(event) {
 	const pending = [event];
@@ -2352,7 +2603,7 @@ function freezeStoredEvents(events) {
 }
 /** Build the stat-derived best-effort change token shared by full and lightweight reads. */
 function fileRevision(identity) {
-	return SessionPersistenceRevision([
+	return brandString([
 		identity.dev,
 		identity.ino,
 		identity.size,
@@ -2360,9 +2611,62 @@ function fileRevision(identity) {
 		identity.ctimeNs
 	].join(":"));
 }
+/**
+* Fingerprint a generation corpus independently of listing order.
+* @param revisions - each generation path with its file revision or `missing`.
+* @returns the hex digest.
+*/
+function corpusDigest(revisions) {
+	const hash = createHash("sha256");
+	const byPath = new Map(revisions);
+	for (const path of [...byPath.keys()].sort()) hash.update(JSON.stringify([path, byPath.get(path)]));
+	return hash.digest("hex");
+}
 /** Whether a filesystem error means absence; every non-ENOENT failure must surface. */
 function isENOENT(error) {
 	return error?.code === "ENOENT";
+}
+/**
+* Select the numerically highest canonical generation of one encoding in a Session directory.
+* @param dir - the Session directory.
+* @param entries - its entries.
+* @param compression - the encoding whose generation filenames count.
+* @returns the generation path and version, or `undefined` when none exists.
+*/
+function latestGeneration(dir, entries, compression) {
+	let latest;
+	for (const entry of entries) {
+		const version = parseGenerationLogFilename(entry.name, compression);
+		if (version !== void 0 && (latest === void 0 || version > latest.version)) latest = {
+			path: join(dir, entry.name),
+			version
+		};
+	}
+	return latest;
+}
+/**
+* Run `task` over `items` through the backend's shared listing limiter and
+* settle every call. Callers consume the outcomes in input order, so the first
+* failure they report matches a sequential loop whatever the completion order.
+* A limited task must never wait on the same limiter.
+* @param limit - the backend's shared listing limiter.
+* @param items - inputs in their sequential order.
+* @param task - per-item operation.
+* @returns one outcome per item, in input order.
+*/
+function settleLimited(limit, items, task) {
+	return Promise.allSettled(items.map((item) => limit(() => task(item))));
+}
+/**
+* Unwrap outcomes from {@link settleLimited}, rethrowing the first rejection in input order.
+* @param outcomes - outcomes in input order.
+* @returns the fulfilled values in input order.
+*/
+function settledValues(outcomes) {
+	return outcomes.map((outcome) => {
+		if (outcome.status === "rejected") throw outcome.reason;
+		return outcome.value;
+	});
 }
 /** Whether a filesystem-owned failure should retain its original errno and path. */
 function isErrnoException(error) {
@@ -2394,23 +2698,23 @@ function waitWithAbort(operation, signal) {
 	});
 }
 /**
-* The JSONL persistence backend. Load as a plugin; it registers as
-* `ctx.sessionPersistence`. Sessions materialize lazily: a created session is
+* JSONL Session persistence with historical-format migration.
+* Sessions materialize lazily: a created session is
 * visible to this process immediately, reaches disk on its first append or
 * flush, and never existed if the process crashes before that.
 */
 var JsonlSessionPersistence = class extends SessionPersistence {
 	config;
-	static Config = z.object({
-		root: z.string().required(),
-		compression: JsonlCompressionSchema
-	});
-	/** Backend label for diagnostics and effects; shadows `Service.name` without changing the service key. */
-	name = "session-persistence-jsonl";
+	tracker;
 	root;
 	compression;
+	/**
+	* Bounds directory, header, and stat I/O across every concurrent listing of
+	* this backend (`list()`, the root encoding check, historical fingerprints).
+	* Queued tasks of a cancelled listing run and reject at their signal check.
+	*/
+	listLimit;
 	rootEncodingCheck;
-	tracker = new JsonlBackendTracker(this.name);
 	generationFormat;
 	/**
 	* Bounded LRU of parsed, validated stored logs keyed by session id and
@@ -2420,15 +2724,51 @@ var JsonlSessionPersistence = class extends SessionPersistence {
 	* revision guard.
 	*/
 	coldLogMemo = /* @__PURE__ */ new Map();
+	/**
+	* Replace the header cache on complete listings only. A matching path and stat revision can reuse
+	* the identity check because generation headers are never rewritten in place. Metadata cannot detect
+	* arbitrary byte changes.
+	*/
+	listedHeaders = /* @__PURE__ */ new Map();
 	/** One joinable decode/migration operation per selected historical Session file revision. */
 	migrationPreparations = /* @__PURE__ */ new Map();
-	constructor(ctx, config) {
-		super(ctx);
+	/** Bookkeeping that deletion reservations update when they end. */
+	deletionOwner = {
+		endReservation: async (id, lease) => {
+			try {
+				await lease?.release();
+			} finally {
+				this.tracker.releaseClaim(id);
+				this.tracker.dropDeletion(id);
+			}
+		},
+		forgetDeleted: (id, dir) => {
+			this.coldLogMemo.delete(id);
+			for (const path of this.listedHeaders.keys()) if (dirname(path) === dir) this.listedHeaders.delete(path);
+			this.notifyFlushed(id);
+		},
+		reportResidue: (path, error) => {
+			this.ctx.logger.warn(`${name}: deleted session residue "${path}" remains until a later listing removes it: ${String(error)}`);
+		}
+	};
+	/**
+	* @param ctx - context used for scoped diagnostics and filesystem reads.
+	* @param config - JSONL root, physical encoding, and listing concurrency.
+	* @param tracker - handle bookkeeping; omitted creates bookkeeping for legacy reads.
+	*/
+	constructor(ctx, config, tracker = new JsonlBackendTracker("session-persistence-jsonl")) {
+		const root = resolve(config.root);
+		super(ctx, {
+			kind: "jsonl",
+			root
+		});
 		this.config = config;
+		this.tracker = tracker;
 		/* v8 ignore next 5 -- generated catalog and Session source share one build-time version owner. */
 		if (sessionFormatCatalog.currentVersion !== SESSION_FORMAT_VERSION) throw new Error(`session-persistence-jsonl: format catalog v${sessionFormatCatalog.currentVersion} does not match Session v${SESSION_FORMAT_VERSION}`);
-		this.root = resolve(config.root);
+		this.root = root;
 		this.compression = config.compression ?? DEFAULT_COMPRESSION;
+		this.listLimit = pLimit(config.listConcurrency ?? DEFAULT_LIST_CONCURRENCY);
 		this.generationFormat = {
 			currentVersion: sessionFormatCatalog.currentVersion,
 			encodeHeader: (header, inheritedEventCount) => sessionFormatCatalog.encodeCurrentHeader(header, inheritedEventCount),
@@ -2436,7 +2776,6 @@ var JsonlSessionPersistence = class extends SessionPersistence {
 			isUnsupportedMigrationError: (error) => error instanceof SessionFormatUnsupportedMigrationError
 		};
 		this.assertUsableRoot();
-		this.tracker.install(ctx);
 	}
 	/**
 	* Refusal-diagnostics hook: the absolute target path, without touching the filesystem.
@@ -2450,29 +2789,111 @@ var JsonlSessionPersistence = class extends SessionPersistence {
 		};
 	}
 	/**
+	* Prepare logical history while the caller retains Session write ownership.
+	* @param id - stored Session identity.
+	* @param signal - optional cancellation for decoding and destination publication.
+	* @returns a commit operation that validates related sources before publishing the history.
+	*/
+	async prepare(id, signal) {
+		await this.ensureRootEncoding();
+		signal?.throwIfAborted();
+		const stored = await this.requireStoredLog(id, signal);
+		const snapshot = {
+			header: stored.meta,
+			inheritedEventCount: stored.inheritedEventCount,
+			events: stored.events
+		};
+		return { commit: async (publish) => {
+			signal?.throwIfAborted();
+			if (stored.status === "prepared") await stored.validateRelatedSources();
+			signal?.throwIfAborted();
+			await publish(snapshot);
+		} };
+	}
+	/**
+	* Check whether a JSONL artifact occupies the Session identity.
+	* @param id - stored Session identity.
+	* @returns whether the artifact exists.
+	*/
+	async hasStoredJsonl(id) {
+		await this.ensureRootEncoding();
+		return await this.findLog(id) !== void 0;
+	}
+	/**
 	* Create a new stored session and take its write ownership. The session is
 	* visible to this process immediately; the physical artifact appears on the
-	* first append or flush.
+	* first append or flush. With a fork source, the backend waits for an open
+	* writer of the parent to store its accepted events, reads the parent's
+	* first `endSeq` stored events, and writes them followed by the continuation
+	* into the child artifact before creation resolves.
 	* @param header - the immutable header to store; must be losslessly
 	*   JSON-serializable with a non-negative safe-integer `createdAt`.
-	* @param options - optional cancellation.
+	* @param options - optional cancellation, inherited prefix length, and fork source.
 	* @returns the owned write handle.
+	* @throws {SessionPersistenceNotFoundError} when the fork parent does not exist.
+	* @throws {HarnessError} with `SESSION_FORK_PREFIX_NOT_PERSISTED` when the parent stores fewer than `endSeq` events,
+	*   and with `SESSION_FORK_INHERITED_COUNT_MISMATCH`, before the parent is read, when a seeded header's
+	*   inherited count differs from `endSeq`.
 	*/
 	async create(header, options) {
 		options?.signal?.throwIfAborted();
 		const snapshot = materializeCreateHeader(header);
+		const source = options?.parentSource;
 		toHeaderLine(snapshot, options?.inheritedEventCount);
+		if (source !== void 0) {
+			const mismatch = checkForkSource(snapshot.id, snapshot, options?.inheritedEventCount, source);
+			if (mismatch !== void 0) throw new HarnessError(mismatch, SESSION_FORK_INHERITED_COUNT_MISMATCH);
+		}
 		const inheritedEventCount = SessionLogOffset(options?.inheritedEventCount ?? 0);
 		await this.ensureRootEncoding();
 		options?.signal?.throwIfAborted();
 		if (this.tracker.hasPending(snapshot.id) || await this.findLog(snapshot.id, options?.signal) !== void 0) throw new SessionAlreadyExistsError(snapshot.id);
 		options?.signal?.throwIfAborted();
 		this.tracker.registerCreated(snapshot, inheritedEventCount);
-		return this.tracker.adopt(new JsonlSessionHandle(this, snapshot.id, snapshot, "write", {
+		if (options?.parentSource === void 0) return this.tracker.adopt(new JsonlSessionHandle(this, snapshot.id, snapshot, "write", {
 			cursor: 0,
 			materialized: false,
 			inheritedEventCount
 		}));
+		const forkSource = options.parentSource;
+		let prefix;
+		try {
+			prefix = await this.forkPrefix(forkSource.sessionId, forkSource.endSeq, options.signal);
+		} catch (error) {
+			this.tracker.releaseClaim(snapshot.id);
+			throw error;
+		}
+		const handle = this.tracker.adopt(new JsonlSessionHandle(this, snapshot.id, snapshot, "write", {
+			cursor: 0,
+			materialized: false,
+			inheritedEventCount
+		}));
+		try {
+			const history = [...prefix, ...forkSource.continuation];
+			if (history.length === 0) await handle.flush(options);
+			else await handle.append(history, options);
+			return handle;
+		} catch (error) {
+			try {
+				await handle.close();
+			} catch (closeError) {
+				throw new AggregateError([error, closeError], "Fork creation and handle cleanup failed");
+			}
+			throw error;
+		}
+	}
+	/**
+	* Read the stored prefix a fork child inherits, after an open writer of the
+	* parent has stored its accepted events. Settling that writer materializes a
+	* parent created in this process, so the parent's stored log exists whenever
+	* the parent does.
+	*/
+	async forkPrefix(parentId, endSeq, signal) {
+		await this.tracker.settleWriter(parentId);
+		signal?.throwIfAborted();
+		const stored = (await this.requireStoredLog(parentId, signal)).events;
+		if (endSeq > stored.length) throw new HarnessError(`Parent Session "${parentId}" is not persisted through ${endSeq} events`, "SESSION_FORK_PREFIX_NOT_PERSISTED");
+		return stored.slice(0, endSeq);
 	}
 	/**
 	* Open an existing stored session for `read` or single-writer `write`.
@@ -2484,6 +2905,8 @@ var JsonlSessionPersistence = class extends SessionPersistence {
 	async open(id, access, options) {
 		options?.signal?.throwIfAborted();
 		await this.ensureRootEncoding();
+		options?.signal?.throwIfAborted();
+		if (access === "read") await this.tracker.closeCompletion(id);
 		options?.signal?.throwIfAborted();
 		const pending = this.tracker.pendingOf(id);
 		if (access === "read") {
@@ -2534,19 +2957,32 @@ var JsonlSessionPersistence = class extends SessionPersistence {
 				primed: stored
 			}, lease));
 		} catch (error) {
-			/* v8 ignore next -- typed backends and fs reject with Error */
-			const failure = error instanceof Error ? error : new Error(String(error));
-			let releaseFailure;
-			try {
-				await lease?.release();
-			} catch (raw) {
-				/* v8 ignore next -- lock releases reject with Error */
-				releaseFailure = raw instanceof Error ? raw : new Error(String(raw));
-			}
-			this.tracker.releaseClaim(id);
-			if (releaseFailure !== void 0) throw new AggregateError([failure, releaseFailure], `session "${id}": write open failed and its lock release failed`);
-			throw failure;
+			throw await this.rollbackWriteClaim(id, lease, error, "write open");
 		}
+	}
+	/**
+	* Free a failed operation's in-process claim no matter how the kernel-lock
+	* release fares, keeping the original diagnostic: a release failure joins
+	* it instead of replacing it.
+	* @param id - the claimed session.
+	* @param lease - the kernel lock taken so far, if any.
+	* @param error - the operation's failure.
+	* @param operation - the failed operation, for the joined diagnostic.
+	* @returns the error to throw.
+	*/
+	async rollbackWriteClaim(id, lease, error, operation) {
+		/* v8 ignore next -- typed backends and fs reject with Error */
+		const failure = error instanceof Error ? error : new Error(String(error));
+		let releaseFailure;
+		try {
+			await lease?.release();
+		} catch (raw) {
+			/* v8 ignore next -- lock releases reject with Error */
+			releaseFailure = raw instanceof Error ? raw : new Error(String(raw));
+		}
+		this.tracker.releaseClaim(id);
+		if (releaseFailure !== void 0) return new AggregateError([failure, releaseFailure], `session "${id}": ${operation} failed and its lock release failed`);
+		return failure;
 	}
 	/**
 	* Flush every active write handle in one durability barrier; see the seam
@@ -2574,15 +3010,19 @@ var JsonlSessionPersistence = class extends SessionPersistence {
 		};
 		const selected = await this.findLog(id, options?.signal);
 		if (selected === void 0) return void 0;
-		const header = await this.readGenerationHeader(selected, id, options?.signal);
-		if (header === void 0) return void 0;
+		const metadata = await this.readGenerationHeader(selected, id, options?.signal);
+		if (metadata === void 0) return void 0;
 		try {
 			const identity = await stat(selected.sourcePath, { bigint: true });
 			options?.signal?.throwIfAborted();
 			return {
-				header,
-				revision: selected.sourceVersion < SESSION_FORMAT_VERSION ? SessionPersistenceRevision(`${fileRevision(identity)}:${await this.historicalCorpusRevision(options?.signal)}`) : fileRevision(identity),
-				sizeBytes: Number(identity.size)
+				...metadata,
+				revision: selected.sourceVersion < SESSION_FORMAT_VERSION ? brandString(`${fileRevision(identity)}:${await this.historicalCorpusRevision(options?.signal)}`) : fileRevision(identity),
+				sizeBytes: Number(identity.size),
+				location: {
+					kind: "jsonl",
+					path: selected.sourcePath
+				}
 			};
 		} catch (error) {
 			options?.signal?.throwIfAborted();
@@ -2601,23 +3041,21 @@ var JsonlSessionPersistence = class extends SessionPersistence {
 		const snapshots = [];
 		const listed = /* @__PURE__ */ new Set();
 		const pending = [...this.tracker.pendingEntries()];
-		const artifacts = await this.listArtifacts(signal);
-		const corpusRevision = artifacts.some((artifact) => artifact.sourceVersion < SESSION_FORMAT_VERSION) ? await this.historicalCorpusRevision(signal) : void 0;
+		const { artifacts, revisions } = await this.listArtifacts(signal);
+		const corpusRevision = artifacts.some((artifact) => artifact.sourceVersion < SESSION_FORMAT_VERSION) ? corpusDigest(revisions) : void 0;
 		for (const artifact of artifacts) {
-			signal?.throwIfAborted();
-			try {
-				const identity = await stat(artifact.path, { bigint: true });
-				signal?.throwIfAborted();
-				listed.add(artifact.header.id);
-				snapshots.push({
-					header: artifact.header,
-					revision: artifact.sourceVersion < SESSION_FORMAT_VERSION ? SessionPersistenceRevision(`${fileRevision(identity)}:${corpusRevision}`) : fileRevision(identity),
-					sizeBytes: Number(identity.size)
-				});
-			} catch (error) {
-				signal?.throwIfAborted();
-				if (!isENOENT(error)) throw error;
-			}
+			const { identity } = artifact;
+			listed.add(artifact.header.id);
+			snapshots.push({
+				header: { ...artifact.header },
+				formatStatus: artifact.formatStatus,
+				revision: artifact.sourceVersion < SESSION_FORMAT_VERSION ? brandString(`${fileRevision(identity)}:${corpusRevision}`) : fileRevision(identity),
+				sizeBytes: Number(identity.size),
+				location: {
+					kind: "jsonl",
+					path: artifact.path
+				}
+			});
 		}
 		for (const [id, entry] of pending) if (!listed.has(id)) snapshots.push({
 			header: entry.header,
@@ -2626,8 +3064,63 @@ var JsonlSessionPersistence = class extends SessionPersistence {
 		signal?.throwIfAborted();
 		return snapshots;
 	}
+	/**
+	* Report the optional operations this backend supports.
+	* @returns `delete: true`.
+	*/
+	capabilities() {
+		return { delete: true };
+	}
+	/**
+	* Claim the session in this process and take its kernel write lock without
+	* waiting; a session with no stored directory takes only the claim.
+	* @param id - the session to reserve.
+	* @param options - optional cancellation.
+	* @returns the held reservation.
+	* @throws {SessionAlreadyOwnedError} when a writer or another reservation
+	*   holds the session in this process, or another process holds its lock.
+	* @throws {Error} when the selected log names a different session, which a
+	*   case-insensitive filesystem produces for an id the caller mistyped.
+	*/
+	async reserveDeletion(id, options) {
+		options?.signal?.throwIfAborted();
+		await this.ensureRootEncoding();
+		options?.signal?.throwIfAborted();
+		this.tracker.claimWrite(id);
+		let lease;
+		try {
+			const resolved = await this.findLog(id, options?.signal);
+			const dir = resolved === void 0 ? void 0 : dirname(resolved.currentPath);
+			if (dir !== void 0) lease = await this.acquireLease(id, void 0, dir);
+			const stored = resolved === void 0 ? void 0 : await this.readListedHeader(resolved, options?.signal);
+			if (stored !== void 0 && stored.header.id !== id) throw new Error(`session "${id}": deletion refused because the stored log names session "${stored.header.id}"`);
+			options?.signal?.throwIfAborted();
+			const reservation = new JsonlSessionDeletionReservation(this.deletionOwner, id, dir, lease);
+			this.tracker.adoptDeletion(reservation, id);
+			return reservation;
+		} catch (error) {
+			throw await this.rollbackWriteClaim(id, lease, error, "deletion reservation");
+		}
+	}
+	/**
+	* Remove one deletion residue directory. Residue is invisible to every
+	* lookup, so a failed removal is only logged and a later listing retries it.
+	* @param path - the residue directory.
+	*/
+	async removeResidue(path) {
+		try {
+			await rm(path, {
+				recursive: true,
+				force: true
+			});
+		} catch (error) {
+			this.deletionOwner.reportResidue(path, error);
+		}
+	}
 	/** Resolve and read one stored log, refusing loudly when the artifact is absent. */
 	async requireStoredLog(id, signal) {
+		await this.tracker.closeCompletion(id);
+		signal?.throwIfAborted();
 		const selected = await this.findLog(id, signal);
 		if (selected === void 0) throw new SessionPersistenceNotFoundError(id);
 		if (selected.sourceVersion < SESSION_FORMAT_VERSION) {
@@ -2711,10 +3204,10 @@ var JsonlSessionPersistence = class extends SessionPersistence {
 		let prepared;
 		let validateRelatedSources;
 		try {
-			const children = async () => (await this.listArtifacts(signal)).filter((source) => source.header.origin === "subagent" && source.header.parentSession === id);
+			const children = async () => (await this.listArtifacts(signal)).artifacts.filter((source) => source.header.origin === "subagent" && source.header.parentSession === id);
 			const sources = await children();
 			const related = await prepareCatalogFacts(id, sources, this.compression, signal);
-			for (const failure of related.failures) this.ctx.logger.warn(`${this.name}: session "${id}" catalog retained a child with unknown descriptor (raw log: ${failure.path}): ${String(failure.error)}`);
+			for (const failure of related.failures) this.ctx.logger.warn(`${name}: session "${id}" catalog retained a child with unknown descriptor (raw log: ${failure.path}): ${String(failure.error)}`);
 			const membership = sources.map((source) => source.path).sort();
 			validateRelatedSources = async () => {
 				const current = (await children()).map((source) => source.path).sort();
@@ -2790,6 +3283,7 @@ var JsonlSessionPersistence = class extends SessionPersistence {
 			revision: fileRevision(identity)
 		};
 		this.memoizeStoredLog(id, published);
+		this.notifyFlushed(id);
 		return published;
 	}
 	/** Translate generation-layer failures into the persistence seam's error vocabulary. */
@@ -2896,14 +3390,15 @@ var JsonlSessionPersistence = class extends SessionPersistence {
 	* @param isMaterialized - whether the session already has a durable artifact.
 	* @param inheritedEventCount - the exact fork-inherited prefix length written into a materializing header line.
 	*/
-	async persistBatch(header, events, isMaterialized, inheritedEventCount) {
+	async persistBatch(header, events, isMaterialized, inheritedEventCount, compactionSummaries) {
 		this.coldLogMemo.delete(header.id);
 		await this.ensureRootEncoding();
-		if (isMaterialized) await this.appendLines(header, events);
+		if (isMaterialized) await this.appendLines(header, events, compactionSummaries);
 		else {
 			await this.materialize(header, inheritedEventCount, events);
 			this.tracker.materialized(header.id);
 		}
+		this.notifyFlushed(header.id);
 	}
 	/**
 	* Materialize a header-only artifact for an explicitly durable empty session.
@@ -2915,6 +3410,7 @@ var JsonlSessionPersistence = class extends SessionPersistence {
 		await this.ensureRootEncoding();
 		await this.materialize(header, inheritedEventCount, []);
 		this.tracker.materialized(header.id);
+		this.notifyFlushed(header.id);
 	}
 	/**
 	* Truncate a torn physical tail durably before this session's first new append.
@@ -2924,7 +3420,7 @@ var JsonlSessionPersistence = class extends SessionPersistence {
 	async truncateTornTail(header, truncateTo) {
 		this.coldLogMemo.delete(header.id);
 		await this.repair(header, truncateTo);
-		this.ctx.logger.warn(`${this.name}: session "${header.id}" recovered from a torn tail; incomplete tail bytes were discarded`);
+		this.ctx.logger.warn(`${name}: session "${header.id}" recovered from a torn tail; incomplete tail bytes were discarded`);
 	}
 	/**
 	* Whether this process still tracks a created-but-unmaterialized session.
@@ -3032,58 +3528,124 @@ var JsonlSessionPersistence = class extends SessionPersistence {
 	}
 	/** Enumerate selected physical generations without interpreting their headers or bodies. */
 	async listGenerations(signal) {
-		const sources = [];
-		for (const project of await this.listProjectDirs(signal)) for (const dir of await this.listSessionDirs(project, signal)) {
+		return (await this.mapSessionDirectories((dir) => {
 			signal?.throwIfAborted();
-			const selected = await this.resolveGenerationInDirectory(dir, signal);
-			if (selected !== void 0) sources.push(selected);
+			return this.resolveGenerationInDirectory(dir, signal);
+		}, signal)).filter((source) => source !== void 0);
+	}
+	/**
+	* Apply `task` to every Session directory through the shared listing
+	* limiter. Results and the first failure follow the sequential
+	* project-then-directory order; a project whose listing fails ends the
+	* traversal after the directories of the projects before it.
+	* @param task - per-directory operation; must not wait on the listing limiter.
+	* @param signal - optional cancellation for directory listings.
+	* @returns per-directory results in traversal order.
+	*/
+	async mapSessionDirectories(task, signal) {
+		const limit = this.listLimit;
+		const projects = await settleLimited(limit, await limit(() => this.listProjectDirs(signal)), (project) => this.listSessionDirs(project, signal));
+		const dirs = [];
+		let projectFailure;
+		for (const outcome of projects) {
+			if (outcome.status === "rejected") {
+				projectFailure = outcome;
+				break;
+			}
+			for (const dir of outcome.value) dirs.push(dir);
 		}
-		return sources;
+		const results = settledValues(await settleLimited(limit, dirs, task));
+		if (projectFailure !== void 0) throw projectFailure.reason;
+		return results;
 	}
 	/** Historical logical events depend on the corpus, including members with unreadable headers. */
 	async historicalCorpusRevision(signal) {
-		const paths = (await this.listGenerations(signal)).map((source) => source.sourcePath).sort();
-		const hash = createHash("sha256");
-		for (const path of paths) {
+		const paths = (await this.listGenerations(signal)).map((source) => source.sourcePath);
+		const entries = settledValues(await settleLimited(this.listLimit, paths, async (path) => {
 			signal?.throwIfAborted();
-			let revision;
 			try {
-				revision = fileRevision(await stat(path, { bigint: true }));
+				return [path, fileRevision(await stat(path, { bigint: true }))];
 			} catch (error) {
 				if (!isENOENT(error)) throw error;
-				revision = "missing";
+				return [path, "missing"];
 			}
-			hash.update(JSON.stringify([path, revision]));
-		}
+		}));
 		signal?.throwIfAborted();
-		return hash.digest("hex");
+		return corpusDigest(entries);
 	}
+	/**
+	* Read every listed Session's generation header with one stat per generation.
+	* @param signal - optional cancellation.
+	* @returns the readable artifacts, and the revision of every generation
+	*   (`missing` when it vanished) for {@link corpusDigest}.
+	*/
 	async listArtifacts(signal) {
 		signal?.throwIfAborted();
-		await this.ensureRootEncoding();
-		signal?.throwIfAborted();
-		const artifacts = [];
-		const ids = /* @__PURE__ */ new Set();
-		for (const selected of await this.listGenerations(signal)) {
+		const generations = await this.listCheckedGenerations(signal);
+		const previous = this.listedHeaders;
+		const listed = /* @__PURE__ */ new Map();
+		const headers = await settleLimited(this.listLimit, generations, async (selected) => {
 			signal?.throwIfAborted();
-			let header;
+			let identity;
 			try {
-				header = await this.readGenerationHeader(selected, void 0, signal);
+				identity = await stat(selected.sourcePath, { bigint: true });
 			} catch (error) {
-				if (error instanceof SessionFormatUnsupportedError || error instanceof SessionPersistenceCorruptionError) continue;
-				throw error;
+				signal?.throwIfAborted();
+				if (!isENOENT(error)) throw error;
+				return {
+					selected,
+					revision: "missing",
+					identity: void 0,
+					metadata: void 0
+				};
 			}
-			if (header === void 0) continue;
-			if (ids.has(header.id)) throw new Error(`duplicate JSONL session id "${header.id}" appears in multiple project directories`);
-			ids.add(header.id);
+			signal?.throwIfAborted();
+			const revision = fileRevision(identity);
+			const memo = previous.get(selected.sourcePath);
+			const metadata = memo !== void 0 && memo.revision === revision ? memo.metadata : await this.readListedHeader(selected, signal);
+			listed.set(selected.sourcePath, {
+				revision,
+				metadata
+			});
+			return {
+				selected,
+				revision,
+				identity,
+				metadata
+			};
+		});
+		const artifacts = [];
+		const revisions = [];
+		const ids = /* @__PURE__ */ new Set();
+		for (const outcome of headers) {
+			if (outcome.status === "rejected") throw outcome.reason;
+			const { selected, revision, identity, metadata } = outcome.value;
+			revisions.push([selected.sourcePath, revision]);
+			if (identity === void 0 || metadata === void 0) continue;
+			if (ids.has(metadata.header.id)) throw new Error(`duplicate JSONL session id "${metadata.header.id}" appears in multiple project directories`);
+			ids.add(metadata.header.id);
 			artifacts.push({
-				header,
+				...metadata,
 				path: selected.sourcePath,
-				sourceVersion: selected.sourceVersion
+				sourceVersion: selected.sourceVersion,
+				identity
 			});
 		}
 		signal?.throwIfAborted();
-		return artifacts;
+		this.listedHeaders = listed;
+		return {
+			artifacts,
+			revisions
+		};
+	}
+	/** Read one listed generation header; an unsupported or corrupt log is not a listed Session. */
+	async readListedHeader(selected, signal) {
+		try {
+			return await this.readGenerationHeader(selected, void 0, signal);
+		} catch (error) {
+			if (error instanceof SessionFormatUnsupportedError || error instanceof SessionPersistenceCorruptionError) return;
+			throw error;
+		}
 	}
 	/** Read and translate one selected generation header without inspecting its body. */
 	async readGenerationHeader(selected, expectedId, signal) {
@@ -3118,8 +3680,12 @@ var JsonlSessionPersistence = class extends SessionPersistence {
 		}
 		if (result.status === "malformed") return void 0;
 		const header = this.currentHeader(result.header);
+		if (expectedId === void 0 && dshMobileIsDeleteStage(this.root, selected.sourcePath, header)) return void 0;
 		await this.assertStoredIdentity(selected.sourcePath, selected.sourceVersion, header, expectedId, signal);
-		return header;
+		return {
+			header,
+			formatStatus: result.status
+		};
 	}
 	/** Convert format-catalog string identities to current branded Session metadata. */
 	currentHeader(header) {
@@ -3127,10 +3693,10 @@ var JsonlSessionPersistence = class extends SessionPersistence {
 		if (header.version !== SESSION_FORMAT_VERSION) throw new Error(`format catalog returned non-current logical header v${header.version}`);
 		return {
 			version: SESSION_FORMAT_VERSION,
-			id: SessionId(header.id),
+			id: brandString(header.id),
 			createdAt: header.createdAt,
 			...header.cwd === void 0 ? {} : { cwd: header.cwd },
-			...header.parentSession === void 0 ? {} : { parentSession: SessionId(header.parentSession) },
+			...header.parentSession === void 0 ? {} : { parentSession: brandString(header.parentSession) },
 			isSeeded: header.isSeeded,
 			...header.origin === void 0 ? {} : { origin: header.origin },
 			delegationDepth: header.delegationDepth,
@@ -3193,7 +3759,7 @@ var JsonlSessionPersistence = class extends SessionPersistence {
 		await this.syncDirPosix(dir);
 		try {
 			await rm(tmp, { force: true });
-		} catch {}
+		} catch (_redundantTempRemoveFailed) {}
 	}
 	/* v8 ignore stop */
 	/* v8 ignore start -- native Windows coverage exercises this integration path */
@@ -3237,8 +3803,8 @@ var JsonlSessionPersistence = class extends SessionPersistence {
 		return Buffer.concat([headerFrame, eventFrame]);
 	}
 	/** Encode one durable append batch in the configured physical representation. */
-	async encodeEventBatch(events) {
-		const body = eventLines(events) + "\n";
+	async encodeEventBatch(events, compactionSummaries) {
+		const body = eventLines(events, compactionSummaries) + "\n";
 		return this.compression === "zstd" ? compressZstdFrame(body) : body;
 	}
 	/** fsync a POSIX directory so a just-created/renamed entry is crash-durable. */
@@ -3257,8 +3823,8 @@ var JsonlSessionPersistence = class extends SessionPersistence {
 	* previous size before rethrowing because the unchanged cursor will retry the
 	* batch; leaving partial bytes would create duplicate sequence numbers.
 	*/
-	async appendLines(meta, events) {
-		const content = await this.encodeEventBatch(events);
+	async appendLines(meta, events, compactionSummaries) {
+		const content = await this.encodeEventBatch(events, compactionSummaries);
 		const path = logPath(this.root, meta.cwd, meta.id, this.compression);
 		const handle = await open(path, "a");
 		let closed = false;
@@ -3354,7 +3920,7 @@ var JsonlSessionPersistence = class extends SessionPersistence {
 				try {
 					const first = scanZstdFrames(content, 1).frames[0];
 					if (first === void 0) continue;
-					const plaintext = await decompressZstdFrame(content.subarray(first.start, first.end));
+					const plaintext = zstdDecompressSync(content.subarray(first.start, first.end));
 					signal?.throwIfAborted();
 					assertZstdHeaderFrame(plaintext);
 					return plaintext.subarray(0, -1).toString("utf8");
@@ -3379,21 +3945,9 @@ var JsonlSessionPersistence = class extends SessionPersistence {
 			throw error;
 		}
 		signal?.throwIfAborted();
-		const generations = [];
-		const opposite = [];
-		for (const entry of entries) {
-			const version = parseGenerationLogFilename(entry.name, this.compression);
-			if (version !== void 0) {
-				generations.push({
-					path: join(dir, entry.name),
-					version
-				});
-				continue;
-			}
-			if (parseGenerationLogFilename(entry.name, this.oppositeCompression()) !== void 0) opposite.push(join(dir, entry.name));
-		}
-		if (opposite.length > 0) throw this.encodingMismatch(opposite[0]);
-		const latest = generations.sort((left, right) => right.version - left.version)[0];
+		const incompatible = latestGeneration(dir, entries, this.oppositeCompression());
+		if (incompatible !== void 0) throw this.encodingMismatch(incompatible.path);
+		const latest = latestGeneration(dir, entries, this.compression);
 		if (latest === void 0) return void 0;
 		return {
 			sourcePath: latest.path,
@@ -3469,7 +4023,7 @@ var JsonlSessionPersistence = class extends SessionPersistence {
 			signal?.throwIfAborted();
 			const entries = await readdir(this.root, { withFileTypes: true });
 			signal?.throwIfAborted();
-			return entries.filter((e) => e.isDirectory()).map((e) => join(this.root, e.name));
+			return entries.filter((e) => e.isDirectory() && !e.name.startsWith(".dsh-mkdir-") && !/^\.trash-(?:\d{8}-\d{6}|\d{13})-delete$/.test(e.name)).map((e) => join(this.root, e.name));
 		} catch (error) {
 			if (isENOENT(error)) return [];
 			throw error;
@@ -3478,22 +4032,60 @@ var JsonlSessionPersistence = class extends SessionPersistence {
 	/** List session-owned directories and reject the obsolete flat-file layout. */
 	async listSessionDirs(project, signal) {
 		signal?.throwIfAborted();
-		const entries = await readdir(project, { withFileTypes: true });
+		let entries;
+		try {
+			entries = await readdir(project, { withFileTypes: true });
+		} catch (error) {
+			if (isENOENT(error)) return [];
+			throw error;
+		}
 		signal?.throwIfAborted();
 		const legacy = entries.find((entry) => entry.isFile() && (entry.name.endsWith(".jsonl") || entry.name.endsWith(".jsonl.zstd")));
 		if (legacy !== void 0) throw this.legacyLayout(join(project, legacy.name));
-		return entries.filter((entry) => entry.isDirectory()).map((entry) => join(project, entry.name));
+		const dirs = [];
+		for (const entry of entries) {
+			if (!entry.isDirectory()) continue;
+			const path = join(project, entry.name);
+			if (isDeletionResidue(entry.name)) await this.removeResidue(path);
+			else dirs.push(path);
+		}
+		return dirs;
 	}
 	/** Reject a root that already belongs to the other physical encoding. */
 	ensureRootEncoding() {
-		this.rootEncodingCheck ??= this.checkRootEncoding();
-		return this.rootEncodingCheck;
+		return this.rootEncodingCheck ?? this.checkRootEncoding().checked;
 	}
-	async checkRootEncoding() {
-		for (const project of await this.listProjectDirs()) for (const dir of await this.listSessionDirs(project)) {
-			const incompatible = await this.findOppositeGenerationInDirectory(dir);
-			if (incompatible !== void 0) throw this.encodingMismatch(incompatible);
+	/**
+	* Start the one root encoding check. Its traversal is a complete generation
+	* selection, which the listing that starts the check reuses.
+	* @returns the check and the selection it traversed.
+	*/
+	checkRootEncoding() {
+		const generations = this.listGenerations();
+		this.rootEncodingCheck = generations.then(() => {});
+		return {
+			checked: this.rootEncodingCheck,
+			generations
+		};
+	}
+	/**
+	* Select every Session directory's generation once the root encoding check
+	* passes. A listing that starts the check returns the check's traversal,
+	* which ignores `signal`; later listings traverse again, so no result
+	* predates its listing's pending-Session snapshot.
+	* @param signal - optional cancellation.
+	* @returns the selected generations in traversal order.
+	*/
+	async listCheckedGenerations(signal) {
+		if (this.rootEncodingCheck !== void 0) {
+			await this.rootEncodingCheck;
+			signal?.throwIfAborted();
+			return await this.listGenerations(signal);
 		}
+		const { checked, generations } = this.checkRootEncoding();
+		await checked;
+		signal?.throwIfAborted();
+		return await generations;
 	}
 	async rejectLegacyFlatArtifact(project, id, signal) {
 		signal?.throwIfAborted();
@@ -3518,16 +4110,7 @@ var JsonlSessionPersistence = class extends SessionPersistence {
 			if (isENOENT(error)) return void 0;
 			throw error;
 		}
-		const generations = [];
-		for (const entry of entries) {
-			const version = parseGenerationLogFilename(entry.name, this.oppositeCompression());
-			if (version !== void 0) generations.push({
-				name: entry.name,
-				version
-			});
-		}
-		const latest = generations.sort((left, right) => right.version - left.version)[0];
-		return latest === void 0 ? void 0 : join(dir, latest.name);
+		return latestGeneration(dir, entries, this.oppositeCompression())?.path;
 	}
 	oppositeCompression() {
 		return this.compression === "zstd" ? "none" : "zstd";
@@ -3568,5 +4151,40 @@ var JsonlSessionPersistence = class extends SessionPersistence {
 		}
 	}
 };
+/** JSONL persistence plugin label. */
+const name = "session-persistence-jsonl";
+/** Loader schema for the backend's root, physical encoding, and listing concurrency. */
+const Config = z.object({
+	root: z.string().required(),
+	compression: JsonlCompressionSchema,
+	listConcurrency: z.natural().min(1).default(DEFAULT_LIST_CONCURRENCY)
+});
+/**
+* Mount persistence with live routing and handles retained through the
+* consumer unloads triggered by removing this provider. Consumers must own
+* cleanup in their injecting scope; concurrent root disposal is not ordered.
+* @param ctx - the owning plugin context.
+* @param config - the storage root, physical encoding, and listing concurrency.
+* @returns resolves when the service is ready.
+*/
+async function apply(ctx, config) {
+	let service;
+	ctx.effect(function* () {
+		const tracker = new JsonlBackendTracker(name);
+		let persistence;
+		yield () => {
+			persistence?.drainFlushed();
+		};
+		yield tracker.install(ctx);
+		service = ctx.plugin({
+			name: "session-persistence-jsonl-service",
+			apply(serviceCtx) {
+				persistence = new JsonlSessionPersistence(serviceCtx, config, tracker);
+			}
+		});
+		yield service.dispose;
+	}, "session-persistence-jsonl resources");
+	await service.await();
+}
 //#endregion
-export { JsonlCompressionSchema, JsonlSessionPersistence as default };
+export { Config, JsonlCompressionSchema, JsonlSessionPersistence, apply, name };

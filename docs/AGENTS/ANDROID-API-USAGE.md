@@ -6,7 +6,7 @@
 
 | 域 | 类 | 关键调用点 |
 |---|---|---|
-| WebView 全家桶（8） | WebView、WebViewClient、WebChromeClient、WebSettings、WebResourceRequest、JsResult、ValueCallback、JavascriptInterface | MainActivity.kt（配置 + shouldOverrideUrlLoading/onReceivedError/onPageFinished/onShowFileChooser/onJsAlert）、**BrowserHost.kt（第二 WebView：导航策略/标题/渲染进程回收）**、ConsoleActivity.kt、WebUiChrome.kt（主题/字体回推） |
+| WebView 全家桶（8） | WebView、WebViewClient、WebChromeClient、WebSettings、WebResourceRequest、JsResult、ValueCallback、JavascriptInterface | MainActivity.kt（配置 + shouldOverrideUrlLoading/onReceivedError/onPageFinished/onShowFileChooser/onJsAlert）、**BrowserHost.kt（第二 WebView：导航策略/标题/渲染进程回收）**、ConsoleActivity.kt、WebUiChrome.kt（主题/字体回推）、**WebViewShim.kt（版本敏感面唯一入口：provider 回读/特性门/settings 两档）** |
 | 显示与虚拟屏（10） | hardware.display.DisplayManager、hardware.display.VirtualDisplay、view.Display、view.Surface、view.SurfaceView、view.SurfaceHolder、media.ImageReader、util.DisplayMetrics、graphics.PixelFormat、os.HandlerThread | **VdisplayController.kt**（createVirtualDisplay/release/setSurface/displayId/state）、**VdisplayHost.kt**（SurfaceView/SurfaceHolder 生命周期）、**VirtualDisplayProbe.kt**、**ScreenScope.kt（display 别名）**、MainActivity（viewer 宿主接线） |
 | 通知（5） | NotificationChannel、NotificationManager、PendingIntent、（androidx）NotificationCompat、（androidx）RemoteInput | **NotifyCenter.kt**（五类渠道 + 六类 kind 分流 + 弹窗/静默形态 + 自检面）、**NotifyStore.kt**（.notify.ndjson 偏移消费）、**NotifyBridge.kt**（专用 $events 流投放）、**NotifyDecisionQueue.kt**（失败态可见通知）、MainActivity.showTestNotification、EngineService.kt（前台通知）、WatchdogV2.kt（旧信道回退） |
 | 存储 SAF / MediaStore（6） | DocumentsContract、MediaStore、ContentValues、Environment、MediaScannerConnection、provider.Settings | ConfigTransfer.kt（Directory/MediaPick 双控制器 + PickImageContract）、DownloadSaver.kt（MediaStore.Downloads + IS_PENDING + 200MB 上限）、EngineManager.kt（MediaScannerConnection.scanFile）、LogCollector.kt（落盘路径分代）、PathOpen.kt（FileProvider URI） |
@@ -38,24 +38,24 @@ MainActivity 33 / OverlayService 20 / **BrowserHost 18** / OverlayPanel 15 / Con
 | evaluateJavascript 晚到回调 | MainActivity.kt:509-510、WebUiChrome.kt:148-149 | Runnable 体内 try/catch + onDestroy removeCallbacks（防销毁后主线程异常） |
 | PendingIntent 默认 FLAG_IMMUTABLE | MainActivity.kt:620、NotifyCenter.kt:actionPending | targetSdk 31+ 硬约束；**唯一例外 = 提问通知的回复动作（FLAG_MUTABLE）**：RemoteInput 结果经 ClipData 注入，mutable 缺失会让回复静默失败（§6.3.1/NT-16）。该动作仍用显式 Intent（component=本包 receiver，exported=false） |
 
-## 4. API 等级约束（minSdk 26 / targetSdk 34 / compileSdk 36）
+## 4. API 等级约束（minSdk 28 / targetSdk 34 / compileSdk 36）
 
 | 约束点 | 等级 | 守卫写法 |
 |---|---|---|
-| TYPE_APPLICATION_OVERLAY 悬浮球三窗口 | API 26+ | minSdk 26 直用，无分支（OverlayService.kt:175,199,242） |
-| NotificationChannel | API 26+ | minSdk 26 直用（MainActivity.kt:616、NotifyCenter.kt） |
+| TYPE_APPLICATION_OVERLAY 悬浮球三窗口 | API 26+ | minSdk 28 直用，无分支（OverlayService.kt:175,199,242） |
+| NotificationChannel | API 26+ | minSdk 28 直用（MainActivity.kt:616、NotifyCenter.kt） |
 | isExternalStorageManager（All Files Access） | API 30 | 显式分支 7 处：AndroidBridge.kt:133、AdbState.kt:307、ConfigTransfer.kt:229,272、GuidePageRenderer.kt:161、LogCollector.kt:76、DownloadSaver.kt:140（SDK<30 走 SAF+legacy 权限分代，#120） |
 | POST_NOTIFICATIONS 运行时权限 | API 33 | Build.VERSION 分支 + ActivityResult 请求（MainActivity.kt:84-85,598-613）；NotifyCenter.hasPermission 在投递前复判并回调界面（D9，不再只写日志） |
 | 渠道 importance 只能降不能升 | 全等级（API 26+ 语义） | NotifyCenter.Face 候选 ID 序列 + getNotificationChannel/getImportance/hasUserSetImportance 三态判定；弹窗类首次即 HIGH 建，静默类换新 ID（§6.1.2） |
-| PendingIntent.FLAG_MUTABLE | 常量 API 31+ | minSdk 26 上该常量可用（未知标志被平台忽略），语义仅在 31+ 生效；只对 RemoteInput 回复动作用 |
+| PendingIntent.FLAG_MUTABLE | 常量 API 31+ | minSdk 28 上该常量可用（未知标志被平台忽略），语义仅在 31+ 生效；只对 RemoteInput 回复动作用 |
 | setSilent / setTimeoutAfter / setPublicVersion / setAuthenticationRequired | NotificationCompat 面（API 26+ 直用） | setSilent 是静默类第二道保险；setTimeoutAfter 只撤弹窗不发 rejected；setAuthenticationRequired 在 APPROVAL_REQUIRE_UNLOCK=true 时启用（B4 NT-18） |
-| forceDark / GradientDrawable.setColors(colors, offsets) | API 29 | 分支降级（MainActivity.kt:330、ConsoleActivity.kt:90、OverlayHalo.kt:41） |
+| forceDark / GradientDrawable.setColors(colors, offsets) | API 29 | forceDark 唯一分支点在 WebViewShim.kt（`applyFollowSystemDark`）：按 **provider 特性门**择优（ALGORITHMIC_DARKENING 先、FORCE_DARK 兜底），不再按 SDK_INT 硬切——API 26–28 装新内核也能跟随；setColors 分支降级在 OverlayHalo.kt |
 | 沉浸式 WindowInsetsController vs systemUiVisibility | API 30 | 双路分支（MainActivity.kt:243-268、WebUiChrome.kt:17-32） |
 | security.android.exec xattr 补章 | Android 15+ 强制 | 无条件 setfattr 尽力而为（SnapshotExtractor.kt 类注释；不 enforcing 的内核为 no-op） |
 | SYSTEM_ALERT_WINDOW | 全等级 | Settings.canDrawOverlays + 授权页引导 + onResume 补启（OverlayController.kt:33-65、MainActivity.kt:206） |
 | WRITE_EXTERNAL_STORAGE | maxSdk 29 | manifest 分代声明（分区存储后不再需要） |
 | READ_EXTERNAL_STORAGE | maxSdk 32 | Android 13+ 并入 READ_MEDIA_* 且工作区走 All Files Access |
-| VirtualDisplay（createVirtualDisplay/release/setSurface） | API 17+ | 直接使用（minSdk 26）；flags 位值本地位常量（`VIRTUAL_DISPLAY_FLAG_*` 多个为 @hide，见 VirtualDisplayProbe.kt 文件头） |
+| VirtualDisplay（createVirtualDisplay/release/setSurface） | API 17+ | 直接使用（minSdk 28）；flags 位值本地位常量（`VIRTUAL_DISPLAY_FLAG_*` 多个为 @hide，见 VirtualDisplayProbe.kt 文件头） |
 | SurfaceView / SurfaceHolder 回调 | API 1+ | VdisplayHost 直接使用；surfaceDestroyed 必须 detach，防止 Surface 泄漏 |
 | OnBackPressedCallback / onBackPressedDispatcher | androidx.activity 1.6+（本项目 1.10.1） | MainActivity 返回网关；与 legacy onBackPressed 覆写不能并用 |
 | Shizuku api/provider 13.1.5 | Android 6+（API 23+） | 外部依赖；Shizuku 服务不在场时所有调用 fail-closed（ShizukuTransport/ShizukuProbe） |
@@ -63,13 +63,13 @@ MainActivity 33 / OverlayService 20 / **BrowserHost 18** / OverlayPanel 15 / Con
 ## 5. SDK 档位理由（app/build.gradle.kts:13-16 注释为权威）
 
 - **targetSdk 34**：Android 15+ 对 targetSdk 35+ 禁止 exec 应用数据目录 ELF（w^x）——内嵌引擎的 node/bash/全部子命令都是 app-data ELF，升 35 需要全部套 /system/bin/linker64 包装（现有回退只兜底直 exec 被拒场景，EngineManager.kt:581-598）；34 保有 Android 15/16 设备上的原生 exec。配套措施：SnapshotExtractor 对每个可执行文件补 security.android.exec 属性。
-- **minSdk 26**：TYPE_APPLICATION_OVERLAY（悬浮球三窗口）与 NotificationChannel 均 API 26 起步；低于 26 需两套 overlay/通知降级路径，与壳定位（Android 8+ 设备）不符。
+- **minSdk 28** 由 RC2 原生绑定的符号需求决定。详见 [Koffi 校验](android-koffi-candidate.md)。悬浮窗和通知渠道本身从 API 26 开始可用。
 - **compileSdk 36**：跟随最新 SDK 编译取新 API 签名与 lint 规则；运行时行为由 targetSdk 34 封顶（gradle.properties 以 suppressUnsupportedCompileSdk=36 压制告警）。
 
 ## 6. 相关构建配置（与 android API 面配套，build.gradle.kts 实测）
 
 - `androidResources.noCompress += "xz"`（build.gradle.kts 注释：snapshot.tar.xz 已 xz 压缩，AAPT 二次压缩会破坏 openFd/流式读取）——SnapshotExtractor 依赖拿到原始 xz 字节流。
-- `usesCleartextTraffic="true"`（AndroidManifest.xml application 节点）：引擎是 http://127.0.0.1:3080 明文回环，WebView 与直连 RPC 均依赖。
+- `usesCleartextTraffic="true"`（AndroidManifest.xml application 节点）：引擎是 `http://127.0.0.1:<port>` 明文回环（默认 4145，实际端口见 `files/.engine-endpoint.json`），WebView 与直连 RPC 均依赖。
 - targetSdk 34 下前台服务启动须声明 foregroundServiceType（dataSync，EngineService/开机自启路径）。
 
 ## 7. 无障碍 API（0.13.5 W4 新增，全量参考见 ACCESSIBILITY-API.md）

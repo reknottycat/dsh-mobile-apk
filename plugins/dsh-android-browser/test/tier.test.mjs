@@ -30,13 +30,13 @@ function makeCtx(connection) {
   return { ctx: target, routes, disposers, registered, services }
 }
 
-async function call(harness, { method = 'GET', headers = {}, token = TOKEN } = {}) {
+async function call(harness, { method = 'GET', headers = {}, token = TOKEN, peer } = {}) {
   const route = harness.routes.get(BROWSER_ROUTES.status)
   assert.ok(route, '状态路由必须注册')
   // 注意：token 默认值不能写成 undefined（解构默认值会补回 TOKEN）；传空串表示"不带令牌头"。
-  const req = { method, headers: { host: '127.0.0.1:3080', ...(token ? { 'x-dsh-control-token': token } : {}), ...headers } }
+  const req = { method, headers: { host: '127.0.0.1:4145', ...(token ? { 'x-dsh-control-token': token } : {}), ...headers } }
   const res = { code: 0, body: undefined, headers: {}, writeHead(code, h) { this.code = code; this.headers = h ?? {} }, end(b) { this.body = b ?? '' } }
-  await route.handler(req, res)
+  await route.handler(req, res, peer)
   return res
 }
 
@@ -90,8 +90,8 @@ test('facts：env 通道优先于实测基线；非法/空值回落基线并标�
   assert.equal(fromEnv.source, 'shell-env(DSH_BROWSER_FACTS)')
   assert.equal(fromEnv.facts.webviewMajor, 120)
   assert.equal(fromEnv.facts.browserWebViewAvailable, true)
-  assert.equal(factsFromEnv({ DSH_BROWSER_FACTS: '{not json' }).source, 'measured-baseline(p0-2026-09-12, MuMu/WebView110)')
-  assert.equal(factsFromEnv({}).source, 'measured-baseline(p0-2026-09-12, MuMu/WebView110)')
+  assert.equal(factsFromEnv({ DSH_BROWSER_FACTS: '{not json' }).source, 'emulator-baseline(p0-2026-09-12, MuMu/WebView110; not current-device facts)')
+  assert.equal(factsFromEnv({}).source, 'emulator-baseline(p0-2026-09-12, MuMu/WebView110; not current-device facts)')
 })
 
 test('facts：壳桥 browserCaps 成功即用真实档位（来源标注 shell-op）', async () => {
@@ -109,7 +109,7 @@ test('facts：壳桥 browserCaps 成功即用真实档位（来源标注 shell-o
 test('facts：op 失败/超时/通道缺席一律回落且带 capsNote（不隐藏降级）', async () => {
   factsCacheReset()
   const failing = await readFacts({ env: {}, control: { controlExec: async () => { throw new Error('queue busy') } }, cacheTtlMs: 0 })
-  assert.match(failing.source, /measured-baseline/)
+  assert.match(failing.source, /emulator-baseline/)
   assert.ok(failing.capsNote && failing.capsNote.includes('browserCaps'), '回落必须说明 browserCaps 不可用')
   factsCacheReset()
   const noChannel = await readFacts({ env: {}, control: undefined, cacheTtlMs: 0 })
@@ -144,6 +144,17 @@ test('面板状态载荷：档位 + 档位清单 + 来源；无 undefined 成员
   assert.ok(status.capsNote, '回落时面板必须能看到原因')
 })
 
+test('DSH 0.3 required route accepts only a live owner; a token cannot override a denied peer', async () => {
+  const h = makeCtx({ admit() { throw new Error('do not re-authenticate') } })
+  apply(h.ctx)
+  const owner = { principal: { kind: 'owner' }, signal: { aborted: false } }
+  assert.equal((await call(h, { token: '', peer: owner })).code, 200)
+  for (const peer of [{}, { ...owner, principal: { kind: 'guest' } }, { ...owner, signal: { aborted: true } }]) {
+    assert.equal((await call(h, { peer })).code, 403)
+  }
+  assert.equal((await call(h)).code, 401)
+})
+
 test('状态路由：无凭据 401 / 伪造 Host 403+空体 / 错令牌 401', async () => {
   factsCacheReset()
   const h = makeCtx(undefined)
@@ -166,7 +177,7 @@ test('状态路由：合法令牌 GET → 200 档位 JSON；POST → 405 + allow
   const json = JSON.parse(ok.body)
   assert.equal(json.ok, true)
   assert.ok(['L1-text', 'L2-native', 'L3-cdp-debug'].includes(json.tier))
-  assert.equal(json.factsSource, 'measured-baseline(p0-2026-09-12, MuMu/WebView110)')
+  assert.equal(json.factsSource, 'emulator-baseline(p0-2026-09-12, MuMu/WebView110; not current-device facts)')
   const post = await call(h, { method: 'POST' })
   assert.equal(post.code, 405)
   assert.equal(post.headers.allow, 'GET')
@@ -189,7 +200,7 @@ test('状态路由：connection 的动态 authority 保持权威，401 可由当
   })
   apply(dynamic.ctx)
   const tokenAccepted = await call(dynamic, { headers: { host: 'dsh.example.test:9443' } })
-  assert.equal(tokenAccepted.code, 200, '动态 authority 不得被本地 3080 常量误拒')
+  assert.equal(tokenAccepted.code, 200, '动态 authority 不得被本地 4145 常量误拒')
   const forged = await call(dynamic, { headers: { host: 'attacker.invalid' } })
   assert.equal(forged.code, 403, 'connection 的 403 不得被 control token 绕过')
 })

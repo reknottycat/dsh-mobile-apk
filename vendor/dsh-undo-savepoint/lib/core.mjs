@@ -20,9 +20,9 @@
  * @module dsh-undo-savepoint/core
  */
 import { createRequire } from 'node:module';
-import { promises as fs, existsSync, readFileSync } from 'node:fs';
+import { promises as fs, existsSync, readFileSync, constants as fsConstants } from 'node:fs';
 import { execFile } from 'node:child_process';
-import { join, dirname, basename, resolve, isAbsolute } from 'node:path';
+import { join, dirname, basename, resolve, relative, sep, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash, randomBytes, createCipheriv, createDecipheriv, scryptSync } from 'node:crypto';
 // node:zlib 的 zstd API（zstdCompressSync/zstdDecompressSync/ZSTD_c_checksumFlag）是
@@ -162,6 +162,21 @@ function sha1Hex(buf) {
   return createHash('sha1').update(buf).digest('hex');
 }
 
+/**
+ * 目标 blob 是否**已经是一份完整且内容正确**的副本（issue #1626）。
+ *
+ * 为什么不能只看 `pathExists`：并发下目标可能是另一个写者留下的**半截文件**，
+ * 而旧实现的「存在即返回」会把它当成已完成，此后永不重写。
+ * 判据用**长度 + 内容**：长度便宜且能挡住绝大多数半截；内容比对是最后一道
+ * （同长度的错误内容仍必须被识别出来，否则「校验大小」只是把窗口缩小了一点）。
+ */
+async function blobComplete(target, hash, buf) {
+  let existing;
+  try { existing = await fs.readFile(target); } catch { return false; }
+  if (existing.length !== buf.length) return false;
+  if (!existing.equals(buf)) return false;
+  return sha1Hex(existing) === hash;
+}
 /** 共享 blob 库：<快照根>/blobs/<sha1>，跨快照内容去重（v0.2 模块 1 保险 2）。 */
 function blobDir(cfg) {
   return join(dirname(cfg.autoDir), 'blobs');
@@ -169,14 +184,91 @@ function blobDir(cfg) {
 async function readBlob(cfg, hash) {
   try { return await fs.readFile(join(blobDir(cfg), hash)); } catch { return null; }
 }
+/**
+ * 快照库「正在写」的进程内计数，按 blob 库路径分组（issue #1590）。
+ *
+ * 缺陷形态：`pruneOrphanBlobs` / `undoCompact` 把 blob 目录里不在 refs 中的文件全删，
+ * 而 `createSnapshot` 的顺序是 mkdir 占位 -> 逐文件 writeBlob -> **最后**才 writeManifest。
+ * 中间那段「blob 已写、manifest 未写」的窗口里，该快照对 `listSnapshots` 不可见，
+ * 它的 blob 全是「孤儿」—— 并行 `undo_prune`（或在 `undo_restore` 写 pre-restore 快照时来一次）
+ * 会把正在写的快照删残，之后 `applySnapshot` 只能报 `snapshot blob missing` 跳过，
+ * 安全网**静默**失效，直到真需要回滚那一刻才发现。
+ *
+ * 为什么计数放在模块级而不是 cfg 上：index.js（局内）与 tools/undo-server.mjs（局外）
+ * 各自建 cfg，但共用同一个 blob 库；按 blob 库路径共享，才能覆盖「两个入口同时活着」的形态。
+ */
+const storeWriteCounters = new Map();
+/** 取 blob 库的计数键（与 `blobDir` 同源，保证两个入口算出同一个键）。 */
+function storeKey(cfg) {
+  return blobDir(cfg);
+}
+/** 标记「本进程有一次快照写入开始」，返回幂等的结束函数。 */
+function beginStoreWrite(cfg) {
+  const key = storeKey(cfg);
+  storeWriteCounters.set(key, (storeWriteCounters.get(key) ?? 0) + 1);
+  let done = false;
+  return () => {
+    if (done) return;
+    done = true;
+    const left = (storeWriteCounters.get(key) ?? 1) - 1;
+    if (left > 0) storeWriteCounters.set(key, left);
+    else storeWriteCounters.delete(key);
+  };
+}
+/** 本进程此刻是否有快照正在写。 */
+function storeBusy(cfg) {
+  return (storeWriteCounters.get(storeKey(cfg)) ?? 0) > 0;
+}
+/**
+ * GC 是否必须让路（issue #1590）。两条都算：
+ *   ① 本进程有 createSnapshot 在飞（blob 已写、manifest 未写）；
+ *   ② 本进程有 restore 在飞 —— 它自己的 pre-restore 快照是本轮回滚的安全网，
+ *      而且它在 applySnapshot 期间还要读 blob；此时裁剪存储没有任何好处。
+ */
+function storeGcBlocked(cfg) {
+  return storeBusy(cfg) || cfg?.undoBusy === true;
+}
+/**
+ * 孤儿 blob 的 mtime 安全窗（issue #1590 的第二道闸）。
+ *
+ * 进程内计数只能挡住同一个进程里的并发；`tools/undo-server.mjs`（局外服务器）或另一份
+ * DSH 实例写同一个库时，本进程看不到它们。所以 GC 另有时间闸：**跳过最近 N 分钟内写入的
+ * 文件**（blob 与 .tmp 都算）。正常孤儿（快照被 prune 掉后留下的 blob）远超这个窗口，
+ * 多留几分钟只多占一点磁盘；删错正在写的 blob 则会让安全网静默失效——代价不对称。
+ */
+const ORPHAN_GRACE_MS = 10 * 60 * 1000;
+/** 文件的 mtime 是否落在安全窗内（读不到 stat 时按「在窗内」处理，宁可少删）。 */
+async function withinOrphanGrace(absPath) {
+  try {
+    const st = await fs.stat(absPath);
+    return Date.now() - st.mtimeMs < ORPHAN_GRACE_MS;
+  } catch {
+    return true;
+  }
+}
+
 async function writeBlob(cfg, hash, buf) {
   const dir = blobDir(cfg);
   const target = join(dir, hash);
-  if (await pathExists(target)) return;
+  if (await blobComplete(target, hash, buf)) return;
   await fs.mkdir(dir, { recursive: true });
-  const tmp = `${target}.tmp`;
+  // issue #1626：tmp 名必须**每次唯一**。固定 `${target}.tmp` 时两个并发快照写同一 blob：
+  // A 写 tmp → B 的 writeFile（open+truncate）覆盖成半截 → A 在 B 写完前 rename ⇒ 落盘半截文件；
+  // 随后 B 的 rename 因 tmp 已消失而失败，旧实现用 .catch(() => {}) 吞掉，
+  // 而开头 `if (pathExists(target)) return` 让这个坏 blob **永远不会被重写修复**。
+  const tmp = `${target}.tmp-${process.pid}-${randomBytes(6).toString('hex')}`;
   await fs.writeFile(tmp, buf);
-  await fs.rename(tmp, target).catch(() => { /* 并发下另一个快照已写入，忽略 */ });
+  try {
+    await fs.rename(tmp, target);
+  } catch (e) {
+    // rename 失败不再静默：先看目标是不是已经是**完整且同内容**的（并发下正常竞争），
+    // 是 → 本次写入本就不必要；不是（半截/内容不符/不存在）→ 重写目标，绝不把坏 blob 留在盘上。
+    try { await fs.rm(tmp, { force: true }); } catch { /* 清临时文件失败不掩盖真错 */ }
+    if (await blobComplete(target, hash, buf)) return;
+    const again = `${target}.tmp-${process.pid}-${randomBytes(6).toString('hex')}`;
+    await fs.writeFile(again, buf);
+    await fs.rename(again, target);
+  }
 }
 
 /** 相对路径安全校验：恢复时防 manifest 被篡改后向任意路径写文件。 */
@@ -309,7 +401,6 @@ function loadSettingsFile() {
     return { ...DEFAULT_SETTINGS, ...j };
   } catch { return { ...DEFAULT_SETTINGS }; }
 }
-
 /** 解析当前 DSH profile（v0.3.3，issue #3）。`dsh web` 是 `--profile web` 的别名。 */
 function detectProfileName(argv = process.argv ?? []) {
   for (let i = 0; i < argv.length; i++) {
@@ -336,6 +427,12 @@ function resolveStoreRoots(profileName) {
  * 共用一个纯数据 cfg 构造器，保证双端路径/设置语义一致。
  * @param {object} [overrides] 可覆盖 homeDir/profileDir/sensitiveMode/bootAlert/profileName 等
  */
+function hasConfiguredAutoDir() {
+  try {
+    const value = JSON.parse(readFileSync(SETTINGS_FILE, 'utf8').replace(/^\uFEFF/, ''));
+    return Object.prototype.hasOwnProperty.call(value, 'autoDir');
+  } catch { return false; }
+}
 function buildConfig(overrides = {}) {
   const profileName = overrides.profileName ?? detectProfileName();
   const homeDir = overrides.homeDir ?? DSH_HOME;
@@ -345,6 +442,7 @@ function buildConfig(overrides = {}) {
   return {
     ...fileSettings,
     profileName,
+    safeModeDefaultWebStore: profileName === 'web' && overrides.autoDir === undefined && !hasConfiguredAutoDir(),
     homeDir,
     profileDir,
     manualDir: overrides.manualDir ?? fileSettings.manualDir ?? roots.manualDir,
@@ -980,9 +1078,301 @@ async function safeModeStatus(cfg) {
   }
   return st;
 }
-async function safeModeSet(cfg, on) {
+/* dsh-mobile safe ownership identity v2: publisher namespaces are not ownership proofs. */
+export function safeModeFilterInserts(text, hardEntries = []) {
+  const entries = Array.isArray(hardEntries) ? hardEntries : [];
+  const owns = (id, name) => entries.some((entry) => entry && typeof entry.id === 'string' && entry.id.length > 0 && entry.id === id && entry.name === name);
+  const lines = String(text).split('\n');
+  const out = [];
+  let i = 0;
+  while (i < lines.length) {
+    if (!/^- insert:\s*$/.test(lines[i])) { out.push(lines[i++]); continue; }
+    let end = i + 1;
+    while (end < lines.length && !/^-\s/.test(lines[end]) && lines[end] !== '-') end++;
+    const body = lines.slice(i + 1, end);
+    const rows = body.map((line, index) => {
+      const match = /^(\s*)-\s+(id|name):\s*(.*)$/.exec(line);
+      return match ? { index, indent: match[1].length, key: match[2], value: match[3].trim().replace(/^['"]|['"]$/g, '') } : null;
+    }).filter(Boolean);
+    const itemIndent = rows.length ? Math.min(...rows.map((row) => row.indent)) : null;
+    if (itemIndent === null) { out.push(lines[i], ...body); i = end; continue; }
+    const starts = rows.filter((row) => row.indent === itemIndent).map((row) => row.index);
+    const kept = [];
+    for (let n = 0; n < starts.length; n++) {
+      const start = starts[n], stop = starts[n + 1] ?? body.length;
+      const chunk = body.slice(start, stop);
+      const head = rows.find((row) => row.index === start);
+      const id = head.key === 'id' ? head.value : null;
+      const name = head.key === 'name' ? head.value : chunk.map((line) => {
+        const match = new RegExp('^\\s{' + (itemIndent + 2) + '}name:\\s*(.*)$').exec(line);
+        return match ? match[1].trim().replace(/^['"]|['"]$/g, '') : null;
+      }).find(Boolean) ?? null;
+      // An entry without a module name cannot be proven Soft, so preserve its bytes.
+      if (name !== null && !owns(id, name)) continue;
+      kept.push(...chunk);
+    }
+    if (kept.length) out.push(lines[i], ...kept);
+    i = end;
+  }
+  return out.join('\n');
+}
+// dsh-mobile safe mode transaction (S2) with CAS recovery failover, web-store resolver and factory-bundle filter (S5).
+async function safeModeOwnershipManifest(filesRoot) {
+  const readJson = async (path) => { try { return JSON.parse(await fs.readFile(path, 'utf8')) } catch { return null } };
+  const valid = (value) => value && value.schema === 2 && value.complete === true &&
+    /^[0-9a-f]{64}$/.test(value.fingerprint ?? '') && Array.isArray(value.entries) && value.entries.length > 0 &&
+    value.entries.every((entry) => entry && typeof entry.id === 'string' && entry.id.length > 0 && typeof entry.name === 'string' && entry.name.length > 0) &&
+    Array.isArray(value.profileEntries) && value.profileEntries.length > 0 &&
+    value.profileEntries.every((entry) => entry && typeof entry.id === 'string' && typeof entry.name === 'string' &&
+      value.entries.some((hard) => hard.id === entry.id && hard.name === entry.name)) &&
+    (value.factoryBundles === undefined || value.factoryBundles === null ||
+      (Array.isArray(value.factoryBundles) && value.factoryBundles.every((bundle) => bundle && typeof bundle.name === 'string' && bundle.name.length > 0 &&
+        typeof bundle.version === 'string' && bundle.version.length > 0 && /^[0-9a-f]{64}$/.test(bundle.patchSha256 ?? ''))));
+  const cache = await readJson(join(filesRoot, '.plugin-hard-manifest.json'));
+  const installed = (await fs.readFile(join(filesRoot, '.snapshot-fingerprint'), 'utf8')).trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(installed) || !valid(cache)) throw new Error('ownership cache/fingerprint unavailable');
+  const sidecar = async (archive, base) => {
+    if (!/^[0-9a-f]{64}$/.test(archive ?? '') || !/^[0-9a-f]{64}$/.test(base ?? '')) return null;
+    const value = await readJson(join(filesRoot, `.plugin-hard-manifest-online-${archive}.json`));
+    return valid(value) && value.fingerprint === archive && value.baseFingerprint === base ? value : null;
+  };
+  const markerPath = join(filesRoot, '.snapshot-transaction');
+  let marker = null;
+  try {
+    const fields = Object.fromEntries((await fs.readFile(markerPath, 'utf8')).split(/\r?\n/)
+      .map((line) => { const at = line.indexOf('='); return at > 0 ? [line.slice(0, at), line.slice(at + 1)] : null }).filter(Boolean));
+    marker = fields;
+  } catch { /* no transaction marker */ }
+  if (marker) {
+    const purpose = marker.purpose || 'FACTORY'; // Legacy markers omitted purpose and mean FACTORY.
+    if (!['STAGED', 'SWAPPING', 'SWAPPED', 'ONLINE_COMMITTED'].includes(marker.phase) ||
+      !['FACTORY', 'ONLINE_UPDATE'].includes(purpose) || marker.phase === 'SWAPPING' ||
+      (marker.phase === 'ONLINE_COMMITTED' && purpose !== 'ONLINE_UPDATE')) {
+      throw new Error('snapshot transaction marker is unknown or incomplete');
+    }
+    if (purpose === 'ONLINE_UPDATE') {
+      const base = (marker.baseFingerprint ?? '').toLowerCase();
+      const cacheBase = (cache.baseFingerprint || cache.fingerprint).toLowerCase();
+      if (!/^[0-9a-f]{64}$/.test(base) || cacheBase !== base) throw new Error('online base ownership does not match');
+      if (marker.phase === 'SWAPPED' || marker.phase === 'ONLINE_COMMITTED') {
+        const selected = await sidecar((marker.fingerprint ?? '').toLowerCase(), base);
+        if (selected) return selected;
+        throw new Error('online ownership sidecar missing');
+      }
+      if (marker.phase === 'STAGED') {
+        const prior = (marker.priorFingerprint || installed).toLowerCase();
+        if (prior !== base) {
+          const selected = await sidecar(prior, base);
+          if (selected) return selected;
+          throw new Error('prior online ownership sidecar missing');
+        }
+        if (cache.fingerprint === prior) return cache;
+        throw new Error('staged base ownership unavailable');
+      }
+      throw new Error('unknown online transaction phase');
+    }
+  }
+  try {
+    const fields = Object.fromEntries((await fs.readFile(join(filesRoot, '.online-snapshot'), 'utf8')).split(/\r?\n/)
+      .map((line) => { const at = line.indexOf('='); return at > 0 ? [line.slice(0, at), line.slice(at + 1)] : null }).filter(Boolean));
+    const base = (fields.base ?? '').toLowerCase(), archive = (fields.archive ?? '').toLowerCase();
+    const cacheBase = (cache.baseFingerprint || cache.fingerprint).toLowerCase();
+    if (archive === installed && base === cacheBase) {
+      const selected = await sidecar(archive, base);
+      if (selected) return selected;
+      throw new Error('committed online ownership sidecar missing');
+    }
+  } catch (error) {
+    if (String(error?.message ?? error).includes('sidecar missing')) throw error;
+  }
+  if (cache.fingerprint !== installed) throw new Error('cached ownership belongs to another snapshot');
+  return cache;
+}
+function safeModeSha256(bytes) {
+  return createHash('sha256').update(bytes).digest('hex');
+}
+async function safeModeAtomicWrite(target, bytes) {
+  const dir = dirname(target);
+  await fs.mkdir(dir, { recursive: true });
+  const temp = join(dir, `.${basename(target)}.safe-mode-${randomBytes(6).toString('hex')}.tmp`);
+  try {
+    await fs.writeFile(temp, bytes);
+    await fs.rename(temp, target);
+  } finally {
+    await fs.rm(temp, { force: true }).catch(() => {});
+  }
+}
+async function safeModeBackupPath(cfg, value, id, prefix, suffix = '.yml') {
+  if (typeof value !== 'string' || value === '' || typeof id !== 'string' || id === '') return null;
+  try {
+    const root = await fs.realpath(cfg.autoDir);
+    const candidate = resolve(value);
+    const expectedName = `${prefix}${id}${suffix}`;
+    if (basename(candidate) !== expectedName || await fs.realpath(dirname(candidate)) !== root) return null;
+    // Missing primary files remain valid recovery candidates when the snapshot id and root bind the path.
+    // autoDir and stored paths may use a symlink alias; only allow that on the
+    // parent path. The backup file itself must remain a regular, non-symlink file.
+    const canonical = join(root, expectedName);
+    try {
+      const info = await fs.lstat(candidate);
+      if (!info.isFile() || info.isSymbolicLink() || await fs.realpath(candidate) !== canonical) return null;
+    } catch (error) { if (error?.code !== 'ENOENT') return null; }
+    return canonical;
+  } catch { return null; }
+}
+async function safeModeVerifyBackup(path, expectedSha) {
+  if (!path) return false;
+  try {
+    const bytes = await fs.readFile(path);
+    return typeof expectedSha !== 'string' || expectedSha === '' || safeModeSha256(bytes) === expectedSha;
+  } catch { return false; }
+}
+async function safeModeReadRegular(path) {
+  if (!path) return null;
+  let handle;
+  try {
+    handle = await fs.open(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+    const info = await handle.stat();
+    if (!info.isFile()) return null;
+    return await handle.readFile();
+  } catch { return null; } finally { await handle?.close().catch(() => {}); }
+}
+function safeModeRecoveryObjectName(sha) {
+  return typeof sha === 'string' && /^[0-9a-f]{64}$/.test(sha) ? `safe-mode-${sha}.yml` : null;
+}
+async function safeModeRecoveryPath(autoDir, sha, create = false) {
+  const objectName = safeModeRecoveryObjectName(sha);
+  if (!objectName) return null;
+  try {
+    const dir = join(dirname(autoDir), 'safe-mode-recovery');
+    if (create) await fs.mkdir(dir, { recursive: true });
+    const root = await fs.realpath(dirname(autoDir));
+    const recovery = join(root, 'safe-mode-recovery');
+    if (await fs.realpath(recovery) !== recovery || (await fs.lstat(recovery)).isSymbolicLink()) return null;
+    return join(recovery, objectName);
+  } catch { return null; }
+}
+async function safeModeResolveWebStore(cfg) {
+  if (cfg.profileName !== 'web' || cfg.safeModeDefaultWebStore !== true) return { cfg };
+  const root = dirname(cfg.autoDir);
+  if (basename(cfg.autoDir) !== 'auto') return { cfg };
+  const flatAuto = cfg.autoDir;
+  const scopedAuto = join(root, 'web', 'auto');
+  const markers = ['safe-mode.json', 'safe-mode-state.json'];
+  const hasMarker = async (dir) => {
+    for (const name of markers) {
+      try { await fs.lstat(join(dir, name)); return true; } catch { /* no marker entry */ }
+    }
+    return false;
+  };
+  const flat = await hasMarker(flatAuto);
+  const scoped = await hasMarker(scopedAuto);
+  if (flat && scoped) return { error: `Safe Mode state conflict: both ${flatAuto} and ${scopedAuto} contain marker files; refusing to read or modify either store.` };
+  const autoDir = scoped ? scopedAuto : flatAuto;
+  return { cfg: { ...cfg, autoDir, manualDir: join(dirname(autoDir), 'manual') } };
+}
+async function safeModeEnsureRecovery(cfg, bytes, sha, atomicWrite) {
+  const target = await safeModeRecoveryPath(cfg.autoDir, sha, true);
+  if (!target) throw new Error('invalid recovery digest');
+  const existing = await safeModeReadRegular(target);
+  if (!existing || safeModeSha256(existing) !== sha) await atomicWrite(target, bytes);
+  const verified = await safeModeReadRegular(target);
+  if (!verified || !verified.equals(bytes)) throw new Error('recovery copy verification failed');
+}
+async function safeModeLoadBackup(cfg, primary, expectedSha) {
+  if (!primary) return null;
+  const primaryBytes = await safeModeReadRegular(primary);
+  if (primaryBytes && (typeof expectedSha !== 'string' || expectedSha === '' || safeModeSha256(primaryBytes) === expectedSha)) return primaryBytes;
+  // Digest-less legacy state can only authorize its primary backup.
+  if (typeof expectedSha !== 'string' || expectedSha === '') return null;
+  const copy = await safeModeReadRegular(await safeModeRecoveryPath(cfg.autoDir, expectedSha));
+  return copy && safeModeSha256(copy) === expectedSha ? copy : null;
+}
+async function safeModeBundlePatchSha(packageRoot, declared) {
+  const patches = typeof declared === 'string' ? [declared] : declared;
+  if (!Array.isArray(patches) || patches.length === 0) throw new Error('bundle patch declaration missing');
+  const root = await fs.realpath(packageRoot);
+  const hash = createHash('sha256').update(Buffer.from('DSHBNDL1', 'ascii'));
+  for (const rel of patches) {
+    if (typeof rel !== 'string' || !rel || isAbsolute(rel) || rel.includes('\\') || rel.includes('\0') || rel.split('/').includes('..')) throw new Error('unsafe bundle patch path');
+    const target = resolve(root, rel);
+    const relFromRoot = relative(root, target);
+    if (!relFromRoot || relFromRoot === '..' || relFromRoot.startsWith(`..${sep}`)) throw new Error('bundle patch escapes package');
+    let cursor = root;
+    for (const segment of relFromRoot.split(sep)) {
+      cursor = join(cursor, segment);
+      const info = await fs.lstat(cursor);
+      if (info.isSymbolicLink() || (cursor === target ? !info.isFile() : !info.isDirectory())) throw new Error('bundle patch path is not regular');
+    }
+    const pathBytes = Buffer.from(rel, 'utf8');
+    const patchBytes = await fs.readFile(target);
+    const pathLength = Buffer.alloc(4); pathLength.writeUInt32BE(pathBytes.length);
+    const contentLength = Buffer.alloc(8); contentLength.writeBigUInt64BE(BigInt(patchBytes.length));
+    hash.update(pathLength).update(pathBytes).update(contentLength).update(patchBytes);
+  }
+  return hash.digest('hex');
+}
+async function safeModeSelectFactoryBundles(cfg, pkg, packageText, identities) {
+  const nested = pkg.dsh?.profile && Object.hasOwn(pkg.dsh.profile, 'bundles');
+  const dotted = Object.hasOwn(pkg, 'dsh.profile.bundles');
+  const source = nested ? pkg.dsh.profile.bundles : dotted ? pkg['dsh.profile.bundles'] : undefined;
+  if (source === undefined) return { bytes: null, removed: [] };
+  if (!Array.isArray(source)) throw new Error('profile bundles must be an array');
+  if (source.length === 0) return { bytes: null, removed: [] };
+  if (!Array.isArray(identities)) throw new Error('factory bundle identities unavailable for active profile bundles');
+  const trusted = new Map(identities.map((entry) => [entry.name, entry]));
+  const kept = [], removed = [];
+  for (const name of source) {
+    if (typeof name !== 'string') { removed.push(String(name)); continue; }
+    const expected = trusted.get(name);
+    const candidate = expected ? await bundleCheck(cfg, name) : { ok: false };
+    let matches = false;
+    if (candidate.ok) {
+      const packageRoot = await fs.realpath(candidate.dir);
+      const packageMeta = await fs.lstat(join(packageRoot, 'package.json'));
+      if (!packageMeta.isFile() || packageMeta.isSymbolicLink()) throw new Error('bundle package manifest is not a regular file');
+      const packageInfo = JSON.parse(await fs.readFile(join(packageRoot, 'package.json'), 'utf8'));
+      if (packageInfo.name === name && packageInfo.version === expected.version) {
+        matches = await safeModeBundlePatchSha(packageRoot, packageInfo.dsh?.bundle?.patch) === expected.patchSha256;
+      }
+    }
+    if (matches) kept.push(name); else removed.push(name);
+  }
+  if (kept.length === source.length && kept.every((name, index) => name === source[index])) return { bytes: null, removed };
+  if (nested) pkg.dsh.profile.bundles = kept; else pkg['dsh.profile.bundles'] = kept;
+  return { bytes: Buffer.from(JSON.stringify(pkg, null, 2) + '\n', 'utf8'), removed };
+}
+async function safeModeSet(cfg, on, { atomicWrite = safeModeAtomicWrite } = {}) {
+  const selected = await safeModeResolveWebStore(cfg);
+  if (selected.error) return { ok: false, error: selected.error };
+  cfg = selected.cfg;
+  const stateFilePath = join(cfg.autoDir, 'safe-mode.json');
+  const legacyStatePath = join(cfg.autoDir, 'safe-mode-state.json');
+  try {
+    await fs.lstat(legacyStatePath);
+    const legacyInfo = await fs.lstat(legacyStatePath);
+    if (!legacyInfo.isFile() || legacyInfo.isSymbolicLink()) return { ok: false, error: 'Legacy Safe Mode marker is not a regular file; refusing to follow it.' };
+    try { await fs.lstat(stateFilePath); return { ok: false, error: 'Both current and legacy Safe Mode markers exist; refusing to guess the recovery authority.' }; }
+    catch (error) { if (error?.code !== 'ENOENT') throw error; }
+    const legacyBytes = await fs.readFile(legacyStatePath);
+    try { JSON.parse(legacyBytes.toString('utf8')); } catch { return { ok: false, error: 'Legacy Safe Mode marker is corrupt; refusing to treat it as inactive.' }; }
+    await atomicWrite(stateFilePath, legacyBytes);
+    await fs.rm(legacyStatePath);
+  } catch (error) {
+    if (error?.code !== 'ENOENT') return { ok: false, error: `Legacy Safe Mode marker migration failed; recovery source was retained: ${String(error?.message ?? error)}` };
+  }
+  try {
+    await fs.lstat(stateFilePath);
+    const stateInfo = await fs.lstat(stateFilePath);
+    if (!stateInfo.isFile() || stateInfo.isSymbolicLink()) return { ok: false, error: 'Safe-mode state is not a regular file; refusing to follow or overwrite it.' };
+    const raw = await fs.readFile(stateFilePath, 'utf8');
+    try { JSON.parse(raw); } catch { return { ok: false, error: 'Safe-mode state is corrupt; refusing to treat it as inactive or overwrite its recovery sources.' }; }
+  } catch (error) {
+    if (error?.code !== 'ENOENT') return { ok: false, error: `Safe-mode state is unreadable; refusing to continue: ${String(error?.message ?? error)}` };
+  }
   if (hasOpenTurn()) return busyError();
   const st = await safeModeStatus(cfg);
+  if (st.active && st.profile && st.profile !== cfg.profileName) return { ok: false, error: `Safe-mode state belongs to profile ${st.profile}; refusing to use it as ${cfg.profileName}.` };
   const patch = filePath(cfg, { root: 'profile', rel: 'cordis.patch.yml' });
   const homePatch = filePath(cfg, { root: 'home', rel: 'cordis.patch.yml' });
   const pkgPath = filePath(cfg, { root: 'profile', rel: 'package.json' });
@@ -1001,97 +1391,82 @@ async function safeModeSet(cfg, on) {
             : t('safe.rescan.none')),
       };
     }
+    if (await pathExists(join(cfg.autoDir, 'safe-mode.json'))) {
+      const raw = await fs.readFile(join(cfg.autoDir, 'safe-mode.json'), 'utf8').catch(() => null);
+      if (raw === null) return { ok: false, error: 'Safe-mode state is unreadable; refusing to overwrite recovery state.' };
+      try { JSON.parse(raw); } catch { return { ok: false, error: 'Safe-mode state is corrupt; refusing to overwrite recovery state.' }; }
+    }
+    const filesRoot = dirname(dirname(cfg.homeDir ?? DSH_HOME));
+    let hardManifest;
+    try { hardManifest = await safeModeOwnershipManifest(filesRoot); }
+    catch (error) { return { ok: false, error: `Trusted factory manifest unavailable; refusing Safe Mode: ${String(error?.message ?? error)}` }; }
     const snap = await createSnapshot(cfg, 'manual', 'safe-mode-before');
     const backup = join(cfg.autoDir, `safe-mode-backup-${snap.id}.yml`);
     const homeBackup = join(cfg.autoDir, `safe-mode-home-backup-${snap.id}.yml`);
     const pkgBackup = join(cfg.autoDir, `safe-mode-pkg-${snap.id}.json`);
     await fs.mkdir(cfg.autoDir, { recursive: true });
-    if (await pathExists(patch)) await fs.copyFile(patch, backup);
-    else await fs.writeFile(backup, '[]\n', 'utf8');
+    const patchBytes = await fs.readFile(patch).catch((error) => {
+      if (error?.code === 'ENOENT') return Buffer.from('[]\n');
+      throw error;
+    });
     const homePatchExists = await pathExists(homePatch);
-    if (homePatchExists) await fs.copyFile(homePatch, homeBackup);
-    if (!(await pathExists(backup))) {
-      return { ok: false, error: t('safe.err.backupWrite', { backup }) };
-    }
+    const homeBytes = homePatchExists ? await fs.readFile(homePatch) : null;
+    let pkgBytes = null;
     let prunedBundles = [];
-    let pkgBackedUp = false;
-    let pkgRaw = null;
-    try { pkgRaw = await fs.readFile(pkgPath, 'utf8'); } catch { /* package.json 缺失 */ }
-    if (pkgRaw !== null) {
-      await fs.writeFile(pkgBackup, pkgRaw, 'utf8');
-      pkgBackedUp = true;
+    let pkgSafeBytes = null;
+    try { pkgBytes = await fs.readFile(pkgPath); } catch (error) { if (error?.code !== 'ENOENT') throw error; }
+    if (pkgBytes !== null) {
+      const pkgRaw = pkgBytes.toString('utf8');
       try {
         const pkg = JSON.parse(pkgRaw);
-        const { pruned, kept } = await computeSafeBundles(cfg, pkg);
-        prunedBundles = pruned;
-        const orig = pkg.dsh?.profile?.bundles ?? [];
-        if (kept.join('\u0000') !== orig.join('\u0000')) {
-          pkg.dsh = pkg.dsh ?? {};
-          pkg.dsh.profile = pkg.dsh.profile ?? {};
-          pkg.dsh.profile.bundles = kept;
-          await fs.writeFile(pkgPath, JSON.stringify(pkg, null, 2) + '\n', 'utf8');
-        }
+        const selected = await safeModeSelectFactoryBundles(cfg, pkg, pkgRaw, hardManifest.factoryBundles);
+        prunedBundles = selected.removed.map((name) => ({ name, reason: 'not a verified factory bundle' }));
+        pkgSafeBytes = selected.bytes;
       } catch (error) {
-        return { ok: false, error: t('safe.err.corruptPkg', { msg: String(error?.message ?? error) }) };
+        return { ok: false, error: `Safe Mode bundle ownership is incomplete; no live files changed: ${String(error?.message ?? error)}` };
       }
     }
-    // dsh-mobile safe keeps shipped plugins (S1): 只摘第三方 insert 子条目，保留我方装配的插件
-    // 与全部顶层 disable 行（与壳侧 SafeMode.kt 同口径）。原实现整份覆写成最小文件，会摘掉
-    // 12 个 @dsh-android/* 引用与 7 条 disabled（含安全关键的 client-hmr）。
-    const dshMobileSafeShippedPrefixes = ["@deepseek-ai/", "@dsh-android/"];
-    const dshMobileSafeShippedNames = ["dsh-undo-savepoint", "dshmarketplace-plugin"];
-    const dshMobileSafeIsShipped = (name) => {
-      const v = String(name ?? "").trim().replace(/^['\"]+|['\"]+$/g, "");
-      if (v === "") return false;
-      if (dshMobileSafeShippedNames.includes(v)) return true;
-      return dshMobileSafeShippedPrefixes.some((p) => v.startsWith(p));
-    };
-    const dshMobileSafeFilterInserts = (text) => {
-      const lines = String(text).split("\n");
-      const out = [];
-      let i = 0;
-      while (i < lines.length) {
-        if (!/^- insert:\s*$/.test(lines[i])) { out.push(lines[i]); i += 1; continue; }
-        let end = i + 1;
-        while (end < lines.length && !/^-/.test(lines[end])) end += 1;
-        const body = lines.slice(i + 1, end);
-        const firstItem = body.find((l) => /^(\s*)-\s+(id|name):/.test(l));
-        const itemIndent = firstItem ? firstItem.length - firstItem.replace(/^\s+/, "").length : null;
-        if (itemIndent === null) { out.push(lines[i]); out.push(...body); i = end; continue; }
-        // 按缩进切子条目块
-        const chunks = [];
-        let cur = null;
-        for (const line of body) {
-          const m = /^(\s*)-\s+/.exec(line);
-          if (m && m[1].length === itemIndent) { if (cur) chunks.push(cur); cur = [line]; }
-          else if (cur) cur.push(line);
-        }
-        if (cur) chunks.push(cur);
-        const kept = [];
-        for (const chunk of chunks) {
-          const nm = /^\s*-?\s*name:\s*['\"]?([^'\"\s]+)/m.exec(chunk.join("\n"));
-          if (nm && !dshMobileSafeIsShipped(nm[1])) continue; // 第三方：整条摘掉
-          kept.push(...chunk);
-        }
-        if (kept.length === 0) { i = end; continue; } // 空 insert 会让引擎 boot 抛
-        out.push(lines[i]); out.push(...kept); i = end;
+    try {
+      await atomicWrite(backup, patchBytes);
+      if (homeBytes) await atomicWrite(homeBackup, homeBytes);
+      if (pkgBytes) await atomicWrite(pkgBackup, pkgBytes);
+      await safeModeEnsureRecovery(cfg, patchBytes, safeModeSha256(patchBytes), atomicWrite);
+      if (homeBytes) await safeModeEnsureRecovery(cfg, homeBytes, safeModeSha256(homeBytes), atomicWrite);
+      if (pkgBytes) await safeModeEnsureRecovery(cfg, pkgBytes, safeModeSha256(pkgBytes), atomicWrite);
+      if (!(await safeModeVerifyBackup(backup, safeModeSha256(patchBytes))) ||
+        (homeBytes && !(await safeModeVerifyBackup(homeBackup, safeModeSha256(homeBytes)))) ||
+        (pkgBytes && !(await safeModeVerifyBackup(pkgBackup, safeModeSha256(pkgBytes))))) {
+        return { ok: false, error: t('safe.err.backupWrite', { backup }) };
       }
-      return out.join("\n");
-    };
-    const dshMobileSafePatchText = await fs.readFile(patch, 'utf8');
-    const minimal = dshMobileSafeFilterInserts(dshMobileSafePatchText);
-    await fs.writeFile(patch, minimal, 'utf8');
-    if (homePatchExists) {
-      await fs.writeFile(homePatch, `# dsh-undo-savepoint SAFE MODE (home level, entered ${new Date().toISOString()})\n[]\n`, 'utf8');
+    } catch (error) {
+      return { ok: false, error: t('safe.err.backupWrite', { backup }) + ` (${String(error?.message ?? error)})` };
     }
+    // dsh-mobile safe mode transaction (S2): require final-snapshot ownership identities.
+    const minimal = safeModeFilterInserts(patchBytes.toString('utf8'), hardManifest.entries);
     const state = {
-      active: true, enteredAt: new Date().toISOString(), backup, snapshotId: snap.id,
+      active: true, profile: cfg.profileName, enteredAt: new Date().toISOString(), backup, snapshotId: snap.id,
+      backupSha256: safeModeSha256(patchBytes),
       homeBackup: homePatchExists ? homeBackup : undefined,
+      homeExisted: homePatchExists,
+      homeBackupSha256: homeBytes ? safeModeSha256(homeBytes) : undefined,
       homeFingerprint: await homeFingerprint(cfg),
     };
-    if (pkgBackedUp) state.pkgBackup = pkgBackup;
+    if (pkgBytes) {
+      state.pkgBackup = pkgBackup;
+      state.pkgBackupSha256 = safeModeSha256(pkgBytes);
+    }
     if (prunedBundles.length > 0) state.prunedBundles = prunedBundles;
-    await fs.writeFile(join(cfg.autoDir, 'safe-mode.json'), JSON.stringify(state, null, 2), 'utf8');
+    const stateFile = join(cfg.autoDir, 'safe-mode.json');
+    try {
+      await atomicWrite(stateFile, Buffer.from(JSON.stringify(state, null, 2), 'utf8'));
+      await atomicWrite(patch, Buffer.from(minimal, 'utf8'));
+      if (homePatchExists) {
+        await atomicWrite(homePatch, Buffer.from(`# dsh-undo-savepoint SAFE MODE (home level, entered ${new Date().toISOString()})\n[]\n`, 'utf8'));
+      }
+      if (pkgSafeBytes) await atomicWrite(pkgPath, pkgSafeBytes);
+    } catch (error) {
+      return { ok: false, active: true, error: `Safe Mode changes did not finish; recovery state and backups were retained. Retry safe-mode off after resolving the write error: ${String(error?.message ?? error)}` };
+    }
     const prunedTxt = prunedBundles.length > 0
       ? t('safe.neutralized', { n: prunedBundles.length, list: prunedBundles.map((p) => `${p.name}（${p.reason}）`).join('；') })
       : '';
@@ -1110,23 +1485,30 @@ async function safeModeSet(cfg, on) {
       ? { ok: true, active: false, message: t('safe.stale') }
       : { ok: true, active: false, message: t('safe.notActive') };
   }
-  if (!st.backup || !(await pathExists(st.backup))) {
+  if (st.profile && st.profile !== cfg.profileName) return { ok: false, error: `Safe-mode state belongs to profile ${st.profile}; refusing to restore it as ${cfg.profileName}.` };
+  const backup = await safeModeBackupPath(cfg, st.backup, st.snapshotId, 'safe-mode-backup-');
+  const homeBackup = st.homeBackup
+    ? await safeModeBackupPath(cfg, st.homeBackup, st.snapshotId, 'safe-mode-home-backup-') : null;
+  const pkgBackup = st.pkgBackup
+    ? await safeModeBackupPath(cfg, st.pkgBackup, st.snapshotId, 'safe-mode-pkg-', '.json') : null;
+  const patchBytes = await safeModeLoadBackup(cfg, backup, st.backupSha256);
+  const homeBytes = homeBackup ? await safeModeLoadBackup(cfg, homeBackup, st.homeBackupSha256) : null;
+  const pkgBytes = pkgBackup ? await safeModeLoadBackup(cfg, pkgBackup, st.pkgBackupSha256) : null;
+  if (!st.active || !patchBytes) {
     return { ok: false, error: 'Safe-mode backup missing. Restore a snapshot from before the crash first (undo_list / undo_restore).' };
   }
-  if (st.homeBackup && !(await pathExists(st.homeBackup))) {
+  if ((st.homeBackup && !homeBytes) || (st.pkgBackup && !pkgBytes)) {
     return { ok: false, error: 'Safe-mode home backup missing. Restore a snapshot from before the crash first (undo_list / undo_restore).' };
   }
-  if (st.pkgBackup && !(await pathExists(st.pkgBackup))) {
-    return { ok: false, error: 'Safe-mode package.json backup missing. Restore a snapshot from before the crash first (undo_list / undo_restore).' };
+  try {
+    await atomicWrite(patch, patchBytes);
+    if (homeBackup) await atomicWrite(homePatch, homeBytes);
+    if (pkgBackup) await atomicWrite(pkgPath, pkgBytes);
+    await fs.rm(join(cfg.autoDir, 'safe-mode.json'), { force: true });
+  } catch (error) {
+    return { ok: false, error: `Safe-mode restore incomplete; state and backups were retained for retry: ${String(error?.message ?? error)}` };
   }
-  await fs.copyFile(st.backup, patch);
-  if (st.homeBackup) await fs.copyFile(st.homeBackup, homePatch);
-  let pkgRestored = false;
-  if (st.pkgBackup) {
-    await fs.copyFile(st.pkgBackup, pkgPath);
-    pkgRestored = true;
-  }
-  await fs.rm(join(cfg.autoDir, 'safe-mode.json'), { force: true });
+  const pkgRestored = !!pkgBackup;
   const restoreTxt = pkgRestored
     ? t('safe.off.restorePkg', { n: st.prunedBundles?.length ?? 0 })
     : t('safe.off.legacy');
@@ -1177,15 +1559,48 @@ function canResolveAny(cfg, name) {
 }
 
 // ── 快照创建 / 列表 / 状态 ────────────────────────────────────────────────
+/**
+ * 建快照的唯一入口：整段「占位 -> 写 blob -> 写 manifest」期间持有 store-busy 计数，
+ * 让同进程的孤儿 blob GC 看得见「有一次写入正在进行」（issue #1590）。
+ *
+ * 为什么整段持有而不只包 writeBlob：窗口正是「blob 已写、manifest 未写」这一段——
+ * 只包住单个 writeBlob 会让两次 writeBlob 之间的空档重新敞开通。
+ */
 async function createSnapshot(cfg, kind, reason, opts = {}) {
+  const endStoreWrite = beginStoreWrite(cfg);
+  try {
+    return await createSnapshotUnlocked(cfg, kind, reason, opts);
+  } finally {
+    endStoreWrite();
+  }
+}
+async function createSnapshotUnlocked(cfg, kind, reason, opts = {}) {
   const base = kind === 'manual' ? cfg.manualDir : cfg.autoDir;
   await fs.mkdir(base, { recursive: true });
-  let id;
-  do {
-    id = makeId();
-  } while (await pathExists(join(base, id)));
-  const dir = join(base, id);
-  await fs.mkdir(dir, { recursive: true });
+  // issue #1399：id 冲突检测必须是「原子占用」，不能「先看后建」。
+  //
+  // 旧实现是 do { id = makeId() } while (await pathExists(...)) 预检 + mkdir(recursive: true)：
+  // 预检与创建之间是 TOCTOU 窗口，且 recursive 会把 EEXIST 吞掉 —— 同一秒内并发两次
+  // createSnapshot（并发撤销各自建 pre-restore 就会这样）可能落进同一个目录互相覆盖。
+  //
+  // 现在把 mkdir(dir)（**不带 recursive**）当作占位：EEXIST 就代表这个 id 已被别人占了。
+  // 关键：占位失败后**绝不**退回使用该目录（那等于把竞态换成覆盖），必须换 id 重试；
+  // 只有 mkdir 成功的那一方才拿到这个目录并往里写。
+  let id = null;
+  let dir = null;
+  for (let attempt = 0; attempt < 8 && dir === null; attempt += 1) {
+    const candidateId = makeId();
+    const candidate = join(base, candidateId);
+    try {
+      await fs.mkdir(candidate);
+      id = candidateId;
+      dir = candidate;
+    } catch (error) {
+      if (error?.code !== 'EEXIST') throw error;
+      // 被别人抢了：换一个 id 重试（不碰这个目录）。
+    }
+  }
+  if (dir === null) throw new Error('snapshot id collision: could not claim a unique directory after 8 attempts');
   const files = [];
   const envVaultRefs = {};
   const redacted = [];
@@ -1966,12 +2381,19 @@ async function pruneAuto(cfg, list) {
     });
   const excessPre = pre.slice(0, Math.max(0, pre.length - cfg.keepPre));
   for (const snap of excessPre) { await remove(snap); removed.removedPre++; }
-  removed.removedBlobs = await pruneOrphanBlobs(cfg, list);
+  // issue #1590：本进程有快照正在写时，blob GC 必须整体让路 —— 那段窗口里的 blob 对
+  // listSnapshots 不可见（manifest 还没写），按 refs 判就是「孤儿」，删掉等于把正在建的
+  // 快照删残。快照目录本身的裁剪不受影响：正在写的那份还没 manifest，本来就进不了 list。
+  removed.blobsSkippedBusy = storeGcBlocked(cfg);
+  if (!removed.blobsSkippedBusy) removed.removedBlobs = await pruneOrphanBlobs(cfg, list);
   return removed;
 }
 async function pruneOrphanBlobs(cfg, list) {
   const blob = blobDir(cfg);
   if (!(await pathExists(blob))) return 0;
+  // 双保险：这里再判一次。pruneAuto 已经让路，但 pruneOrphanBlobs 是对外导出的，
+  // 局外服务器/未来的直接调用方不该因为「调用点记得判」才安全。
+  if (storeGcBlocked(cfg)) return 0;
   const refs = new Set();
   for (const s of list) {
     for (const p of (s.plugins ?? [])) {
@@ -1982,10 +2404,11 @@ async function pruneOrphanBlobs(cfg, list) {
   let removed = 0;
   for (const entry of await fs.readdir(blob, { withFileTypes: true })) {
     if (!entry.isFile()) continue;
-    if (!refs.has(entry.name)) {
-      await fs.rm(join(blob, entry.name), { force: true });
-      removed++;
-    }
+    if (refs.has(entry.name)) continue;
+    // 时间闸：跨进程写者本进程看不见，最近 N 分钟写过的文件一律跳过（见 ORPHAN_GRACE_MS）。
+    if (await withinOrphanGrace(join(blob, entry.name))) continue;
+    await fs.rm(join(blob, entry.name), { force: true });
+    removed++;
   }
   return removed;
 }
@@ -2204,13 +2627,26 @@ async function appendRollbackLog(cfg, entry) {
 
 // ── 消息级撤销（V0.4.0，P6：每条 AI 消息 → 文件变更清单 → 逆序回滚）────────
 function messageOpsDir(cfg) { return join(cfg.autoDir, 'message-ops'); }
+// issue #1400：消息批次 id 的白名单。id 会被直接拼进 join(messageOpsDir(cfg), <id>.json)，
+// 既不过滤 .. 也不过滤分隔符。POST /api/undo/message 的 body.id 与工具参数 message_id
+// 都直达这里，于是传 ../../<相对路径> 就能读取并应用快照目录之外的任意 .json，再按其中
+// 记录的路径执行还原/删除。白名单取生成器实际产出的字符集（批次 id 由内部生成），
+// 长度 1..64。不做「只挡 ..」那种黑名单——..、/、反斜杠、盘符、URL 编码变体都要分别
+// 想到，白名单只需想对一次。
+const MESSAGE_BATCH_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+function isSafeMessageBatchId(id) { return typeof id === 'string' && MESSAGE_BATCH_ID_RE.test(id); }
 async function readMessageOps(cfg, id) {
+  // 非法 id 一律当「没有这个批次」：fail-closed，且不把调用方给的路径回显到错误里。
+  if (!isSafeMessageBatchId(id)) return null;
   try { return JSON.parse(await fs.readFile(join(messageOpsDir(cfg), `${id}.json`), 'utf8')); }
   catch { return null; }
 }
 /** 追加一条工具变更 op 到指定批次；批次不存在则创建。返回更新后的批次。 */
 async function appendMessageOp(cfg, batch) {
   const dir = messageOpsDir(cfg);
+  // issue #1400（纵深）：写入侧也过同一白名单。batchId 目前由内部生成，但一旦某个调用方
+  // 透传了外部值，写入就会在快照目录外建文件——比读更难发现。
+  if (!isSafeMessageBatchId(batch?.batchId)) throw new Error('invalid message batch id');
   await fs.mkdir(dir, { recursive: true });
   const file = join(dir, `${batch.batchId}.json`);
   let b = await readMessageOps(cfg, batch.batchId);
@@ -2244,6 +2680,9 @@ async function pruneMessageOps(cfg) {
   const batches = await listMessageOps(cfg, 100000);
   let removed = 0;
   for (const b of batches.slice(keep)) {
+    // issue #1400（纵深）：b.id 来自文件内容（batch.batchId），一个被构造过的批次文件
+    // 就能让 prune 删到快照目录之外。同样过白名单。
+    if (!isSafeMessageBatchId(b.id)) continue;
     const p = join(dir, `${b.id}.json`);
     await fs.rm(p, { force: true }); removed++;
   }
@@ -2341,23 +2780,50 @@ async function collectReferencedBlobs(cfg) {
   }
   return refs;
 }
-/** 孤儿 blob GC（V0.4.0，P7）：删除不被任何快照/消息批次引用的 blob 与残留 .tmp。 */
+/**
+ * 孤儿 blob GC（V0.4.0，P7）：删除不被任何快照/消息批次引用的 blob 与残留 .tmp。
+ *
+ * issue #1590：这是第二条 GC 路径（第一条是 pruneAuto -> pruneOrphanBlobs），
+ * 与 createSnapshot 的「blob 已写、manifest 未写」窗口是同一个竞态，必须同样让路：
+ *   ① 本进程有写入在飞 -> 整体跳过（blobsSkippedBusy）；
+ *   ② 跨进程写者看不见 -> 每个候选再按 mtime 安全窗过滤（ORPHAN_GRACE_MS）。
+ */
 async function undoCompact(cfg) {
+  if (storeGcBlocked(cfg)) return { ok: true, removed: 0, freed: 0, blobsSkippedBusy: true };
   const refs = await collectReferencedBlobs(cfg);
   const dir = blobDir(cfg);
   if (!(await pathExists(dir))) return { ok: true, removed: 0, freed: 0 };
-  let removed = 0, freed = 0;
+  let removed = 0, freed = 0, skippedRecent = 0;
   for (const e of await fs.readdir(dir, { withFileTypes: true })) {
     if (!e.isFile()) continue;
     const isTmp = e.name.endsWith('.tmp');
     if (!isTmp && refs.has(e.name)) continue; // 被引用：保留
     const p = join(dir, e.name);
+    if (await withinOrphanGrace(p)) { skippedRecent++; continue; }
     try { freed += (await fs.stat(p)).size; } catch { /* gone */ }
     await fs.rm(p, { force: true }); removed++;
   }
-  return { ok: true, removed, freed };
+  return { ok: true, removed, freed, skippedRecent };
 }
 async function restore(cfg, mode, id, options = {}) {
+  // issue #1398：并发撤销必须互斥。
+  //
+  // 旧实现的唯一前置是 if (hasOpenTurn()) return busyError() —— 只读不置位。两次并发请求
+  // 都能通过，随后各自建 pre-restore 并交错执行 applySnapshot：两边的文件集合互相覆盖成
+  // 混合态，还多出两个 pre-restore 快照。
+  //
+  // 用 cfg 上的单飞标志（cfg 是插件加载时建好的**同一个对象**，进程内共享）。
+  // 检查与置位之间没有 await，因此不会有第二个请求插进来。
+  if (cfg.undoBusy) return busyError();
+  cfg.undoBusy = true;
+  try {
+    return await restoreOnce(cfg, mode, id, options);
+  } finally {
+    cfg.undoBusy = false;
+  }
+}
+
+async function restoreOnce(cfg, mode, id, options = {}) {
   if (hasOpenTurn()) return busyError();
   const syncDeps = options.syncDeps === true;
   const list = await listSnapshots(cfg);

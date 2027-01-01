@@ -266,6 +266,8 @@ export function apply(ctx, config = {}) {
     /** >0 while a restore is writing files: the watcher must NOT auto-snapshot
      * the restore's own writes, or the new auto snapshot would block redo. */
     suppressAuto: 0,
+    /** issue #1398：撤销/恢复的单飞标志（并发请求必须互斥，见 core.mjs 的 restore）。 */
+    undoBusy: false,
     /** destName -> sha1 of what the last restore wrote (echo detection). */
     restoredHashes: new Map(),
   };
@@ -482,8 +484,12 @@ export function apply(ctx, config = {}) {
     description: 'Delete expired snapshots right now: auto/baseline beyond keepAuto and pre-restore beyond keepPre (respects the autoCleanup setting; manual snapshots are never touched). Use when the user asks to clean up snapshots.',
     parameters: {},
     output: TEXT_OUTPUT,
-    isConcurrencySafe: () => true,
+    // issue #1590：这条会删 blob，而 restore 正在写 pre-restore 快照时那些 blob 还没进
+    // manifest。「并发安全」的旧声明与事实相反——它恰恰是那个竞态的一半，故按 undoBusy 如实声明。
+    isConcurrencySafe: () => !cfg.undoBusy,
     execute: async () => {
+      // restore 在飞：它自己的 pre-restore 快照是本轮回滚的安全网，绝不能在此时裁剪存储。
+      if (cfg.undoBusy) return t('busy');
       const list = await listSnapshots(cfg);
       const r = await pruneAuto(cfg, list);
       if (cfg.autoCleanup === false) return t('prune.disabled');
@@ -577,9 +583,12 @@ export function apply(ctx, config = {}) {
       dry_run: { type: 'boolean', description: 'Only report what would be removed without deleting anything (default false).' },
     },
     output: TEXT_OUTPUT,
-    isConcurrencySafe: () => true,
+    // issue #1590：与 undo_prune 同族——restore 在写 pre-restore 快照时它的 blob 尚未进 manifest，
+    // 此时 GC 会把安全网删残。按 undoBusy 如实声明。
+    isConcurrencySafe: () => !cfg.undoBusy,
     execute: async (p) => {
       if (p?.dry_run === true) return 'undo_compact dry-run: run "undo_compact" (without dry_run) to actually delete orphans.';
+      if (cfg.undoBusy) return t('busy');
       const r = await undoCompact(cfg);
       if (!r.ok) return t('compact.failed', { err: r.error });
       return r.removed === 0 ? t('compact.none') : t('compact.done', { n: r.removed, freed: fmtBytes(r.freed) });
@@ -992,9 +1001,27 @@ export function apply(ctx, config = {}) {
       const testMode = process.env.DSH_CONTROL_TOKEN_TEST;
       return testMode === '1' || testMode === 'true' ? valid(process.env.DSH_CONTROL_TOKEN) ?? fromPrefs : fromPrefs;
     };
-    const dshMobileUndoAuthorize = (req) => {
+    // The engine may bind an OS-assigned fallback port. Read it per request so the
+    // route cannot keep trusting the default after the shell publishes the real port.
+    const dshMobileUndoEnginePort = () => {
+      const raw = process.env.DSH_ENGINE_PORT;
+      if (raw === undefined) return 4145;
+      if (!/^[0-9]+$/.test(raw)) return null;
+      const port = Number(raw);
+      return Number.isSafeInteger(port) && port >= 1024 && port <= 65535 ? port : null;
+    };
+    const dshMobileUndoAuthority = (value, origin = false) => {
+      const port = dshMobileUndoEnginePort();
+      if (port === null || typeof value !== 'string') return false;
+      const normalized = value.trim().toLowerCase();
+      const prefix = origin ? 'http://' : '';
+      return normalized === prefix + '127.0.0.1:' + port || normalized === prefix + 'localhost:' + port;
+    };
+    const dshMobileUndoAuthorize = (req, peer) => {
+      if (peer !== undefined) return peer?.principal?.kind === 'owner' && peer.signal?.aborted === false ? undefined : { status: 403 };
       let connection;
       try { connection = ctx.get?.('connection'); } catch { connection = undefined; }
+      if (connection != null && typeof connection.requestRejection !== 'function') return { status: 401 };
       if (typeof connection?.requestRejection === 'function') {
         try {
           const rejection = connection.requestRejection(req);
@@ -1005,10 +1032,10 @@ export function apply(ctx, config = {}) {
         } catch { return { status: 401 }; }
       }
       const host = dshMobileUndoHeader(req, 'host')?.trim().toLowerCase();
-      if (host !== '127.0.0.1:3080' && host !== 'localhost:3080') return { status: 403 };
+      if (!dshMobileUndoAuthority(host)) return { status: 403 };
       if (dshMobileUndoHeader(req, 'sec-fetch-site')?.toLowerCase() === 'cross-site') return { status: 403 };
       const origin = dshMobileUndoHeader(req, 'origin');
-      if (origin && origin.toLowerCase() !== 'http://127.0.0.1:3080' && origin.toLowerCase() !== 'http://localhost:3080') return { status: 403 };
+      if (origin && !dshMobileUndoAuthority(origin, true)) return { status: 403 };
       const controlToken = dshMobileUndoControlToken();
       return controlToken !== undefined && controlToken === dshMobileUndoHeader(req, 'x-dsh-control-token') ? undefined : { status: 401 };
     };
@@ -1032,8 +1059,8 @@ export function apply(ctx, config = {}) {
     safeEffect(() => webServer.register({
       kind: 'prefix',
       path: '/api/undo',
-      handler: async (req, res) => {
-        const rejection = dshMobileUndoAuthorize(req);
+      handler: async (req, res, peer) => {
+        const rejection = dshMobileUndoAuthorize(req, peer);
         if (rejection !== undefined) { dshMobileUndoReject(res, rejection); return; }
         try {
           const url = new URL(req.url ?? '/', 'http://dsh.local');
@@ -1078,6 +1105,16 @@ export function apply(ctx, config = {}) {
           if (method === 'GET' && path === '/api/undo/diff') {
             const id = url.searchParams.get('id') ?? '';
             const list = await listSnapshots(cfg);
+            // issue #1392：id=undo = 「预览一次撤销会改什么」。目标必须由**服务端**按
+            // undoCandidates + sameState 算（与 restore(cfg,'undo') 同一份判据），
+            // 否则确认框展示的和实际撤销的不是同一个快照。
+            if (id === 'undo') {
+              const cur = await currentState(cfg);
+              const candidates = await undoCandidates(cfg, list);
+              const target = candidates.find((c) => !sameState(cur, c.st)) ?? null;
+              if (!target) return send(res, 200, { ok: true, id: null, noTarget: true, diff: [] });
+              return send(res, 200, { ok: true, id: target.s.id, diff: await diffSnapshotStructured(cfg, target.s) });
+            }
             const snap = id === 'latest' ? list[0] ?? null : findSnapshot(list, id);
             if (!snap) return send(res, 404, { ok: false, error: { code: 'not-found', message: `snapshot not found: ${id}` } });
             return send(res, 200, { ok: true, id: snap.id, diff: await diffSnapshotStructured(cfg, snap) });

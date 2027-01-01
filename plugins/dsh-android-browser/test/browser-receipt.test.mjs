@@ -98,6 +98,7 @@ async function driveWithSnapshotPrimer(toolName, args, datas) {
     ...datas,
     [BROWSER_OPS.js]: {
       url: OK_URL, title: 'Example Domain', pageGeneration: 1,
+      ...datas[BROWSER_OPS.js],
       nodes: [{ ref: 'bx1', role: 'link', name: 'a' }],
     },
   })
@@ -131,6 +132,7 @@ function requiredArgs(tool, url) {
     const prop = props[key] ?? {}
     if (key === 'url') args[key] = url
     else if (key === 'tabId') args[key] = 'tab-2'
+    else if (key === 'ref') args[key] = 'bx1'
     else if (prop.type === 'string') args[key] = 'sample'
     else if (prop.type === 'number') args[key] = 1
     else if (prop.type === 'boolean') args[key] = true
@@ -139,7 +141,7 @@ function requiredArgs(tool, url) {
 }
 
 /** 所有 browser_* 工具的两态 op 桩（通用判据用）。 */
-const stateStub = (state) => ({ [BROWSER_OPS.state]: state, [BROWSER_OPS.open]: { tabId: state.tabId, pageGeneration: state.pageGeneration } })
+const stateStub = (state) => ({ [BROWSER_OPS.state]: state, [BROWSER_OPS.open]: { ...state }, [BROWSER_OPS.js]: state })
 
 // ── 定点反证：issue #232 四处漏网 ─────────────────────────────────────────────
 
@@ -209,9 +211,29 @@ test('K-2 附带：schema 声明且值存在的 url/title 必须在 render 中�
   }
 })
 
+test('snapshot reports loading before suggesting how to handle a sparse page', async () => {
+  const nodes = [{ ref: 'bx1', role: 'link', name: 'Learn more' }]
+  for (const loadState of ['loading', 'loaded', undefined]) {
+    const { tool, value } = await drive(BROWSER_TOOLS.snapshot, {}, {
+      [BROWSER_OPS.js]: { ...LOADED_STATE, loadState, nodes },
+    })
+    assert.deepEqual(validateJsonSchemaValue(tool.output.schema, value, 'value') ?? [], [])
+    assert.equal(value.loadState, loadState ?? 'unknown')
+    assert.deepEqual(value.nodes, nodes)
+    const text = renderedText(tool, value)
+    assert.match(text, new RegExp('loadState=' + (loadState ?? 'unknown')))
+    assert.doesNotMatch(text, /非语义/)
+    if (loadState === 'loading') {
+      assert.match(text, /browser_wait/)
+      assert.doesNotMatch(text, /browser_set_identity/)
+    }
+    if (loadState === 'loaded') assert.match(text, /browser_get_text/)
+  }
+})
+
 test('P0-c 反证：browser_open 在 loadState=error 时回执不得声称「已打开」，必须带错误态与原因', async () => {
   const { tool, value } = await drive(BROWSER_TOOLS.open, { url: FAIL_URL }, {
-    [BROWSER_OPS.open]: { tabId: 'tab-3', pageGeneration: 3 },
+    [BROWSER_OPS.open]: { ...FAILED_STATE },
     [BROWSER_OPS.state]: FAILED_STATE,
   })
   assert.equal(value.ok, true, '壳侧 op 成功但页面加载失败：这正是回执必须自己分辨的那条路径')
@@ -224,11 +246,11 @@ test('P0-c 反证：browser_open 在 loadState=error 时回执不得声称「已
 
 test('P0-c 核心：同一 URL 的成功与失败回执文本必须可区分（当前实现逐字相同）', async () => {
   const failed = await drive(BROWSER_TOOLS.open, { url: FAIL_URL }, {
-    [BROWSER_OPS.open]: { tabId: 'tab-3', pageGeneration: 3 },
+    [BROWSER_OPS.open]: { ...FAILED_STATE },
     [BROWSER_OPS.state]: FAILED_STATE,
   })
   const loaded = await drive(BROWSER_TOOLS.open, { url: OK_URL }, {
-    [BROWSER_OPS.open]: { tabId: 'tab-4', pageGeneration: 4 },
+    [BROWSER_OPS.open]: { ...LOADED_STATE },
     [BROWSER_OPS.state]: LOADED_STATE,
   })
   const failText = renderedText(failed.tool, failed.value)
@@ -342,4 +364,61 @@ test('F4 契约：loadState/reason 的失败态与成功态返回值都过引擎
   }
   // 反假绿：有效校验数必须等于用例数（任何分支被跳过都会露馅）。
   assert.equal(checked, 7, '有效校验数必须为 7（open/navigate 各两态 + 三个多页工具），实际 ' + checked)
+})
+
+test('同会话取文和快照有界排队，失败释放且不跨会话阻塞', async () => {
+  const { face } = makeFace({})
+  let release
+  const hold = new Promise(resolve => { release = resolve })
+  const calls = []
+  face.controlExec = async (op, args) => {
+    calls.push(args.session)
+    if (calls.length === 1) {
+      await hold
+      throw new Error('injected')
+    }
+    return { ok: true, data: { nodes: [], tabId: 'one', pageGeneration: 1 } }
+  }
+  const { byName } = applyBrowser(face)
+  const snap = (exec = EXEC) => byName(BROWSER_TOOLS.snapshot).execute({}, exec)
+  const first = byName(BROWSER_TOOLS.getText).execute({ region: { x: 10, y: 10, w: 300, h: 120 } }, EXEC)
+  const second = snap()
+  try {
+    assert.equal((await snap()).error, 'browser-read-busy')
+    assert.equal((await snap({ agent: { session: 'other' } })).ok, true)
+    assert.deepEqual(calls, [EXEC.agent.session, 'other'])
+  } finally { release() }
+  assert.equal((await first).ok, false)
+  assert.equal((await second).ok, true)
+  assert.equal((await snap()).ok, true)
+  assert.equal(calls.length, 4)
+})
+
+test('browser_type 与 browser_click 触发导航后必须返回最新 browserState 的 url 与 pageGeneration', async () => {
+  const preInput = { tabId: 'tab-3', url: OK_URL, value: 'query', pageGeneration: 1, changed: true }
+  const typeRes = await driveWithSnapshotPrimer(BROWSER_TOOLS.type, { ref: 'bx1', text: 'query' }, {
+    [BROWSER_OPS.input]: preInput,
+    [BROWSER_OPS.state]: FAILED_STATE,
+  })
+  assert.equal(typeRes.value.url, FAILED_STATE.url)
+  assert.equal(typeRes.value.pageGeneration, FAILED_STATE.pageGeneration)
+  assert.equal(typeRes.value.loadState, FAILED_STATE.loadState)
+  assert.equal(typeRes.value.title, FAILED_STATE.title)
+  assert.equal(typeRes.value.reason, FAILED_STATE.reason)
+  assert.ok(renderedText(typeRes.tool, typeRes.value).includes(FAILED_STATE.url))
+
+  const clickRes = await driveWithSnapshotPrimer(BROWSER_TOOLS.click, { ref: 'bx1' }, {
+    [BROWSER_OPS.input]: preInput,
+    [BROWSER_OPS.state]: FAILED_STATE,
+  })
+  assert.equal(clickRes.value.url, FAILED_STATE.url)
+  assert.equal(clickRes.value.pageGeneration, FAILED_STATE.pageGeneration)
+  assert.equal(clickRes.value.loadState, FAILED_STATE.loadState)
+
+  const fallbackType = await driveWithSnapshotPrimer(BROWSER_TOOLS.type, { ref: 'bx1', text: 'query' }, {
+    [BROWSER_OPS.input]: preInput,
+    [BROWSER_OPS.state]: {},
+  })
+  assert.equal(fallbackType.value.url, OK_URL)
+  assert.equal(fallbackType.value.pageGeneration, 1)
 })

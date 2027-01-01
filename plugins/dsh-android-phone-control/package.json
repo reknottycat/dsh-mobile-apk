@@ -1,0 +1,36 @@
+{
+  "name": "@dsh-android/dsh-android-phone-control",
+  "description": "Registers Android phone controls and forwards them to the APK native host",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib"
+  ],
+  "license": "MIT",
+  "private": true,
+  "scripts": {
+    "build": "tsc -p .",
+    "test": "npm run build && node --test test/*.test.mjs"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "4.3.0",
+    "@deepseek-ai/dsh-tools": "0.4.0-rc.2"
+  },
+  "devDependencies": {
+    "@deepseek-ai/dsh-util-values": "0.4.0-rc.2",
+    "@deepseek-ai/cordis": "4.3.0",
+    "@deepseek-ai/dsh-tools": "0.4.0-rc.2",
+    "@types/node": "^24.0.0",
+    "typescript": "^5.5.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kelai141/dsh-mobile-apk.git",
+    "directory": "plugins/dsh-android-phone-control"
+  }
+}

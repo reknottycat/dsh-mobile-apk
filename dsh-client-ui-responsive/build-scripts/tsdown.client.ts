@@ -10,11 +10,14 @@
  */
 import { readFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { basename, dirname, relative, resolve as resolvePath, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import type { UserConfig } from 'tsdown'
+import type { TsdownPlugin, UserConfig } from 'tsdown'
 import { transform } from 'lightningcss'
+import MagicString from 'magic-string'
 import { PLATFORM_MODULES } from './platform.ts'
+import { BROWSER_TARGET } from '../../scripts/lib/browser-syntax-target.mjs'
 
 /**
  * Virtual-id wrapper keeping module CSS away from tsdown's own css pipeline
@@ -23,6 +26,18 @@ import { PLATFORM_MODULES } from './platform.ts'
  */
 const CSS_VIRTUAL_PREFIX = '\0dsh-css:'
 const CSS_VIRTUAL_SUFFIX = '.mjs'
+const XTERM_CSS = '@xterm/xterm/css/xterm.css'
+
+// Build each panel as its own entry graph. Rolldown's shared CJS chunks would
+// make the main factory synchronously require a relative file.
+const PANEL_ENTRIES = {
+  'dev-section': 'dev-section/DevSection.tsx',
+  'phone-control': 'dev-section/phone-control.tsx',
+  'notify-settings': 'dev-section/notify-settings.tsx',
+  'apk-update': 'dev-section/apk-update.tsx',
+  'linux-environment': 'linux-environment/LinuxEnvironmentPanel.tsx',
+  'about': 'mobile/about-section.tsx',
+}
 
 /**
  * Wire/type layers a client bundle may inline: browser-safe contracts
@@ -99,13 +114,20 @@ export function clientBundle(
   const lib = clientLibraryConfig(id, libEntry, options.lib)
   return ({ env }) => {
     const face = buildFace(env?.DSH_BUILD_FACE)
-    const client = clientConfig(id, face === undefined
-      ? 'src/client/index.ts'
-      : 'lib/types/client/index.js')
+    const source = face === undefined
+    const clientPath = (path: string) => source ? `src/client/${path}` : `lib/types/client/${path.replace(/\.tsx?$/, '.js')}`
+    const panels = Object.entries(PANEL_ENTRIES).map(([name, path]) => ({
+      name: `client.${name}`,
+      path: clientPath(path),
+    }))
+    const client = [
+      clientConfig(id, clientPath('index.ts'), 'client', panels),
+      ...panels.map(({ name, path }) => clientConfig(id, path, name)),
+    ]
     const node = [lib, ...(options.companions ?? [])]
     if (face === 'host') return options.hostPhase === true ? node : [SKIP_WORKSPACE_BUILD]
-    if (face === 'client') return options.hostPhase === true ? [client] : [...node, client]
-    return [...node, client]
+    if (face === 'client') return options.hostPhase === true ? client : [...node, ...client]
+    return [...node, ...client]
   }
 }
 
@@ -168,23 +190,69 @@ function clientLibraryConfig(
   }
 }
 
-function clientConfig(id: string, entry: string): UserConfig {
+/** Route Rolldown's CJS dynamic imports through the client factory loader. */
+function asyncChunkRequirePlugin(panels: readonly { name: string; path: string }[]): TsdownPlugin {
+  const chunks = new Map(panels.map(({ name, path }) => [resolvePath(REPOSITORY_ROOT, path), `./${name}.js`]))
   return {
-    name: `${id}/client`,
-    entry: { client: entry },
+    name: 'dsh-client-async-chunk-require',
+    resolveId(source, importer, { kind }) {
+      if (kind !== 'dynamic-import' || importer === undefined || !source.startsWith('./')) return null
+      const chunk = chunks.get(resolvePath(dirname(importer), source))
+      return chunk === undefined ? null : { id: chunk, external: true }
+    },
+    renderChunk(code, chunk, outputOptions) {
+      if (outputOptions.format !== 'cjs') return null
+      const source = new MagicString(code)
+      for (const dynamicImport of chunk.dynamicImports) {
+        const fileName = dynamicImport.startsWith('./') ? dynamicImport.slice(2) : dynamicImport
+        if (!/^client\.[A-Za-z0-9][A-Za-z0-9._-]*\.js$/.test(fileName)) continue
+        const specifier = `./${fileName}`
+        const escapedSpecifier = specifier.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+        // Explicit panel entries remain external import() calls in Rolldown's CJS output.
+        const call = new RegExp(
+          `Promise\\.resolve\\(\\)\\.then\\(\\(\\)\\s*=>\\s*require\\((['"])${escapedSpecifier}\\1\\)\\)`
+            + `|\\bimport\\((['"])${escapedSpecifier}\\2\\)`,
+          'gu',
+        )
+        const matches = [...code.matchAll(call)]
+        if (matches.length === 0) {
+          throw new Error(`client bundle compiler: dynamic chunk ${JSON.stringify(specifier)} has no generated import expression`)
+        }
+        for (const match of matches) {
+          source.overwrite(match.index, match.index + match[0].length, `require.async(${JSON.stringify(specifier)})`)
+        }
+      }
+      return source.hasChanged() ? { code: source.toString(), map: source.generateMap({ hires: true }) } : null
+    },
+    generateBundle(_outputOptions, bundle) {
+      for (const output of Object.values(bundle)) {
+        if (output.type !== 'chunk') continue
+        const dependency = output.imports.find(specifier => /^(?:\.\/)?client(?:\.[A-Za-z0-9._-]+)?\.js$/.test(specifier))
+        if (dependency !== undefined) {
+          throw new Error(`client bundle compiler: ${output.fileName} synchronously imports ${dependency}`)
+        }
+      }
+    },
+  }
+}
+
+function clientConfig(
+  id: string,
+  entry: string,
+  name: string,
+  panels: readonly { name: string; path: string }[] = [],
+): UserConfig {
+  return {
+    name: `${id}/${name}`,
+    entry: { [name]: entry },
     // Browser bundle lands next to the node half (single lib/ artifact dir;
     // the entryFileNames pin keeps it exactly lib/client.js). clean must stay
     // off — a default clean would wipe the node-half output emitted above.
     outDir: 'lib',
     format: 'cjs',
     platform: 'browser',
-    // 语法下限（0.14.1 块C，详档 §2.1 替代方案）：浏览器面产物必须能跑在 Android 10 /
-    // Chromium 87 上（纸面基线 PLAN-0.14.0-FORMAL-2026-09-13.md:109；唯一在案的实测老内核
-    // 恰好是 WebView 87.0.4280.101）。此前这里没有 target，浏览器 bundle 继承工具默认（es2024 级）
-    // → 产出可选链/类静态块等老内核解析期即失败的语法，整入口模块不执行 = 纯白无线索。
-    // 改**这里**（我方自有构建源）比在产物上打补丁更稳：下次构建自然正确。
-    // 上游 3 个 dist 产物的构建配置不在我们手里，仍由构建链 check-browser-syntax-floor --degrade 兜底。
-    target: 'chrome87',
+    // 与打包门禁共用浏览器目标；chrome87 会保留 WebView 83 无法解析的逻辑赋值。
+    target: BROWSER_TARGET,
     // Types ship from lib/types (tsc); dts here would wrap the banner/footer into .d.cts and break parsing.
     dts: false,
     // Plugin code is fetched outside Vite's module graph, so its own bundle
@@ -231,9 +299,23 @@ function clientConfig(id: string, entry: string): UserConfig {
           + 'cross-plugin value imports are forbidden; collaborate through cordis services (type-only imports are erased and never reach this gate)',
         )
       },
+    }, asyncChunkRequirePlugin(panels), {
+      name: 'dsh-xterm-browser-floor',
+      transform(code: string, id: string) {
+        // xterm's accessibility handler uses a Unicode property escape. Emit the
+        // equivalent C0 and C1 ranges before bundling and retain its source map.
+        const controlLiteral = String.raw`/\p{Control}/u`
+        if (!id.replaceAll('\\', '/').endsWith('/@xterm/xterm/lib/xterm.js') || !code.includes(controlLiteral)) return null
+        const source = new MagicString(code)
+        source.replaceAll(controlLiteral, String.raw`/[\x00-\x1f\x7f-\x9f]/u`)
+        return { code: source.toString(), map: source.generateMap({ hires: true }) }
+      },
     }, {
       name: 'dsh-css-modules-inline',
       resolveId(source: string, importer: string | undefined) {
+        if (source === XTERM_CSS) {
+          return CSS_VIRTUAL_PREFIX + createRequire(import.meta.url).resolve(XTERM_CSS) + CSS_VIRTUAL_SUFFIX
+        }
         if (!source.endsWith('.module.css')) return null
         const abs = importer !== undefined ? sourceAssetPath(source, importer) : source
         return CSS_VIRTUAL_PREFIX + abs + CSS_VIRTUAL_SUFFIX
@@ -247,7 +329,7 @@ function clientConfig(id: string, entry: string): UserConfig {
         const { code, exports: cssExports } = transform({
           filename: fileId,
           code: source,
-          cssModules: { pattern: '[hash]_[local]' },
+          cssModules: fileId.endsWith('.module.css') ? { pattern: '[hash]_[local]' } : false,
           minify: true,
         })
         const classMap: Record<string, string> = {}
@@ -272,13 +354,17 @@ function clientConfig(id: string, entry: string): UserConfig {
       },
     }],
     outputOptions: {
-      entryFileNames: 'client.js',
+      entryFileNames: '[name].js',
+      chunkFileNames: 'client.[name].js',
       // The map is served from /plugins/<scoped-package>/client.js.map. The
       // browser resolves its local sources back into URLs that mirror the
       // /packages/<group>/<package>/src directories; sourcesContent keeps them usable
       // without exposing that tree as an HTTP route.
       sourcemapPathTransform: browserSourcePath,
-      banner: `window.__ModuleLoader__.load({ id: ${JSON.stringify(id)}, factory: (require) => {`,
+      banner: chunk => {
+        const main = chunk.isEntry && chunk.fileName === 'client.js'
+        return `window.__ModuleLoader__.load({ id: ${JSON.stringify(id)}, ${main ? '' : `chunk: ${JSON.stringify(chunk.fileName)}, `}factory: (require) => {`
+      },
       footer: 'return module.exports; } });',
       intro: 'var module = { exports: {} }; var exports = module.exports;',
     },

@@ -1,0 +1,28 @@
+- id: agent-default-model
+  config:
+    provider: ondevice
+    model: android-local
+- insert:
+    - id: llm-pi-ai-android-local
+      name: '@deepseek-ai/dsh-llm-pi-ai/provider'
+      config:
+        provider: ondevice
+        displayName: Android Local
+        api: openai-completions
+        apiKeyEnv: DSH_ANDROID_INFERENCE_KEY
+        baseURL: http://127.0.0.1:18088/v1
+        compat:
+          supportsDeveloperRole: false
+          supportsReasoningEffort: false
+          maxTokensField: max_tokens
+        models:
+          - id: android-local
+            name: On-device model
+            contextWindow: 16384
+            maxTokens: 512
+- id: session-title-llm
+  disabled: true
+- id: tool-bash
+  disabled: true
+- id: llm-deepseek
+  disabled: true

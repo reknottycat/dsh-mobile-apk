@@ -22,13 +22,17 @@
 // 用法：node scripts/check-patch-mounts.mjs <patch.yml> <pkg_dir>...
 //       加 --self-test 跑内置正反控（不读文件）。
 // 退出码：0 = 双向一致；1 = 任一方向有缺失（打印缺失清单）；2 = 用法错误。
-import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
-
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
 const TOP_ITEM = /^-(?:\s|$)/
 const TOP_ENTRY = /^(?:-\s+id:|-\s+name:)/
 const ENTRY_ITEM = /^(\s*)-\s+(id|name):\s*(.*)$/
 const KEY_NAME = /^(\s*)name:\s*(.*)$/
+
+/** SKIP 计数器（check-gate-skips.mjs 要求每条 SKIP 行自带 (#n) 计数）。 */
+let skipped = 0
 
 /** 去掉 YAML 标量的引号与行尾注释。 */
 function scalar(value) {
@@ -60,7 +64,12 @@ export function parseEntries(text) {
   }
   const entries = []
   for (const block of blocks) {
-    const isInsert = /^-\s+insert:\s*$/.test(block.head)
+    /* 组头认 YAML 注释（#1036 复现 4）：原来要求**裸** `- insert:`，于是
+     * `- insert:  # group` 不被当成 insert 组 ⇒ 整组子条目一条都不解析 ⇒ 11 个注入包
+     * 全部报「缺少挂载」。一个纯注释就能让整组从判据里消失，而这既不是语法错误也不是
+     * 真实缺挂载——它是**判据只认一种写法**。判法：剥掉行尾注释再比对。 */
+    const headNoComment = block.head.replace(/\s+#.*$/, '').trimEnd()
+    const isInsert = /^-\s+insert:\s*$/.test(headNoComment)
     let entryIndent = 0
     if (isInsert) {
       let min = -1
@@ -73,7 +82,7 @@ export function parseEntries(text) {
       }
       if (min < 0) continue
       entryIndent = min
-    } else if (!TOP_ENTRY.test(block.head)) {
+    } else if (!TOP_ENTRY.test(headNoComment)) {
       continue
     }
     let entry = null
@@ -94,11 +103,132 @@ export function parseEntries(text) {
   return entries.filter((e) => e.id !== null || e.name !== null)
 }
 
-/** 条目名集合（只认条目，不认配置块内的显示名）。 */
+/** 条目名集合（只认条目，不认配置块内的显示名）。遍历用；重数与 id 判据见 entryProblems。 */
 export function mountedNames(text) {
   const out = new Set()
   for (const entry of parseEntries(text)) if (entry.name !== null && entry.name !== '') out.add(entry.name)
   return out
+}
+
+/**
+ * 动态加载豁免：scripts/plugin-dirs.json 的 dynamicOnly。
+ *
+ * 为什么需要：bootstrap 的 apply() 需要函数型 config（linuxAssetIO），YAML 装配表达不了，
+ * 只能由宿主在用户显式启用时动态加载 —— 它必须随快照注入，却**不能**出现在 profile patch。
+ * 不做显式登记时，双向 ⊇ 判据会把它当漏挂拒包（判据正确，结论错误）。
+ *
+ * 豁免不是全局跳过：每个豁免项都必须在仓内找到**静态 import 该包名**的源码，
+ * 找不到就判红（否则谁都能往登记表塞包）；未登记的包照旧按漏挂判红。
+ */
+export function dynamicOnlyOf(manifest) {
+  const list = Array.isArray(manifest?.dynamicOnly) ? manifest.dynamicOnly : []
+  return new Set(list.map((d) => String(d).replace(/\\/g, '/').replace(/\/+$/, '')))
+}
+
+/** 仓内是否有一处源码静态 import/require 了该包名（跳过 node_modules / lib 产物）。 */
+export function hasStaticImport(root, pkgName) {
+  const needle = new RegExp(
+    String.raw`(?:from|import|require)\s*\(?\s*['"]` + pkgName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + String.raw`(?:/[^'"]*)?['"]`,
+  )
+  const SKIP = new Set(['node_modules', 'lib', '.git', 'build', 'out', '.deploy-tmp', '_dsh-wt'])
+  const walk = (dir, depth) => {
+    if (depth > 6) return false
+    let names = []
+    try { names = readdirSync(dir) } catch { return false }
+    for (const name of names) {
+      if (SKIP.has(name)) continue
+      const full = join(dir, name)
+      let st
+      try { st = statSync(full) } catch { continue }
+      if (st.isDirectory()) { if (walk(full, depth + 1)) return true; continue }
+      if (!/\.(?:m?js|cjs|ts|tsx)$/.test(name)) continue
+      let text = ''
+      try { text = readFileSync(full, 'utf8') } catch { continue }
+      if (needle.test(text)) return true
+    }
+    return false
+  }
+  return walk(root, 0)
+}
+
+/**
+ * 正向差集判定（纯函数，真检与 --self-test 共用）。
+ * @param injected - 注入包名集合。
+ * @param mounted - profile patch 挂载包名集合。
+ * @param dynamicNames - dynamicOnly 登记项对应的包名集合。
+ * @param hasImport - 包名 -> 仓内是否有静态 import。
+ * @returns { missing, deadExemptions }
+ */
+export function exemptionGaps(injected, mounted, dynamicNames, hasImport) {
+  const missing = [...injected].filter((n) => !mounted.has(n) && !dynamicNames.has(n))
+  const deadExemptions = [...dynamicNames].filter((n) => !hasImport(n))
+  return { missing, deadExemptions }
+}
+
+/**
+ * 豁免项的可证性：仓内要么有静态 import 该包名的源码，要么该包自己的 package.json
+ * 声明了同名且入口指向 `./lib`（loader 按 node_modules 解析、注入器只带 lib/** + package.json）。
+ * 两条都不成立 ⇒ 这个包进了注入集却没有任何加载路径，豁免就是掩盖漏挂。
+ * @param root - 仓根。
+ * @param dirs - 注入源目录（相对仓根）。
+ * @param dynamicOnly - 豁免登记（相对仓根的目录集合）。
+ * @returns { name, dir }[] 无加载证据的豁免项。
+ */
+export function unprovenExemptions(root, dirs, dynamicOnly) {
+  const out = []
+  for (const dir of dynamicOnly) {
+    const full = join(root, dir)
+    let pkg
+    try { pkg = JSON.parse(readFileSync(join(full, 'package.json'), 'utf8')) } catch { out.push({ name: null, dir }); continue }
+    if (!dirs.includes(dir)) { out.push({ name: pkg.name ?? null, dir }); continue }
+    const entry = pkg.exports?.['.'] ?? pkg.main
+    const loadable = typeof pkg.name === 'string' && entry === './lib/index.js'
+    if (!loadable || !hasStaticImport(root, pkg.name)) out.push({ name: pkg.name ?? null, dir })
+  }
+  return out
+}
+
+/**
+ * 条目级**集合退化**判据（#1036 复现 1/2/5）：只比包名 Set 会丢掉重数，也完全不看 id。
+ *
+ * 三件事在 Set 里全部不可见，而它们在**装配期**是硬冲突（cordis 按 id 定位条目）：
+ *   · 同一 **id** 出现两次 —— 后者只覆盖/抢占前者，先挂的那个静默不生效；
+ *   · 同一 **包名** 挂两次 —— 同一插件被装配两遍（服务重复注册 / 工具面重复）；
+ *   · 一个 id 只出现一次但被两个**不同**包名共用 —— 同上，第一个静默让位。
+ * 这三种形态的共同点：包名集合完全正确，双向差集一条不报，门禁全绿，而设备上少一块或双注册。
+ *
+ * @param text patch 文件全文。
+ * @returns 问题描述数组（空数组 = 无冲突）。
+ */
+export function entryProblems(text) {
+  const problems = []
+  const ids = new Map()
+  const names = new Map()
+  for (const entry of parseEntries(text)) {
+    if (entry.id !== null && entry.id !== '') ids.set(entry.id, (ids.get(entry.id) ?? 0) + 1)
+    if (entry.name !== null && entry.name !== '') names.set(entry.name, (names.get(entry.name) ?? 0) + 1)
+  }
+  for (const [id, n] of ids) if (n > 1) problems.push('条目 id 重复 ' + n + ' 次: ' + id + '（cordis 按 id 定位，后者抢前者，先挂的静默不生效）')
+  for (const [name, n] of names) if (n > 1) problems.push('包名重复挂载 ' + n + ' 次: ' + name + '（同一插件被装配两遍 = 服务/工具面重复注册）')
+  return problems
+}
+
+/**
+ * `@deepseek-ai/*` 前缀豁免的**边界**（#1036 复现 3）。
+ *
+ * 原实现是 `!n.startsWith('@deepseek-ai/')` 就豁免——于是 patch 里挂一个全仓不存在的
+ * `@deepseek-ai/dsh-retired-xyz` 也全绿：上游删包后留下的空挂载没有任何人说话，
+ * 设备上那一行只是「找不到模块」，而门禁说「双向一致」。
+ * 边界 = 引擎 overlay 的 packages 清单（`scripts/snapshot-config/engine-overlay.json`）——
+ * 那正是注入链要装进快照的引擎包集合，是这条豁免唯一有据可依的判据。
+ *
+ * @param names 挂载包名。
+ * @param known 引擎 overlay 登记的 @deepseek-ai 包名集合（读不到时传 null ⇒ 不判，由调用方报 SKIP）。
+ * @returns 前缀合法但 overlay 里没有的包名。
+ */
+export function unknownEnginePackages(names, known) {
+  if (known === null) return []
+  return [...names].filter((n) => n.startsWith('@deepseek-ai/') && !known.has(n))
 }
 
 if (process.argv.includes('--self-test')) {
@@ -129,13 +259,105 @@ if (process.argv.includes('--self-test')) {
   const want = new Set(['@dsh-android/dsh-shell-termux', '@dsh-android/dsh-host-web-compat', '@deepseek-ai/dsh-llm-pi-ai'])
   const missing = [...want].filter((x) => !got.has(x))
   const extra = [...got].filter((x) => !want.has(x))
-  const ok = missing.length === 0 && extra.length === 0 && got.size === 3
-  console.log((ok ? 'PATCH-MOUNTS SELF-TEST PASSED' : 'PATCH-MOUNTS SELF-TEST FAILED')
-    + '（条目名 ' + got.size + ' / 期望 3；缺 ' + JSON.stringify(missing) + '；多 ' + JSON.stringify(extra) + '）')
-  if (!ok) process.exit(1)
+  {
+  // 动态加载豁免的判据：豁免项免于「必须挂载」，但**不豁免**静态 import 证据；
+  // 未登记的包照旧按漏挂判红（负控 2 证明这条没有变成全局跳过）。
+  const controls = [
+    {
+      label: '正控: dynamicOnly 包不挂载也通过（且 import 可证）',
+      run: () => exemptionGaps(
+        new Set(['@dsh-android/linux-bootstrap', '@dsh-android/dsh-session-delete']),
+        new Set(['@dsh-android/dsh-session-delete']),
+        new Set(['@dsh-android/linux-bootstrap']),
+        () => true,
+      ),
+      ok: (g) => g.missing.length === 0 && g.deadExemptions.length === 0,
+    },
+    {
+      label: '负控: 未登记的注入包缺挂载必须判红',
+      run: () => exemptionGaps(
+        new Set(['@dsh-android/linux-bootstrap', '@dsh-android/dsh-session-delete']),
+        new Set(),
+        new Set(['@dsh-android/linux-bootstrap']),
+        () => true,
+      ),
+      ok: (g) => g.missing.length === 1 && g.missing[0] === '@dsh-android/dsh-session-delete',
+    },
+    {
+      label: '负控: 豁免项没有静态 import 证据必须判红',
+      run: () => exemptionGaps(
+        new Set(['@dsh-android/linux-bootstrap']),
+        new Set(),
+        new Set(['@dsh-android/linux-bootstrap']),
+        () => false,
+      ),
+      ok: (g) => g.deadExemptions.length === 1,
+    },
+  ]
+  let bad = 0
+  for (const control of controls) {
+    const produced = control.run()
+    if (control.ok(produced)) console.log('SELF-TEST PASSED  ' + control.label)
+    else {
+      console.log('SELF-TEST FAILED  ' + control.label + ' — produced: ' + JSON.stringify(produced))
+      bad += 1
+    }
+  }
+  if (bad > 0) process.exit(1)
+  }
+  const cases = []
+  cases.push(['条目形态与配置块内显示名', missing.length === 0 && extra.length === 0 && got.size === 3,
+    '条目名 ' + got.size + ' / 期望 3；缺 ' + JSON.stringify(missing) + '；多 ' + JSON.stringify(extra)])
+
+  /* ── #1036：四条「Set 看不见」的形态 ────────────────────────────────────────
+   * 这四条的共同点是**包名集合完全正确**，而装配期行为已经错了：
+   * id 冲突 / 包名挂两次 / 前缀豁免挂不存在的包 / 组头带注释让整组消失。
+   * 前三条在原实现里全绿（Set 丢掉重数，也没人看 id），第四条整组不解析 ⇒ 反方向假红。 */
+  const TWO_GROUPS = [
+    '- insert:',
+    "    - id: shell-termux",
+    "      name: '@dsh-android/dsh-shell-termux'",
+    '- insert:',
+    "    - id: host-web-compat",
+    "      name: '@dsh-android/dsh-host-web-compat'",
+  ].join('\n')
+  cases.push(['#1036 合规双 insert 组：无条目级冲突', entryProblems(TWO_GROUPS).length === 0, JSON.stringify(entryProblems(TWO_GROUPS))])
+
+  const dupId = TWO_GROUPS.replace('- insert:\n    - id: host-web-compat', '- insert:\n    - id: shell-termux')
+  cases.push(['#1036 反证：两个条目同一个 id ⇒ 判红（cordis 按 id 定位，后者抢前者）',
+    entryProblems(dupId).some((p) => p.includes('条目 id 重复')), JSON.stringify(entryProblems(dupId))])
+
+  const dupName = TWO_GROUPS.replace("    - id: host-web-compat\n      name: '@dsh-android/dsh-host-web-compat'",
+    "    - id: host-web-compat-dup\n      name: '@dsh-android/dsh-shell-termux'")
+  cases.push(['#1036 反证：同一包名挂两次 ⇒ 判红（同一插件装配两遍）',
+    entryProblems(dupName).some((p) => p.includes('包名重复挂载')), JSON.stringify(entryProblems(dupName))])
+
+  const commentedHead = '- insert:  # group\n    - id: shell-termux\n      name: \'@dsh-android/dsh-shell-termux\''
+  cases.push(['#1036 反证：insert 组头带 YAML 注释 ⇒ 子条目仍要解析出来（原实现整组消失）',
+    mountedNames(commentedHead).has('@dsh-android/dsh-shell-termux'), JSON.stringify([...mountedNames(commentedHead)])])
+
+  const engineNames = new Set(['@deepseek-ai/dsh-llm-pi-ai', '@deepseek-ai/dsh-base'])
+  cases.push(['#1036 反证：@deepseek-ai/* 前缀无边界 ⇒ 挂未登记包判红',
+    unknownEnginePackages(new Set(['@deepseek-ai/dsh-retired-xyz']), engineNames).length === 1,
+    JSON.stringify(unknownEnginePackages(new Set(['@deepseek-ai/dsh-retired-xyz']), engineNames))])
+  cases.push(['#1036 放行例：@deepseek-ai/* 前缀在 overlay 清单内 ⇒ 不判红',
+    unknownEnginePackages(new Set(['@deepseek-ai/dsh-base']), engineNames).length === 0,
+    JSON.stringify(unknownEnginePackages(new Set(['@deepseek-ai/dsh-base']), engineNames))])
+  cases.push(['#1036 放行例：非 @deepseek-ai 包不受前缀豁免边界约束（由双向差集判定）',
+    unknownEnginePackages(new Set(['@dsh-android/x', 'dshmarketplace-plugin']), engineNames).length === 0,
+    JSON.stringify(unknownEnginePackages(new Set(['@dsh-android/x', 'dshmarketplace-plugin']), engineNames))])
+
+  let bad = 0
+  for (const [label, ok, detail] of cases) {
+    console.log((ok ? 'PASS  ' : 'FAIL  ') + label + (ok ? '' : '  -> ' + detail))
+    if (!ok) bad += 1
+  }
+  console.log(bad === 0
+    ? 'PATCH-MOUNTS SELF-TEST PASSED（' + cases.length + ' 项）'
+    : 'PATCH-MOUNTS SELF-TEST FAILED（' + bad + '/' + cases.length + ' 项）')
+  if (bad !== 0) process.exit(1)
   process.exit(0)
 }
-
 const [patchPath, ...dirs] = process.argv.slice(2)
 if (!patchPath || dirs.length === 0) {
   console.error('用法: node scripts/check-patch-mounts.mjs <patch.yml> <pkg_dir>...')
@@ -146,24 +368,72 @@ const patch = readFileSync(patchPath, 'utf8')
 // patch 挂载集：**插件条目**的 `name:` 包名（含 `@scope/` 形式；配置块内的显示名不计）。
 const mounted = mountedNames(patch)
 
+/* 条目级集合退化（id 重复 / 包名重复挂载）：包名 Set 看不见，双向差集也一条不报。 */
+const entryIssues = entryProblems(patch)
+
+/* @deepseek-ai/* 的豁免边界：以引擎 overlay 的 packages 清单为准。
+ * overlay 读不到时不判（SKIP 计数），而不是默默放行——「判据看不见输入」必须显式说出来。 */
+const OVERLAY = join(dirname(fileURLToPath(import.meta.url)), 'snapshot-config', 'engine-overlay.json')
+let engineKnown = null
+if (existsSync(OVERLAY)) {
+  try {
+    engineKnown = new Set(Object.keys(JSON.parse(readFileSync(OVERLAY, 'utf8')).packages ?? {}))
+  } catch { engineKnown = null }
+}
+if (engineKnown === null) {
+  skipped += 1
+  console.log('SKIP(#' + skipped + ') @deepseek-ai/* 豁免边界未判（引擎 overlay 不在场或不可解析：snapshot-config/engine-overlay.json）')
+}
+const ghostEngine = unknownEnginePackages(mounted, engineKnown)
+
 const injected = new Set()
+const dynamicNames = new Set()
+const manifestPath = join(ROOT, 'scripts', 'plugin-dirs.json')
+const manifest = existsSync(manifestPath) ? JSON.parse(readFileSync(manifestPath, 'utf8')) : {}
+const dynamicOnly = dynamicOnlyOf(manifest)
 for (const d of dirs) {
   try {
     const pkg = JSON.parse(readFileSync(join(d, 'package.json'), 'utf8'))
     injected.add(pkg.name)
+    const rel = String(d).replace(/\\/g, '/').replace(new RegExp('^' + ROOT.replace(/\\/g, '/') + '/'), '')
+    if (dynamicOnly.has(rel)) dynamicNames.add(pkg.name)
   } catch {
     injected.add(d.split(/[\\/]/).pop())
   }
 }
 
-// 正向：注入集 ⊆ 挂载集（注入进快照却未挂载 = 功能静默不装载）
-const missing = [...injected].filter((n) => !mounted.has(n))
+// 正向：注入集 ⊆ 挂载集（注入进快照却未挂载 = 功能静默不装载）。
+// 唯一例外是 dynamicOnly 显式登记的包：不挂 profile，但必须有仓内静态 import 证据。
+const gaps = exemptionGaps(injected, mounted, dynamicNames, (n) => hasStaticImport(ROOT, n))
+const missing = gaps.missing
+// 豁免的可证性用 unprovenExemptions 判（静态 import 或包自身清单），不再只看 import。
+const deadExemptions = unprovenExemptions(ROOT, (manifest.dirs ?? []).map((d) => String(d).replace(/\\/g, '/')),
+  [...dynamicOnly]).map((e) => e.name ?? e.dir)
 // 反向：挂载集 ∩ 本仓注入面 ⊆ 注入集（挂载了但清单/调用方没注入 = 装配失败或旧版残留）
 const ENGINE_SCOPE = '@deepseek-ai/'
 const unmounted = [...mounted].filter((n) => !injected.has(n) && !n.startsWith(ENGINE_SCOPE))
 
-if (missing.length === 0 && unmounted.length === 0) {
-  console.log('patch mounts ok (双向): ' + injected.size + ' 个注入包全部挂载（' + [...injected].sort().join(', ') + '）')
+if (deadExemptions.length > 0) {
+  console.error('dynamicOnly 未能证明加载入口: ' + deadExemptions.join(', '))
+  process.exit(1)
+}
+if (entryIssues.length > 0) {
+  for (const p of entryIssues) console.error('patch 条目级冲突: ' + p)
+}
+if (ghostEngine.length > 0) {
+  console.error('@deepseek-ai/* 挂载了引擎 overlay 里不存在的包: ' + ghostEngine.join(', '))
+  console.error('（上游删包/改名后留下的空挂载：设备上那一行只会「找不到模块」，'
+    + '而包名双向差集一条都不报。核对 scripts/snapshot-config/engine-overlay.json 的 packages，'
+    + '确认包名后再决定是改名还是删条目）')
+}
+
+if (missing.length === 0 && unmounted.length === 0 && entryIssues.length === 0 && ghostEngine.length === 0) {
+  // 收口行带 SKIP= 是 check-gate-skips 的纪律：本脚本有「引擎 overlay 不在场」这一处 SKIP，
+  // 汇总必须把它的计数写出来，否则聚合链分不清「没有 SKIP」与「SKIP 了但没人记」。
+  console.log('patch mounts ok (双向 + 条目级): ' + injected.size + ' 个注入包全部挂载（' + [...injected].sort().join(', ') + '）'
+    + '；条目 ' + parseEntries(patch).length + ' 条无 id/包名冲突'
+    + (engineKnown === null ? '' : '；@deepseek-ai 前缀 ' + engineKnown.size + ' 个包内有界')
+    + '；SKIP=' + skipped)
   process.exit(0)
 }
 if (missing.length > 0) {

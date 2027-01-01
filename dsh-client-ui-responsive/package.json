@@ -10,10 +10,6 @@
       "types": "./lib/types/index.d.ts",
       "default": "./lib/index.js"
     },
-    "./invariant": {
-      "types": "./lib/types/invariant.d.ts",
-      "default": "./lib/invariant.js"
-    },
     "./client": {
       "types": "./lib/types/client/index.d.ts",
       "default": "./lib/client.js"
@@ -35,53 +31,88 @@
   "scripts": {
     "build": "tsc -p . && tsdown --config tsdown.config.ts",
     "typecheck": "tsc -p . --noEmit",
-    "test": "vitest run"
+    "test": "vitest run --reporter=verbose"
   },
   "files": [
     "lib/index.js",
-    "lib/invariant.js",
     "lib/client.js",
-    "lib/types/**/*.d.ts"
+    "lib/client.*.js",
+    "lib/types/**/*.d.ts",
+    "src/client/mobile/upstream-browser/LICENSE",
+    "src/client/mobile/upstream-browser/SOURCE.json",
+    "src/client/mobile/upstream-browser/README.md"
   ],
   "license": "MIT",
   "private": true,
-  "overrides": {
-    "@deepseek-ai/dsh-session": "0.1.7-rc.2",
-    "@deepseek-ai/dsh-scope": "0.1.7-rc.2",
-    "@deepseek-ai/dsh-invariants": "0.1.7-rc.2"
-  },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "^4.0.4",
-    "@deepseek-ai/dsh-client-ui-settings": "0.1.7-rc.2",
-    "@deepseek-ai/dsh-api-workspace-controller": "0.1.7-rc.2",
-    "@deepseek-ai/dsh-client-ui-workspace": "0.1.7-rc.2",
-    "@deepseek-ai/dsh-client-ui-slots": "0.1.7-rc.2",
-    "@deepseek-ai/dsh-client-ui-theme": "0.1.7-rc.2",
-    "@deepseek-ai/dsh-invariants": "0.1.7-rc.2",
-    "react": "^18.2.0"
+    "@deepseek-ai/cordis": "4.3.0",
+    "@deepseek-ai/dsh-api-workspace-controller": "0.4.0-rc.2",
+    "@deepseek-ai/dsh-client-ui-settings": "0.4.0-rc.2",
+    "@deepseek-ai/dsh-client-ui-slots": "0.4.0-rc.2",
+    "@deepseek-ai/dsh-client-ui-theme": "0.4.0-rc.2",
+    "@deepseek-ai/dsh-client-ui-workspace": "0.4.0-rc.2",
+    "react": "^18.2.0 || ^19.0.0"
   },
   "devDependencies": {
-    "@deepseek-ai/cordis": "4.0.4",
-    "@deepseek-ai/dsh-client-store": "0.1.7-rc.2",
-    "@deepseek-ai/dsh-client-ui-conversation": "0.1.7-rc.2",
-    "@deepseek-ai/dsh-client-ui-layout": "0.1.7-rc.2",
-    "@deepseek-ai/dsh-client-ui-session": "0.1.7-rc.2",
-    "@deepseek-ai/dsh-client-ui-settings": "0.1.7-rc.2",
-    "@deepseek-ai/dsh-client-ui-sidebar-right": "0.1.7-rc.2",
-    "@deepseek-ai/dsh-client-ui-slots": "0.1.7-rc.2",
-    "@deepseek-ai/dsh-client-ui-theme": "0.1.7-rc.2",
-    "@deepseek-ai/dsh-invariants": "0.1.7-rc.2",
+    "@deepseek-ai/cordis": "4.3.0",
+    "@deepseek-ai/dsh-api-gateway": "0.4.0-rc.2",
+    "@deepseek-ai/dsh-api-session-controller": "0.4.0-rc.2",
+    "@deepseek-ai/dsh-api-workspace-controller": "0.4.0-rc.2",
+    "@deepseek-ai/dsh-client-locale": "0.4.0-rc.2",
+    "@deepseek-ai/dsh-client-resources": "0.4.0-rc.2",
+    "@deepseek-ai/dsh-client-shortcuts": "0.4.0-rc.2",
+    "@deepseek-ai/dsh-client-store": "0.4.0-rc.2",
+    "@deepseek-ai/dsh-client-ui-conversation": "0.4.0-rc.2",
+    "@deepseek-ai/dsh-client-ui-dockkit": "0.4.0-rc.2",
+    "@deepseek-ai/dsh-client-ui-layout": "0.4.0-rc.2",
+    "@deepseek-ai/dsh-client-ui-primitives": "0.4.0-rc.2",
+    "@deepseek-ai/dsh-client-ui-renderer": "0.4.0-rc.2",
+    "@deepseek-ai/dsh-client-ui-session": "0.4.0-rc.2",
+    "@deepseek-ai/dsh-client-ui-settings": "0.4.0-rc.2",
+    "@deepseek-ai/dsh-client-ui-sidebar": "0.4.0-rc.2",
+    "@deepseek-ai/dsh-client-ui-sidebar-documentpreview": "0.4.0-rc.2",
+    "@deepseek-ai/dsh-client-ui-sidebar-right": "0.4.0-rc.2",
+    "@deepseek-ai/dsh-client-ui-slots": "0.4.0-rc.2",
+    "@deepseek-ai/dsh-client-ui-theme": "0.4.0-rc.2",
+    "@deepseek-ai/dsh-client-ui-workspace": "0.4.0-rc.2",
+    "@deepseek-ai/dsh-session": "0.4.0-rc.2",
+    "@deepseek-ai/dsh-util-code-language": "0.4.0-rc.2",
+    "@shikijs/langs": "^4.4.3",
     "@types/react": "~18.3.1",
+    "@xterm/addon-fit": "0.10.0",
+    "@xterm/xterm": "5.5.0",
+    "acorn": "8.15.0",
+    "anser": "^2.3.5",
+    "clsx": "2.1.1",
+    "diff": "^9.0.0",
+    "immer": "10.2.0",
     "jsdom": "^24.1.0",
+    "katex": "^0.18.7",
     "lightningcss": "^1.32.0",
+    "magic-string": "0.30.21",
+    "mdast-util-from-markdown": "^2.0.3",
+    "mdast-util-gfm": "^3.1.0",
+    "mdast-util-math": "^3.0.0",
+    "micromark-core-commonmark": "^2.0.3",
+    "micromark-extension-gfm": "^3.0.0",
+    "micromark-extension-math": "^3.1.0",
+    "micromark-factory-space": "^2.0.1",
+    "micromark-util-character": "^2.1.1",
+    "micromark-util-classify-character": "^2.0.1",
+    "micromark-util-sanitize-uri": "^2.0.1",
+    "micromark-util-symbol": "^2.0.1",
     "react": "^18.2.0",
     "react-dom": "^18.2.0",
+    "shiki": "^4.4.3",
+    "simple-icons": "16.31.0",
     "tsdown": "^0.22.2",
     "typescript": "^5.5.0",
-    "vitest": "^2.1.0"
+    "vitest": "^2.1.0",
+    "zustand": "4.5.7"
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/kelai141/dsh-client-ui-responsive.git"
+    "url": "https://github.com/kelai141/dsh-mobile-apk.git",
+    "directory": "dsh-client-ui-responsive"
   }
 }

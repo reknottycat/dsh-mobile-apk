@@ -31,10 +31,10 @@ internal class ConfigTransfer(private val homeDir: File, private val dshDataDir:
       if (!src.exists()) return """{"ok":false,"error":"settings.yaml 不存在（引擎尚未初始化？）"}"""
       val dstDir = File(File(dshDataDir, "exports"), "config")
       dstDir.mkdirs()
-      val tmp = File(dstDir, ".settings.yaml.tmp")
-      src.copyTo(tmp, overwrite = true)
       val dst = File(dstDir, "settings.yaml")
-      if (!tmp.renameTo(dst)) throw java.io.IOException("rename failed")
+      // 唯一临时名 + fsync + 原子发布（#1057）：固定名 tmp 并发导出会互相踩，无 fsync 则
+      // 可能把还没落盘的半份配置当新值发布出去。
+      AtomicFileReplace.writeText(dst, src.readText())
       LogCollector.log("dsh-shell", "config exported to " + dst.absolutePath)
       """{"ok":true,"path":"${dst.absolutePath.replace("\\", "\\\\")}"}"""
     } catch (t: Throwable) {
@@ -54,9 +54,8 @@ internal class ConfigTransfer(private val homeDir: File, private val dshDataDir:
         val bak = File(dst.parentFile, "settings.yaml.import-backup")
         dst.copyTo(bak, overwrite = true)
       }
-      val tmp = File(dst.parentFile, ".settings.yaml.import-tmp")
-      src.copyTo(tmp, overwrite = true)
-      if (!tmp.renameTo(dst)) throw java.io.IOException("rename failed")
+      val bytes = src.readBytes()
+      AtomicFileReplace.writeBytes(dst, bytes)
       LogCollector.log("dsh-shell", "config imported from " + src.absolutePath)
       """{"ok":true,"path":"${dst.absolutePath.replace("\\", "\\\\")}","hint":"引擎会热加载；若未生效请开发者选项里重启引擎"}"""
     } catch (t: Throwable) {
@@ -79,275 +78,316 @@ internal class ConfigTransfer(private val homeDir: File, private val dshDataDir:
  *   appop 在厂商 ROM 的生效性待真机验证（Phase 5 API 29 行）。
  */
 internal class DirectoryPickerController(private val activity: MainActivity) {
+  private val main = android.os.Handler(android.os.Looper.getMainLooper())
+  private val picks = DirectoryPickState()
+  private var timeout: Runnable? = null
+  private var launcher: androidx.activity.result.ActivityResultLauncher<*>? = null
+  private var dialog: android.app.AlertDialog? = null
+  private var guidePermissionPending = false
+  private val storagePermissions = arrayOf(
+    android.Manifest.permission.READ_EXTERNAL_STORAGE,
+    android.Manifest.permission.WRITE_EXTERNAL_STORAGE,
+  )
 
-  private var pendingPickCallback: String? = null
-  /** M3：上次 pick 因缺权限挂起（onResume 续启/结算的依据）。 */
-  private var pendingPermissionRequest = false
+  /** JS 接口可能来自 WebView 桥线程。只跨线程携带请求标识和文档代次。 */
+  fun pickDirectoryWithPermissionCheck(callbackId: String) {
+    val document = picks.document
+    main.post {
+      if (document != picks.document || !canReply()) return@post
+      val request = if (guidePermissionPending) null else picks.begin(callbackId, document)
+      if (request == null) {
+        if (picks.current?.callback != callbackId) reply(callbackId, null)
+        return@post
+      }
+      timeout = Runnable { finish(request, null) }.also { main.postDelayed(it, 5 * 60_000L) }
+      guarded(request) {
+        val sdk = android.os.Build.VERSION.SDK_INT
+        when {
+          sdk >= 30 && !android.os.Environment.isExternalStorageManager() -> {
+            if (showSettings(request)) {
+              activity.webView.evaluateJavascript("window.__dshBridge?.onPermissionRequired?.()", null)
+            }
+          }
+          sdk == 29 || (sdk <= 28 && storagePermissions.any {
+            activity.checkSelfPermission(it) != android.content.pm.PackageManager.PERMISSION_GRANTED
+          }) -> askPermission(request)
+          else -> chooseDirectory(request)
+        }
+      }
+    }
+  }
 
-  private val directoryPicker =
-    activity.registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
-      pickTtlHandler.removeCallbacks(pickTtlRunnable)
-      val callback = pendingPickCallback
-      pendingPickCallback = null
-      pendingPermissionRequest = false
-      if (callback != null) {
-        if (uri != null) {
-          // SAF 持久化（docs/ANDROID10-SAF-ROUTING.md 方案 A）：系统 SAF 授权默认随
-          // 进程结束失效——takePersistable 后重启仍在，sharedDirs 不再变死路径。
-          // ST-24（S0 死状态清理）：原先另把 tree URI 留档到一张私有 prefs 目录清单，但全仓无任何
-          // 消费方（有写无读），且与真源（系统 getPersistedUriPermissions）构成双口径。该清单与
-          // 写入点已删除：SAF 授权事实只以系统持久化授权为准。
+  private fun canReply(): Boolean = !activity.isFinishing && !activity.isDestroyed &&
+    activity.webViewReady && isEngineSource(activity.webView.url.orEmpty())
+
+  private fun guarded(request: DirectoryPickState.Request, action: () -> Unit) {
+    if (!picks.active(request)) return
+    try {
+      if (canReply()) action() else finish(request, null, publish = false)
+    } catch (e: Exception) {
+      Log.w("dsh-shell", "directory selection failed", e)
+      finish(request, null)
+    }
+  }
+
+  /** 每次系统启动器绑定自己的请求。旧页面的迟到结果不能认领后来恰好同名的回调。 */
+  private fun chooseDirectory(request: DirectoryPickState.Request) {
+    request.path = null
+    val picker = activity.activityResultRegistry.register(
+      "directory-" + java.util.UUID.randomUUID(), ActivityResultContracts.OpenDocumentTree(),
+    ) { uri ->
+      guarded(request) {
+        releaseLauncher()
+        if (uri == null) {
+          finish(request, null)
+        } else {
           try {
             activity.contentResolver.takePersistableUriPermission(
-              uri,
-              android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or
-                android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+              uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
             )
           } catch (_: SecurityException) {
-            // 部分 ROM 返回非 persistable 授权：降级为会话内有效，不阻断 pick。
+            // 不支持持久化授权的提供者仍须经过真实路径的写探测。
           }
-          // Android 10（API 29）：SAF 授权 ≠ 引擎 raw path 写权限（scoped storage FUSE 拦截，
-          // 方案 B）——经既有 ADB 授权链解锁 appop LEGACY_STORAGE（shell uid 持
-          // MANAGE_APP_OPS_MODES），异步执行不阻塞 pick 结算；真机验证归 Phase 5。
-          if (android.os.Build.VERSION.SDK_INT == 29) {
-            activity.unlockLegacyStorageApi29()
-          }
-          val path = AndroidBridge.resolvePickedPath(uri)
-          activity.webView.evaluateJavascript(
-            "window.__dshBridge?.onDirectoryPicked?.(" + jsString(callback) + ", " + jsString(path) + ")", null,
-          )
-        } else {
-          // 用户取消：回传 null，让引擎侧 pick() 以取消结算（否则页面轮询
-          // 会继续拿到同一请求反复唤起选择器——设备实证的 picker 堆叠）。
-          activity.webView.evaluateJavascript(
-            "window.__dshBridge?.onDirectoryPicked?.(" + jsString(callback) + ", null)", null,
-          )
+          if (android.os.Build.VERSION.SDK_INT == 29) activity.unlockLegacyStorageApi29()
+          settlePickedPath(request, AndroidBridge.resolvePickedPath(uri))
         }
       }
     }
+    launcher = picker
+    picker.launch(null)
+  }
 
-  /** H2：壳侧 pick 占槽 TTL（与引擎侧 5 分钟 TTL 对齐）——SAF 结果永远
-   *  不回来（系统设置页停留/进程被杀恢复/缺权限路径）时自动清槽并按取消
-   *  结算，避免后续目录选择被单槽永久拒绝。 */
-  private val pickTtlHandler = android.os.Handler(android.os.Looper.getMainLooper())
-  private val pickTtlRunnable = Runnable {
-    val callback = pendingPickCallback
-    pendingPickCallback = null
-    pendingPermissionRequest = false
-    if (callback != null) {
-      try {
-        activity.webView.evaluateJavascript(
-          "window.__dshBridge?.onDirectoryPicked?.(" + jsString(callback) + ", null)", null,
+  private fun askPermission(request: DirectoryPickState.Request) {
+    val permission = activity.activityResultRegistry.register(
+      "directory-permission-" + java.util.UUID.randomUUID(), ActivityResultContracts.RequestMultiplePermissions(),
+    ) { grants ->
+      guarded(request) {
+        releaseLauncher()
+        val path = request.path
+        when {
+          !storagePermissions.all { grants[it] == true } ->
+            finish(request, MainActivity.PICK_REFUSED_PREFIX + "permission-denied")
+          path != null -> settlePickedPath(request, path)
+          else -> chooseDirectory(request)
+        }
+      }
+    }
+    launcher = permission
+    permission.launch(storagePermissions)
+  }
+
+  private fun releaseLauncher() {
+    val previous = launcher
+    launcher = null
+    // ActivityResultRegistry 在分发回调返回后才移除 launched key。
+    // 下一轮主线程再注销，避免动态 key 永久留在 savedInstanceState。
+    if (previous != null) main.post { previous.unregister() }
+  }
+
+  private fun settlePickedPath(request: DirectoryPickState.Request, path: String) {
+    request.path = path
+    val sdk = android.os.Build.VERSION.SDK_INT
+    Thread({
+      val verdict = try {
+        // issue #1234：共享存储根按**当前用户**取（多用户设备上 user 10 的根是 /storage/emulated/10），
+        // 不能再写死 user 0 —— 否则 user 10 下合法的自选目录会被判「不在共享存储」。
+        val sharedRoot = try {
+          android.os.Environment.getExternalStorageDirectory()?.absolutePath.orEmpty()
+        } catch (_: Throwable) {
+          ""
+        }
+        val shared = WorkspacePickGate.isSharedStoragePath(path, sharedRoot)
+        WorkspacePickGate.evaluate(
+          sdkInt = sdk,
+          permissionGranted = WorkspacePickGate.storagePermissionGranted(
+            sdkInt = sdk,
+            hasAllFilesAccess = { sdk >= 30 && android.os.Environment.isExternalStorageManager() },
+            hasWritePermission = {
+              activity.checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+            },
+          ),
+          sharedStoragePath = shared,
+          probeWritable = shared && WorkspacePickGate.probeWritable(File(path)),
         )
-      } catch (_: Exception) {
+      } catch (t: Throwable) {
+        // 探测本身炸了按「不可写」处理（安全方向）：绝不让异常变成放行。
+        Log.w("dsh-shell", "workspace pick probe failed", t)
+        WorkspacePickVerdict.BLOCKED_UNWRITABLE
+      }
+      main.post { guarded(request) { applyPickVerdict(request, path, verdict) } }
+    }, "dsh-directory-probe").apply { isDaemon = true }.start()
+  }
+
+  private fun applyPickVerdict(request: DirectoryPickState.Request, path: String, verdict: WorkspacePickVerdict) {
+    val route = WorkspacePickGate.routeOf(verdict, android.os.Build.VERSION.SDK_INT)
+    if (route == WorkspacePickRoute.PROCEED) {
+      finish(request, path)
+      return
+    }
+    val zh = !UiText.isEnglish(activity)
+    dialog = android.app.AlertDialog.Builder(activity)
+      .setTitle(WorkspacePickGate.dialogTitle(zh))
+      .setMessage(WorkspacePickGate.dialogMessage(verdict, path, zh))
+      .setPositiveButton(WorkspacePickGate.primaryActionLabel(route, zh)) { _, _ ->
+        guarded(request) {
+          when (route) {
+            WorkspacePickRoute.ALL_FILES_ACCESS_SCREEN -> showSettings(request)
+            WorkspacePickRoute.RUNTIME_PERMISSION_DIALOG -> askPermission(request)
+            WorkspacePickRoute.CHOOSE_AGAIN -> chooseDirectory(request)
+            WorkspacePickRoute.PROCEED -> finish(request, path)
+          }
+        }
+      }
+      .setNegativeButton(WorkspacePickGate.secondaryActionLabel(zh)) { _, _ -> finish(request, null) }
+      .setOnCancelListener { finish(request, null) }
+      .show()
+  }
+
+  private fun showSettings(request: DirectoryPickState.Request): Boolean {
+    request.awaitingSettings = true
+    if (openAllFilesAccessSettings()) return true
+    finish(request, null)
+    return false
+  }
+
+  /** 普通 onResume 不能结算仍在选目录、等系统权限或异步探测中的请求。 */
+  fun settlePendingOnResume() {
+    val request = picks.resumeSettings() ?: return
+    guarded(request) {
+      val path = request.path
+      when {
+        path != null -> settlePickedPath(request, path)
+        android.os.Build.VERSION.SDK_INT >= 30 && android.os.Environment.isExternalStorageManager() ->
+          chooseDirectory(request)
+        else -> finish(request, null)
       }
     }
   }
 
-  /** #120（2026-09）：SDK 26-28 外部工作区放行——运行时 READ/WRITE 授权后走 SAF。
-   *  拒绝授权则回传显式拒绝哨兵（不再静默当取消），由引擎侧转错误对话框。 */
+  /** 正常返回、拒绝、弹窗取消、异常、超时和文档失效共用一次结算。先释放再触发 JS。 */
+  private fun finish(request: DirectoryPickState.Request, value: String?, publish: Boolean = true) {
+    if (!picks.finish(request)) return
+    timeout?.let { main.removeCallbacks(it) }
+    timeout = null
+    releaseLauncher()
+    val previousDialog = dialog
+    dialog = null
+    runCatching { previousDialog?.dismiss() }
+    if (publish && canReply()) reply(request.callback, value)
+  }
+
+  private fun reply(callback: String, value: String?) {
+    try {
+      activity.webView.evaluateJavascript(
+        "window.__dshBridge?.onDirectoryPicked?.(" + jsString(callback) + ", " + (value?.let(::jsString) ?: "null") + ")",
+        null,
+      )
+    } catch (e: Exception) {
+      Log.w("dsh-shell", "directory result delivery failed", e)
+    }
+  }
+
+  fun onDocumentChanged() {
+    picks.current?.let { finish(it, null, publish = false) }
+    picks.invalidate()
+  }
+
+  fun cancelTtl() = onDocumentChanged()
+
+  /** 设置页和启动引导页使用独立结果处理，不能误消费 JS 的选择请求。 */
   private val storagePermLauncher =
     activity.registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { grants ->
-      pickTtlHandler.removeCallbacks(pickTtlRunnable)
-      val callback = pendingPickCallback
-      pendingPickCallback = null
-      pendingPermissionRequest = false
-      // P0-4：这行 `return` 是「点了没反应」的现场——「去授权存储」那条路径**从不开选择器**，
-      // 因而不设 pendingPickCallback，回调进来第一件事就是 return，于是用户点「拒绝」后：
-      // 无 toast、无 hint、chip 不变、什么都没有。现在无论有没有在途选择都给可见回执。
-      val granted = !grants.values.contains(false)
-      if (callback == null) {
-        // 授权入口（非 pick 在途）路径：结果要看得见，且要区分「本次拒绝」与「永久拒绝」。
-        if (granted) {
-          toastIfPossible("存储权限已授予")
-        } else {
-          // 永久拒绝（勾了「不再询问」）后再点系统框也不弹，必须引导去系统设置页——文案不同、下一步不同。
-          val permanent = grants.keys.any { grants[it] != true && !activity.shouldShowRequestPermissionRationale(it) }
-          toastIfPossible(
-            if (permanent) {
-              "存储权限已被拒绝且不再询问——请在系统「应用信息 → 权限 → 文件和媒体」里手动开启"
-            } else {
-              "存储权限未授予——应用暂时无法读写公共目录（Documents/dshdata），可再点一次「去授权存储」"
-            },
-          )
-        }
-        // chip 必须跟着真实结果变（此前拒绝后 chip 仍是「去授权存储」，看起来像没生效过）。
-        activity.guideRenderer.refreshGuideMeta()
-        return@registerForActivityResult
-      }
-      if (granted) {
-        // 授权成功：占槽 + 起 SAF 树选择器（外部工作区=真实路径）。
-        pendingPickCallback = callback
-        pickTtlHandler.removeCallbacks(pickTtlRunnable)
-        pickTtlHandler.postDelayed(pickTtlRunnable, 5 * 60_000L)
-        directoryPicker.launch(null)
-      } else {
-        // 用户拒绝存储权限：显式拒绝（reason=permission-denied），不再静默取消。
-        activity.webView.evaluateJavascript(
-          "window.__dshBridge?.onDirectoryPicked?.(" + jsString(callback) + ", " +
-            jsString(MainActivity.PICK_REFUSED_PREFIX + "permission-denied") + ")", null,
-        )
-      }
+      guidePermissionPending = false
+      if (android.os.Build.VERSION.SDK_INT < 30) activity.notifyLegacyStorageResult()
+      val granted = storagePermissions.all { grants[it] == true }
+      val permanent = grants.any { (key, allowed) -> !allowed && !activity.shouldShowRequestPermissionRationale(key) }
+      toastIfPossible(when {
+        granted -> UiText.t(activity, "存储权限已授予", "Storage permission granted.")
+        permanent -> UiText.t(activity, "存储权限已被拒绝且不再询问，请在系统设置中授权。", "Storage access denied permanently. Grant it in Settings.")
+        else -> UiText.t(activity, "暂时无法读写公共目录，可再次授权存储。", "Storage permission denied. You can try again.")
+      })
+      activity.guideRenderer.refreshGuideMeta()
     }
 
-  fun pickDirectoryWithPermissionCheck(callbackId: String) {
-    // 并发保护：已有在途选择时拒绝新请求（单槽 pendingPickCallback 会被
-    // 覆盖导致前一个引擎 pick 永不结算——P2-8）。
-    if (pendingPickCallback != null) {
-      activity.webView.evaluateJavascript(
-        "window.__dshBridge?.onDirectoryPicked?.(" + jsString(callbackId) + ", null)", null,
-      )
-      return
-    }
-    if (android.os.Build.VERSION.SDK_INT < 30) {
-      if (android.os.Build.VERSION.SDK_INT <= 28) {
-        // Android 8/9：无分区存储，运行时 READ/WRITE 授权后真实路径完整可用。
-        val hasRead = activity.checkSelfPermission(android.Manifest.permission.READ_EXTERNAL_STORAGE) ==
-          android.content.pm.PackageManager.PERMISSION_GRANTED
-        val hasWrite =
-          activity.checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) ==
-            android.content.pm.PackageManager.PERMISSION_GRANTED
-        if (hasRead && hasWrite) {
-          pendingPickCallback = callbackId
-          pendingPermissionRequest = true
-          pickTtlHandler.removeCallbacks(pickTtlRunnable)
-          pickTtlHandler.postDelayed(pickTtlRunnable, 5 * 60_000L)
-          directoryPicker.launch(null)
-          return
-        }
-        pendingPickCallback = callbackId
-        pendingPermissionRequest = true
-        pickTtlHandler.removeCallbacks(pickTtlRunnable)
-        pickTtlHandler.postDelayed(pickTtlRunnable, 5 * 60_000L)
-        storagePermLauncher.launch(
-          arrayOf(
-            android.Manifest.permission.READ_EXTERNAL_STORAGE,
-            android.Manifest.permission.WRITE_EXTERNAL_STORAGE,
-          ),
-        )
-        return
-      }
-      // Android 10（API 29，docs/ANDROID10-SAF-ROUTING.md）：scoped storage 下唯一通路 =
-      // SAF 文件夹授权（方案 A 持久化 + 方案 B ADB 授权链 appop 解锁 raw 写）。
-      // 修正历史行为：此前本分支误注「Android 8/9」并假设 API 29 WRITE 天然可用
-      // （hasWrite 恒 true），拒绝分支为不可达死代码——现显式请求 READ+WRITE
-      // （manifest WRITE 上限已提至 29），授权后经通用 resume 流进 SAF 树选择器。
-      pendingPickCallback = callbackId
-      pendingPermissionRequest = true
-      pickTtlHandler.removeCallbacks(pickTtlRunnable)
-      pickTtlHandler.postDelayed(pickTtlRunnable, 5 * 60_000L)
-      storagePermLauncher.launch(
-        arrayOf(
-          android.Manifest.permission.READ_EXTERNAL_STORAGE,
-          android.Manifest.permission.WRITE_EXTERNAL_STORAGE,
-        ),
-      )
-      return
-    }
-    if (android.os.Environment.isExternalStorageManager()) {
-      pendingPickCallback = callbackId
-      pickTtlHandler.removeCallbacks(pickTtlRunnable)
-      pickTtlHandler.postDelayed(pickTtlRunnable, 5 * 60_000L)
-      directoryPicker.launch(null)
-      return
-    }
-    // M3：未授权路径也占槽 + 记挂起标记——onResume 据此在授权返回后自动
-    // 续启 SAF（或仍拒绝时按取消结算），引擎请求不再静默挂到 5 分钟 TTL。
-    pendingPickCallback = callbackId
-    pendingPermissionRequest = true
-    pickTtlHandler.removeCallbacks(pickTtlRunnable)
-    pickTtlHandler.postDelayed(pickTtlRunnable, 5 * 60_000L)
-    openAllFilesAccessSettings()
-    activity.webView.evaluateJavascript(
-      "window.__dshBridge?.onPermissionRequired?.()", null,
-    )
-  }
-
-  /**
-   * 存储授权入口（**按 SDK 分流**，0.14.1 用户反馈）。
-   *
-   * 旧实现一律走 [openAllFilesAccessSettings]，而它第一行就是 `if (SDK_INT < 30) return`——
-   * API<30 上「所有文件访问」这套权限模型根本不存在，于是用户按「去授权存储」**毫无反应**：
-   * 不弹任何页面、不给任何反馈。那条路上唯一能拿到公共目录写权限的途径是运行时 READ/WRITE
-   * （本类已有的 `storagePermLauncher` 就是为此注册的）。
-   */
   fun requestStorageGrant() {
+    if (picks.current != null || guidePermissionPending) return
     when (PublicRepoProvision.grantRoute(android.os.Build.VERSION.SDK_INT)) {
       PublicRepoProvision.GrantRoute.ALL_FILES_ACCESS_SCREEN -> openAllFilesAccessSettings()
       PublicRepoProvision.GrantRoute.RUNTIME_STORAGE_PERMISSION -> {
-        // 复用 SAF 路径的运行时权限 launcher：无在途选择时它的回调只清状态、不会再开选择器，
-        // 故不干扰 pick 状态机；有在途选择时不动它（那次选择自己会按授权结果结算）。
-        if (pendingPickCallback != null) return
-        storagePermLauncher.launch(
-          arrayOf(
-            android.Manifest.permission.READ_EXTERNAL_STORAGE,
-            android.Manifest.permission.WRITE_EXTERNAL_STORAGE,
-          ),
-        )
+        guidePermissionPending = true
+        try {
+          storagePermLauncher.launch(storagePermissions)
+        } catch (e: Exception) {
+          guidePermissionPending = false
+          toastIfPossible(UiText.t(activity, "无法请求存储权限", "Could not request storage permission."))
+          Log.w("dsh-storage", "storage permission launch failed", e)
+        }
       }
     }
   }
 
-  /** Open the system All Files Access screen for this app. */
-  fun openAllFilesAccessSettings() {
-    if (android.os.Build.VERSION.SDK_INT < 30) return
+  fun openAllFilesAccessSettings(): Boolean {
+    if (android.os.Build.VERSION.SDK_INT < 30) return false
     try {
       activity.startActivity(
         Intent(android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION)
           .setData(Uri.parse("package:" + activity.packageName)),
       )
     } catch (_: Exception) {
-      // Some OEMs lack the per-app screen; fall back to the global one.
       try {
         activity.startActivity(Intent(android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
-      } catch (e2: Exception) {
-        // P0-4：两级入口都失败时此前是空 catch「静默忽略」——用户按了「去授权存储」看不到任何反应。
-        // 现在必须说话：告诉他系统没有这个页面，以及可以怎么办（下一步动作）。
-        toastIfPossible("系统没有提供「所有文件访问」设置页——请改用「应用信息 → 权限」逐项授权，或改用文件选择器指定目录")
-        Log.w("dsh-storage", "no All-Files-Access entry on this ROM: " + e2.message)
+      } catch (e: Exception) {
+        toastIfPossible(UiText.t(activity, "系统没有提供「所有文件访问」设置页，请到应用信息中授权。",
+          "All files access is unavailable. Grant access in App info."))
+        Log.w("dsh-storage", "no All-Files-Access entry on this ROM", e)
+        return false
       }
     }
+    return true
   }
 
-  /** 用户可见回执（Toast）。统一收口：凡是「用户按了某入口」的路径都必须能说话。 */
   private fun toastIfPossible(msg: String) {
-    try {
-      android.widget.Toast.makeText(activity, msg, android.widget.Toast.LENGTH_LONG).show()
-    } catch (_: Throwable) {
-    }
+    runCatching { android.widget.Toast.makeText(activity, msg, android.widget.Toast.LENGTH_LONG).show() }
+  }
+}
+
+/** 仅主线程改变当前请求。桥线程只能读取文档代次，以便丢弃排队期间已失效的请求。 */
+internal class DirectoryPickState {
+  class Request(val callback: String, val document: Long) {
+    var path: String? = null
+    var awaitingSettings = false
   }
 
-  /** M3：从系统授权页返回——上次 pick 因缺权限挂起时，已授权则自动续启
-   *  SAF，仍拒绝则按取消结算（引擎请求不挂到 5 分钟 TTL）。
-   *  （自 MainActivity.onResume 迁入。） */
-  fun settlePendingOnResume() {
-    if (pendingPickCallback != null) {
-      val granted = android.os.Build.VERSION.SDK_INT >= 30 &&
-        android.os.Environment.isExternalStorageManager()
-      Log.i("dsh-shell", "M3 resume: pendingPick=" + pendingPickCallback + " granted=" + granted + " permFlag=" + pendingPermissionRequest)
-      if (granted) {
-        pendingPermissionRequest = false
-        directoryPicker.launch(null)
-      } else {
-        pickTtlHandler.removeCallbacks(pickTtlRunnable)
-        val callback = pendingPickCallback
-        pendingPickCallback = null
-        pendingPermissionRequest = false
-        if (callback != null) {
-          try {
-            activity.webView.evaluateJavascript(
-              "window.__dshBridge?.onDirectoryPicked?.(" + jsString(callback) + ", null)", null,
-            )
-          } catch (_: Exception) {
-          }
-        }
-      }
-    }
+  @Volatile var document = 0L
+    private set
+  var current: Request? = null
+    private set
+
+  fun begin(callback: String, generation: Long): Request? {
+    if (current != null || generation != document) return null
+    return Request(callback, generation).also { current = it }
   }
 
-  /** onDestroy 兜底：清 TTL 定时（自 MainActivity.onDestroy 迁入）。 */
-  fun cancelTtl() {
-    pickTtlHandler.removeCallbacks(pickTtlRunnable)
+  fun active(request: Request): Boolean = current === request && document == request.document
+
+  fun resumeSettings(): Request? {
+    val request = current?.takeIf { it.awaitingSettings } ?: return null
+    request.awaitingSettings = false
+    return request
+  }
+
+  fun finish(request: Request): Boolean {
+    if (!active(request)) return false
+    current = null
+    request.path = null
+    request.awaitingSettings = false
+    return true
+  }
+
+  fun invalidate() {
+    current?.let { finish(it) }
+    document++
   }
 }
 
@@ -383,6 +423,11 @@ internal class MediaPickController(private val activity: MainActivity) {
   // 文件上传（<input type=file> → WebView onShowFileChooser → 系统文件选择器）。
   // 与目录选择（DirectoryPickerController，工作区用）分离：多选、任意类型。
   private var filePathCallback: ValueCallback<Array<Uri>>? = null
+  private var legacyPicker: LegacyAttachmentPicker? = null
+  private val legacyReadPermission =
+    activity.registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+      legacyPicker?.refresh()
+    }
 
   private val filePicker =
     activity.registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
@@ -413,6 +458,7 @@ internal class MediaPickController(private val activity: MainActivity) {
   private fun deliver(uris: List<Uri>) {
     val callback = filePathCallback
     filePathCallback = null
+    legacyPicker = null
     if (callback != null) {
       callback.onReceiveValue(if (uris.isEmpty()) null else uris.toTypedArray())
     }
@@ -432,15 +478,20 @@ internal class MediaPickController(private val activity: MainActivity) {
     // 两个入口打开同一界面（用户原话「俩控件跳转都是跳到了文件 picker 而不是一个文件一个相册」）。
     //
     // 现在回到按声明分流，但保留当年的兜底：只有**真的没声明**或声明非图片时才用 */*。
-    val declared = (params.acceptTypes ?: emptyArray()).map { it.trim() }.filter { it.isNotEmpty() }
-    if (AcceptRouting.isImageOnly(declared)) {
-      filePathCallback?.onReceiveValue(null)
-      filePathCallback = callback
-      imagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+    if (filePathCallback != null) {
+      callback.onReceiveValue(null)
       return true
     }
-    filePathCallback?.onReceiveValue(null)
+    val declared = (params.acceptTypes ?: emptyArray()).flatMap { it.split(',') }.map { it.trim() }.filter { it.isNotEmpty() }
     filePathCallback = callback
+    if (AcceptRouting.isImageOnly(declared)) {
+      try {
+        imagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+      } catch (_: android.content.ActivityNotFoundException) {
+        deliver(emptyList())
+      }
+      return true
+    }
     // apk #182-1：页面可能给**扩展名型** accept（`accept=".pdf"`），原样交给 DocumentsUI 它认不出
     // （列表里看不到 pdf）。逐 token 归一化：`image/*` 这类通配保留、`.ext` 走 MimeTypeMap 查 MIME、
     // 查不到的并入 `*/*`（宁可放宽也不要「一个文件都看不到」）。
@@ -459,7 +510,28 @@ internal class MediaPickController(private val activity: MainActivity) {
       }
     }
     if (wildcard || normalized.isEmpty()) normalized.add("*/*")
-    filePicker.launch(normalized.toTypedArray())
+    val openSystem = {
+      try {
+        filePicker.launch(normalized.toTypedArray())
+      } catch (_: android.content.ActivityNotFoundException) {
+        deliver(emptyList())
+        val zh = activity.resources.configuration.locales[0].language == "zh"
+        android.widget.Toast.makeText(activity,
+          if (zh) "找不到系统文件选择器" else "No system file picker is available", android.widget.Toast.LENGTH_LONG).show()
+      }
+    }
+    val openFile = params.mode == WebChromeClient.FileChooserParams.MODE_OPEN ||
+      params.mode == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE
+    if (android.os.Build.VERSION.SDK_INT < 30 && openFile) {
+      val accept = if (wildcard) emptyList() else declared
+      legacyPicker = LegacyAttachmentPicker(
+        activity, accept, params.mode == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE,
+        { legacyReadPermission.launch(android.Manifest.permission.READ_EXTERNAL_STORAGE) },
+        openSystem, ::deliver,
+      ).also { it.show() }
+    } else {
+      openSystem()
+    }
     return true
   }
 

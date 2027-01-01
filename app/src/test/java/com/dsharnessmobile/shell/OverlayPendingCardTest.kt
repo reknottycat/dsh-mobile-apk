@@ -29,7 +29,12 @@ class OverlayPendingCardTest {
     return f.readText()
   }
 
-  /** 只留代码行（注释里会复述旧实现作为背景，直接对全文断言会被自己的说明判红）。 */
+  /** 只留代码行（注释里会复述旧实现作为背景，直接对全文断言会被自己的说明判红）。
+   *
+   * 注意：这里剥的是**整行注释**（行首即 `//` 或 `*`）。**不能**把「代码 + 行尾注释」的行也剥掉——
+   * 那样 \`maxLines = 2; ellipsize = ... // #1045\` 这种合法写法会在判据眼里消失，
+   * 判据于是假绿（本轮实测踩到过）。
+   */
   private fun codeOnly(src: String): String = src.lineSequence()
     .filterNot {
       val t = it.trimStart()
@@ -109,7 +114,7 @@ class OverlayPendingCardTest {
       code.contains("pendingChip(\"批准一次\", filled = true, red = false, dp) { respondApproval(a, \"allowed-once\") }"),
     )
     assertTrue("待确认态必须有可见标签", code.contains("确认批准（执行）"))
-    assertTrue("待确认态必须能取消", code.contains("pendingChip(\"取消\""))
+    assertTrue("待确认态必须能取消", code.contains("pendingChip(t(\"取消\", \"Cancel\")"))
     assertTrue("换卡必须撤臂", code.contains("approvalArmedId = null\n    }"))
   }
 
@@ -126,22 +131,39 @@ class OverlayPendingCardTest {
       "requestStop 不得在无轮次时静默 return（用户视角就是「点了没反应」，P0-6）",
       stopBody.contains("if (!sessionBusy) return\n"),
     )
-    assertTrue("无轮次时必须给出可见回执", stopBody.contains("flashStatus(\"当前没有正在运行的任务\")"))
+    assertTrue("无轮次时必须给出可见回执", stopBody.contains("t(\"当前没有正在运行的任务\", \"Nothing is running right now\")"))
   }
 
   // ── P0-3：按钮卡在禁用的「下载中 100%」 ──────────────────────────────────
 
   @Test
   fun `安装权限缺失时按钮必须复原为可点`() {
-    val code = codeOnly(source("GuidePageRenderer.kt"))
-    assertTrue("必须存在「授权后继续安装」这一可点态", code.contains("ds_apk_grant_install"))
-    val permIdx = code.indexOf("if (!UpdateChecker.canInstall(activity))")
-    assertTrue("必须有权限缺失分支", permIdx >= 0)
-    val body = code.substring(permIdx, (permIdx + 700).coerceAtMost(code.length))
-    assertTrue("权限缺失分支必须把按钮复原为可点", body.contains("enabled = true"))
-    val settleIdx = code.indexOf("fun settlePendingInstall()")
-    val settle = code.substring(settleIdx, (settleIdx + 600).coerceAtMost(code.length))
-    assertTrue("被拒返回后同样要把按钮复原为可点（文案说「再点按钮」就得真能点）", settle.contains("enabled = true"))
+    // 0.14.6 单一真源重构：安装/授权推进迁到 ApkUpdateController，渲染改由 renderApkUpdate 统一负责。
+    // 不变量**没变**（P0-3）：权限缺失时按钮必须是**可点**的「授权后继续安装」，被拒返回后同样可点。
+    val renderer = codeOnly(source("GuidePageRenderer.kt"))
+    assertTrue("必须存在「授权后继续安装」这一可点态", renderer.contains("ds_apk_grant_install"))
+    assertTrue("需授权相位必须渲染为可点", renderer.contains("STATE_NEED_PERMISSION"))
+    // 拆成「检查」/「下载」两枚按钮后，这条判据落在**下载按钮**上：续继安装归它，而检查按钮在该相位
+    // 是禁用的。旧写法取 STATE_NEED_PERMISSION 之后 400 字符的窗口找 enabled = true，拆按钮后那段
+    // 窗口里先出现的是检查按钮的禁用，会误判成红——故改成直接断言该分支的下载按钮渲染。
+    val permIdx = renderer.indexOf("ApkUpdateState.STATE_NEED_PERMISSION ->")
+    assertTrue("需授权相位分支必须存在", permIdx >= 0)
+    val permBody = renderer.substring(permIdx, (permIdx + 800).coerceAtMost(renderer.length))
+    assertTrue("续继安装的按钮文案必须仍是「授权后继续安装」", permBody.contains("ds_apk_grant_install"))
+    val downloadRender = permBody.substringAfter("setDownloadButton(activity.getString(R.string.ds_apk_grant_install)")
+    assertTrue(
+      "权限缺失时的下载按钮必须可点（P0-3：旧缺陷是卡在禁用的「下载中 100%」）",
+      downloadRender.contains("enabled = true"),
+    )
+
+    val controller = codeOnly(source("ApkUpdateAction.kt"))
+    val canIdx = controller.indexOf("if (!UpdateChecker.canInstall(activity))")
+    assertTrue("必须有权限缺失分支", canIdx >= 0)
+    val canBody = controller.substring(canIdx, (canIdx + 900).coerceAtMost(controller.length))
+    assertTrue("权限缺失必须拉起授权页并如实回报是否拉起", canBody.contains("requestInstallPermission(activity)"))
+    assertTrue("拉不起来必须落到如实失败态（不假装拉起过）", canBody.contains("KIND_INSTALLER_UNAVAILABLE"))
+    val settle = controller.substringAfter("fun settleAfterResume()").take(900)
+    assertTrue("被拒返回后必须收敛到可解释终态（不会是永远转圈）", settle.contains("onFailed") || settle.contains("install("))
   }
 
   // ── P0-4：存储授权「点了没反应」 ─────────────────────────────────────────
@@ -195,5 +217,42 @@ class OverlayPendingCardTest {
     // 网络类异常有专门的「网络不可达 + 下一步」文案。
     val net = UpdateManager.UpdateFailures.humanize(java.net.UnknownHostException("example.invalid"))
     assertTrue("网络不可达要说清并给下一步", net.contains("网络"))
+  }
+
+  // ── issue #1045：设了 maxLines 就必须设 ellipsize ───────────────────────────
+  //
+  // 缺陷形态：只设 maxLines 不设 ellipsize，超长文本被**硬切**——既没有省略号，
+  // 也看不出还有内容。本文件已有一处正确写法（下拉标题 maxLines=1 + TruncateAt.END），
+  // #1045 点是另外两处漏了：待确认气泡（maxLines=2）与选项描述（maxLines=1）。
+  //
+  // 判据是**源码级**：这种「布局属性配对」在 JVM 单测里拿不到真实 TextView
+  // （unitTests.isReturnDefaultValues = true 把 android.* 打桩成默认值），
+  // 只能钉源码形态，并显式标注它不是行为证据。
+
+  @Test
+  fun `每处 maxLines 都必须配 ellipsize，不得硬切文本`() {
+    val code = codeOnly(source("OverlayPanel.kt"))
+    // 逐块找 "maxLines = N"：同一行或紧邻 6 行内必须有 ellipsize。
+    // 注意**必须**把「同一行」算进去：ellipsize 写在与 maxLines 同一行是合法且常见的形态，
+    // 只查"后续几行"会漏判（本轮实测：先写成同线形态，这条判据曾经假绿过一次）。
+    val lines = code.lines()
+    val missing = ArrayList<String>()
+    for ((i, line) in lines.withIndex()) {
+      if (!line.contains("maxLines = ")) continue
+      val window = (i..minOf(i + 6, lines.lastIndex)).joinToString("\n") { lines[it] }
+      if (!window.contains("ellipsize = ")) missing += (i + 1).toString() + ": " + line.trim()
+    }
+    assertTrue("这些 maxLines 没有配 ellipsize（超长文本会被硬切）: " + missing.joinToString(" | "), missing.isEmpty())
+  }
+
+  @Test
+  fun `修复不得靠删掉 maxLines 来消除硬切`() {
+    // 反向判据：把 maxLines 删掉也能让上一条变绿，但那是**另一种**缺陷
+    // （气泡/描述变成无限高，把面板撑爆）。两处必须仍在。
+    val code = codeOnly(source("OverlayPanel.kt"))
+    assertTrue("待确认气泡必须保留 maxLines = 2", code.contains("maxLines = 2"))
+    assertTrue("选项描述必须保留 maxLines = 1", code.contains("maxLines = 1"))
+    val count = Regex("maxLines = ").findAll(code).count()
+    assertTrue("maxLines 出现次数不得减少（现 " + count + " 处，至少 3 处）", count >= 3)
   }
 }

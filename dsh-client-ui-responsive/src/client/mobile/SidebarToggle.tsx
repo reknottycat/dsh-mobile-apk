@@ -13,18 +13,21 @@
  * second source of truth.
  */
 import { useEffect, useState } from 'react'
+import { IconPanelLeftOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { InjectFace, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import { BROWSER_PENDING_ATTR } from './browser-auto-place.ts'
 import css from './MobileChrome.module.css'
+import { tr } from '../i18n.ts'
+import { LinuxDownloadButton } from '../linux-environment/LinuxDownloadButton.tsx'
 
-/** Copy (the Android layer's product strings are Chinese; see DevSection/ExportResultDialog). */
-const TOGGLE_OPEN = '打开导航'
-const TOGGLE_CLOSE = '关闭导航'
+/** Copy follows the active UI language (see i18n.ts). */
+const toggleLabel = (open: boolean): string => (open ? tr('关闭导航', 'Close navigation') : tr('打开导航', 'Open navigation'))
 
 /** The apply-world callbacks this entry may use. */
 export interface SidebarToggleInjected {
   /** Toggle the frame's left sidebar (upstream ctx.layout.toggleSidebar). */
   toggleSidebar(): void
+  openDownloads?(): void
 }
 
 /** Full props: the header-leading runtime share plus the injected toggle. */
@@ -97,9 +100,14 @@ function useBrowserPending(): boolean {
  * @param props - runtime share and the injected toggle.
  * @returns the toggle button, with the pending-browser badge when one is waiting.
  */
-export function SidebarToggle({ toggleSidebar }: SidebarToggleProps) {
+export function SidebarToggle({ toggleSidebar, openDownloads }: SidebarToggleProps) {
   const open = useSidebarOpen()
   const browserPending = useBrowserPending()
+  useEffect(() => {
+    const frame = frameElement()
+    frame?.setAttribute('data-dsh-header-sidebar-toggle', '')
+    return () => { frame?.removeAttribute('data-dsh-header-sidebar-toggle') }
+  }, [])
   return (
     <>
     <button
@@ -108,15 +116,13 @@ export function SidebarToggle({ toggleSidebar }: SidebarToggleProps) {
       data-dsh-sidebar-toggle=""
       aria-label={
         browserPending && !open
-          ? TOGGLE_OPEN + '（有一个浏览器标签在等你展开侧栏）'
-          : (open ? TOGGLE_CLOSE : TOGGLE_OPEN)
+          ? tr('打开导航', 'Open navigation') + tr('（有一个浏览器标签在等你展开侧栏）', ' (a browser tab is waiting behind the sidebar)')
+          : toggleLabel(open)
       }
       aria-expanded={open}
       onClick={() => { toggleSidebar() }}
     >
-      <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true">
-        <path d="M2.5 4.5h13M2.5 9h13M2.5 13.5h13" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
-      </svg>
+      <IconPanelLeftOutlineRegular size={16} />
       {/* S3-19: a badge on the toggle while a browser tab waits (not only aria). */}
       {browserPending && !open && <span className={css.badge} data-dsh-browser-badge="pending" aria-hidden="true" />}
     </button>
@@ -125,9 +131,10 @@ export function SidebarToggle({ toggleSidebar }: SidebarToggleProps) {
         title row keeps its width the rest of the time. */}
     {browserPending && !open && (
       <span className={css.pendingHint} data-dsh-browser-pending-hint="">
-        有浏览器标签待展开
+        {tr('有浏览器标签待展开', 'A browser tab is ready')}
       </span>
     )}
+    {openDownloads && <LinuxDownloadButton open={openDownloads} />}
     </>
   )
 }

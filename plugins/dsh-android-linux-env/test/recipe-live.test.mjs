@@ -23,7 +23,7 @@ function makeCtx(services = {}) {
   return { ctx: target, routes, tools }
 }
 
-async function callRoute(harness, path, req = { method: 'GET', headers: { host: '127.0.0.1:3080' } }) {
+async function callRoute(harness, path, req = { method: 'GET', headers: { host: '127.0.0.1:4145' } }) {
   const route = harness.routes.get(path)
   assert.ok(route, '路由必须注册：' + path)
   const res = { code: 0, body: '', headers: {}, writeHead(c, h) { this.code = c; this.headers = h ?? {} }, end(b) { this.body = b ?? '' } }
@@ -87,7 +87,9 @@ test('ST-16：workspace 实时取引擎启动目录（应用工作区根），en
 })
 
 test('ST-16：配方含三键来源标签，且工具面/状态路由仍在场', async () => {
-  const harness = makeCtx({ sandboxPolicy: { defaultMode: 'workspace-write' }, androidPrivilege: { status: () => ({ tier: 'T0' }) } })
+  const harness = makeCtx({ sandboxPolicy: { defaultMode: 'workspace-write' }, nativeSharedBridge: {
+    statusAsync: async () => ({ tier: 'T0', tierSource: 'native-capabilities', capabilitiesRead: true }),
+  } })
   apply(harness.ctx)
   const recipe = await callRoute(harness, '/api/android/env/recipe')
   for (const key of ['writeMode', 'writeModeSource', 'workspace', 'workspaceSource', 'sharedDirsSource']) {
@@ -95,7 +97,19 @@ test('ST-16：配方含三键来源标签，且工具面/状态路由仍在场',
   }
   const status = await callRoute(harness, '/api/android/env/status')
   assert.equal(status.adbTier, 'T0')
-  assert.deepEqual(harness.tools.map((t) => t.name).sort(), ['android_env_recipe', 'android_toolchain_status'])
+  assert.deepEqual(harness.tools.map((t) => t.name).sort(), ['android_env_recipe', 'android_toolchain_status', 'linux_environment_status'])
+})
+
+test('原生档位未知时保持 unknown，不得回落 T0/T1', async () => {
+  const unreadable = makeCtx({ nativeSharedBridge: {
+    statusAsync: async () => { throw new Error('native unavailable') },
+  } })
+  apply(unreadable.ctx)
+  assert.equal((await callRoute(unreadable, '/api/android/env/status')).adbTier, 'unknown')
+
+  const missing = makeCtx({})
+  apply(missing.ctx)
+  assert.equal((await callRoute(missing, '/api/android/env/status')).adbTier, 'unknown')
 })
 
 test('#222：环境 exact 路由在读取状态/配方前拒绝未认证与伪造 Host', async () => {
@@ -109,7 +123,7 @@ test('#222：环境 exact 路由在读取状态/配方前拒绝未认证与伪�
     const route = harness.routes.get(path)
     assert.ok(route, '路由必须注册：' + path)
     const unauthorized = { code: 0, body: '', headers: {}, writeHead(c, h) { this.code = c; this.headers = h ?? {} }, end(b) { this.body = b ?? '' } }
-    await route.handler({ method: 'GET', headers: { host: '127.0.0.1:3080' } }, unauthorized)
+    await route.handler({ method: 'GET', headers: { host: '127.0.0.1:4145' } }, unauthorized)
     assert.equal(unauthorized.code, 401, path + ' 未认证必须 401')
     assert.equal(unauthorized.headers['cache-control'], 'no-store')
     assert.ok(!unauthorized.body.includes('workspace') && !unauthorized.body.includes('profilePatch'), path + ' 未认证不得泄漏环境内容')

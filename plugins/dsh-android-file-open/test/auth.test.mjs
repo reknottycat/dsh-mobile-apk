@@ -8,7 +8,8 @@
 // 因此本文件同时验证「测试开关下 env 生效」这条路径。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, symlinkSync, realpathSync, rmSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, symlinkSync, realpathSync, rmSync, truncateSync } from 'node:fs'
+import { Writable } from 'node:stream'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -18,7 +19,8 @@ process.env.DSH_CONTROL_TOKEN = TOKEN
 process.env.DSH_HOME = mkdtempSync(join(tmpdir(), 'dsh-file-open-boot-'))
 
 const { apply } = await import('../lib/index.js')
-const { TRUSTED_HOSTS, CONTROL_TOKEN_HEADER, authorizeIncomingRoute } = await import('../lib/route-auth.js')
+const { loopbackAuthorities, CONTROL_TOKEN_HEADER, authorizeIncomingRoute } = await import('../lib/route-auth.js')
+const TRUSTED_HOSTS = loopbackAuthorities()
 
 const ROUTES = {
   list: '/api/android/file-incoming',
@@ -147,15 +149,26 @@ async function call(ctx, path, { method = 'POST', headers = {}, body, url = path
   assert.ok(route, 'route must be registered: ' + path)
   const req = fakeReq({ method, headers, body, url })
   const chunks = []
-  const res = {
-    code: 0, body: undefined, headers: {},
-    writeHead(code, h) { this.code = code; this.headers = h ?? {} },
-    write(chunk) { chunks.push(Buffer.from(chunk)); return true },
-    end(b) { this.body = b ?? (chunks.length === 0 ? '' : Buffer.concat(chunks)) },
+  // res 必须是真 Writable：`GET /content` 走 `stream.pipeline`（issue #687），
+  // 手写的普通对象没有 on/destroy，pipeline 会拒绝它 —— 那会把「实现已修」测成红。
+  const res = new Writable({
+    write(chunk, _enc, cb) { chunks.push(Buffer.from(chunk)); cb() },
+  })
+  res.code = 0
+  res.headers = {}
+  res.writeHead = function (code, h) { this.code = code; this.headers = h ?? {} }
+  const baseEnd = res.end.bind(res)
+  res.end = function (b) {
+    if (b !== undefined && b !== null && typeof b !== 'function') {
+      chunks.push(Buffer.from(b))
+      return baseEnd()
+    }
+    return baseEnd(b)
   }
   const done = route.handler(req, res)
   if (body !== undefined) req.emit()
   await done
+  res.body = chunks.length === 0 ? '' : Buffer.concat(chunks)
   return res
 }
 
@@ -192,7 +205,7 @@ test('FX-205.4 篡改 Host（DNS rebinding 形态）→ 403 / 空体 / 零变化
   const { ctx } = makeCtx()
   await boot(ctx)
   const before = snapshot(ws)
-  for (const host of ['evil.example', 'evil.example:3080', '127.0.0.1:3081']) {
+  for (const host of ['evil.example', 'evil.example:4145', '127.0.0.1:3081']) {
     const res = await call(ctx, ROUTES.clean, {
       method: 'POST',
       headers: { host, [CONTROL_TOKEN_HEADER]: TOKEN },
@@ -406,6 +419,38 @@ test('external file stays opaque received until trusted browser creates its blan
   assert.equal(JSON.parse(complete.body).state, 'draft-ready')
 })
 
+test('#687 外发源超过上限 → 413，且一个正文字节都不写', async () => {
+  const ws = freshWorkspace()
+  const huge = join(ws, 'huge.bin')
+  writeFileSync(huge, '')
+  // 稀疏文件：stat 报 256 MiB + 1 却不真占磁盘，也不进入流式阶段（超限在写状态行前拒绝）。
+  truncateSync(huge, 256 * 1024 * 1024 + 1)
+  const harness = makeCtx(undefined, {
+    workspaces: [],
+    sessionController: {
+      async create() { return { sessionId: 'session-abcdef12-3456' } },
+    },
+  })
+  await boot(harness.ctx)
+  const delivered = await call(harness.ctx, ROUTES.list, { method: 'POST', headers: legit(), body: { path: huge } })
+  assert.equal(delivered.code, 200)
+  const listed = await call(harness.ctx, ROUTES.list, { method: 'GET', headers: legit() })
+  const item = JSON.parse(listed.body).items[0]
+  const claim = await call(harness.ctx, ROUTES.claim, {
+    headers: legit(), body: { entryId: item.entryId, sessionId: 'session-abcdef12-3456' },
+  })
+  assert.equal(claim.code, 200)
+  const ticket = JSON.parse(claim.body).ticket
+  const content = await call(harness.ctx, ROUTES.content, {
+    method: 'GET', headers: legit(), url: ROUTES.content + '?ticket=' + encodeURIComponent(ticket),
+  })
+  assert.equal(content.code, 413)
+  const payload = JSON.parse(content.body)
+  assert.equal(payload.error, 'incoming source too large')
+  assert.equal(payload.limit, 256 * 1024 * 1024)
+  assert.equal(payload.bytes, 256 * 1024 * 1024 + 1)
+})
+
 test('claim rejects a non-durable browser session before deleting queue state', async () => {
   const ws = freshWorkspace()
   const probe = join(ws, 'mismatch.txt')
@@ -440,6 +485,37 @@ test('claim accepts Android-equivalent /data/user/0 and /data/data workspace pre
   })
   assert.equal(claimed.code, 200, 'canonical aliases must not turn a live source into 410')
   process.env.DSH_HOME = mkdtempSync(join(tmpdir(), 'dsh-file-open-'))
+})
+
+test('V3 使用主目录查询，忽略历史 path 和次目录，不删除同名工作区，重新装配后重新查询', async (t) => {
+  const previous = process.env.DSH_HOME
+  t.after(() => { process.env.DSH_HOME = previous })
+  process.env.DSH_HOME = mkdtempSync(join(tmpdir(), 'dsh-v3-'))
+  const incoming = join(realpathSync(process.env.DSH_HOME), 'workspaces', 'incoming')
+  const observed = []
+  const registry = {
+    async findByMainDirectory(directory) {
+      observed.push(['lookup', directory])
+      return observed.length === 1
+        ? [{ id: 'a', defaultEnvironmentId: 'first' }, { id: 'b', title: '临时工作区', defaultEnvironmentId: 'second' }]
+        : []
+    },
+    list() { observed.push('list'); return [{ id: 'other', path: incoming, title: '临时工作区' }] },
+    async create(directory, title) { observed.push(['create', directory, title]); return { id: 'c' } },
+    async delete(id) { observed.push(['delete', id]) },
+  }
+  for (let i = 0; i < 2; i++) await boot(makeCtx(undefined, { workspaceRegistry: registry }).ctx)
+  assert.deepEqual(observed, [['lookup', incoming], ['lookup', incoming], ['create', incoming, '临时工作区']])
+})
+
+test('V3 主目录查询失败时不回退到旧清理逻辑', async () => {
+  const observed = []
+  await boot(makeCtx(undefined, { workspaceRegistry: {
+    async findByMainDirectory() { observed.push('lookup'); throw new Error('store unavailable') },
+    list() { observed.push('list'); return [] },
+    async create() { observed.push('create') },
+  } }).ctx)
+  assert.deepEqual(observed, ['lookup'])
 })
 
 test('R2：同目录非 canonical 毒条目自愈删除并重建为 canonical 条目（IX-TW-01）', async () => {
@@ -540,7 +616,7 @@ test('queue read leaves legacy records for the client-side blank-session handoff
 })
 
 test('鉴权纯函数：trusted host 列表与令牌头常量与壳侧契约一致', () => {
-  assert.deepEqual([...TRUSTED_HOSTS].sort(), ['127.0.0.1:3080', 'localhost:3080'].sort())
+  assert.deepEqual([...TRUSTED_HOSTS].sort(), ['127.0.0.1:4145', 'localhost:4145'].sort())
   assert.equal(CONTROL_TOKEN_HEADER, 'x-dsh-control-token')
   assert.equal(authorizeIncomingRoute({ headers: {} }, { token: () => TOKEN }).code, 403, '缺 Host 一律拒')
   assert.equal(
@@ -550,4 +626,62 @@ test('鉴权纯函数：trusted host 列表与令牌头常量与壳侧契约一�
   )
   assert.equal(authorizeIncomingRoute({ headers: { host: HOST } }, { token: () => undefined }).code, 401)
   assert.equal(authorizeIncomingRoute({ headers: { host: 'evil.example' } }, { token: () => TOKEN }).code, 403)
+})
+
+// ── 2026-10-28 自查（只读审计产出，三处）───────────────────────────────────────
+
+test('自查F1 源已消失时 claim 必须收敛记录（否则每轮重载都白建空会话）', async () => {
+  const ws = freshWorkspace()
+  const incoming = join(ws, 'gone.jpg')
+  writeFileSync(incoming, 'img')
+  const { ctx } = makeCtx()
+  await boot(ctx)
+  const delivered = await call(ctx, ROUTES.list, { method: 'POST', headers: legit(), body: { path: incoming } })
+  assert.equal(delivered.code, 200)
+  const listed = await call(ctx, ROUTES.list, { method: 'GET', headers: legit() })
+  const entry = (JSON.parse(listed.body).items ?? [])[0]
+  assert.ok(entry && entry.entryId, '投递后应能列出条目：' + listed.body)
+  rmSync(incoming, { force: true }) // 模拟「包被清理 / 用户搬走」
+  const claimed = await call(ctx, ROUTES.claim, {
+    method: 'POST',
+    headers: legit(),
+    body: { entryId: entry.entryId, sessionId: 'session-00000000-stub1' },
+  })
+  assert.equal(claimed.code, 410)
+  // 关键断言：记录必须跟着消失。留着它 => 每次 claim 都 410，而浏览器对 claim 失败是静默 return，
+  // 于是每轮重载都先建一张空会话再死在这条 410 上（僵尸草稿）。
+  const after = await call(ctx, ROUTES.list, { method: 'GET', headers: legit() })
+  assert.equal(after.code, 200)
+  const body = JSON.parse(after.body)
+  const items = Array.isArray(body.items) ? body.items : []
+  assert.equal(items.length, 0, '源消失后队列里不得再留着这条记录：' + JSON.stringify(items))
+})
+
+test('自查F2 /clean 的 .sessions 豁免必须按路径前缀，不得只看 basename', async () => {
+  const ws = freshWorkspace()
+  const sessionsDir = join(ws, '.sessions')
+  mkdirSync(sessionsDir, { recursive: true })
+  const record = join(sessionsDir, 'deadbeef.json')
+  writeFileSync(record, '{"session":1}')
+  // 清单里出现 .sessions 下的文件：basename 是 deadbeef.json 而不是 .sessions ⇒ 旧判据会放行。
+  writeFileSync(join(ws, '.tool-temp.ndjson'), record + '\n')
+  const { ctx } = makeCtx()
+  await boot(ctx)
+  const res = await call(ctx, ROUTES.clean, { method: 'POST', headers: legit() })
+  assert.equal(res.code, 200)
+  assert.equal(existsSync(record), true, '宿主会话记录不得被当自有临时项删掉')
+})
+
+test('自查F6 413 必须能真正送达：不得先拆连接再写状态行', () => {
+  const src = readFileSync(new URL('../src/index.ts', import.meta.url), 'utf8')
+  const lines = src.split('\n')
+  let checked = 0
+  for (let i = 0; i < lines.length; i += 1) {
+    if (!lines[i].includes('res.writeHead(413')) continue
+    checked += 1
+    // 往前看两行：不得出现「先 destroy」
+    const before = lines.slice(Math.max(0, i - 2), i).join('\n')
+    assert.equal(before.includes('req.destroy()'), false, '413 之前不得 req.destroy()（会变成 ECONNRESET）：第 ' + (i + 1) + ' 行')
+  }
+  assert.ok(checked >= 6, '应覆盖到全部 413 分支，实际 ' + checked)
 })

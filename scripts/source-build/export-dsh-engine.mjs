@@ -9,32 +9,47 @@ import { dirname, join, relative, resolve } from 'node:path'
 // 规范化实现与检查器**共用同一份**（见 normalize-snapshot.mjs 顶部）：构建期写进去的
 // 规范形态与校验期算出来的必须是同一件事，否则摘要对不上。两处各写一份迟早漂移。
 import { canonicalizePackedManifest } from './normalize-snapshot.mjs'
+import { readHarnessIdentity } from './harness-identity.mjs'
 
 const repo = resolve(process.argv[2] ?? '')
 const cache = resolve(process.argv[3] ?? '')
-const expectedCommit = '477b4f420553e8a52c2fbccc464d7561b239c443'
 const overlayPath = resolve('scripts/snapshot-config/engine-overlay.json')
 if (!process.argv[2] || !process.argv[3]) {
   console.error('usage: node scripts/source-build/export-dsh-engine.mjs <dsh-source-root> <overlay-cache>')
   process.exit(2)
 }
 
+const { commit: expectedCommit, version: expectedVersion, packageManager } = readHarnessIdentity()
 const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim()
 const commit = git('rev-parse', 'HEAD')
 if (commit !== expectedCommit) throw new Error(`unexpected DeepSeek Harness commit: ${commit}`)
 
 const overlay = JSON.parse(readFileSync(overlayPath, 'utf8'))
 const sourcePackage = JSON.parse(readFileSync(join(repo, 'package.json'), 'utf8'))
+// 身份一律从合同读：上游每次追版都可能同时改版本号与 pnpm 版本。
+// 写死版本号的后果是这条断言静默失效或误判红（0.2.0-rc.2 的绑定就是这样遗留下来的）。
+if (sourcePackage.version !== expectedVersion || sourcePackage.packageManager !== packageManager
+  || overlay.engineVersion !== expectedVersion || overlay.rootPackage?.version !== expectedVersion) {
+  throw new Error('source export requires official ' + expectedVersion + ' source/overlay and ' + packageManager)
+}
 const lockfilePath = join(repo, 'pnpm-lock.yaml')
 if (!existsSync(lockfilePath)) throw new Error('pinned Harness source is missing pnpm-lock.yaml')
 const vendorOverridePath = resolve('.deploy-tmp/source-build/harness-vendor-overrides.json')
 const vendorOverrideReport = JSON.parse(readFileSync(vendorOverridePath, 'utf8'))
-if (vendorOverrideReport.harnessSourceCommit !== expectedCommit) {
+if (vendorOverrideReport.harnessSourceCommit !== expectedCommit
+  || vendorOverrideReport.mode !== 'pinned-target-source-evidence' || vendorOverrideReport.rewoundSourceCount !== 0) {
   throw new Error(`vendor source overrides target ${vendorOverrideReport.harnessSourceCommit}, expected ${expectedCommit}`)
 }
 const packageSourceCommits = new Map((vendorOverrideReport.overrides ?? []).map((item) => [item.package, item.sourceCommit]))
 const wanted = new Map(Object.entries(overlay.packages).filter(([name]) => name.startsWith('@deepseek-ai/')))
 wanted.set(overlay.rootPackage.name, overlay.rootPackage.version)
+// 断言口径是「overlay 是否钉了这个包」，不是「本次导出是否打包了它」。两者必须分开：
+// 生产侧 prepare-harness-vendor-overrides.py 解析每个受审包的 pin 时取 `packages`
+// **或** `vendorTop`，而 @deepseek-ai/cosmokit 合法地只出现在 vendorTop（1.8.5）——
+// 旧口径只查 packages，于是 0.2.0-rc.2 首次把 cosmokit 纳入审计即在此判红，而这条链
+// 自那以后没人跑过。只有 `wanted`（packages + rootPackage）会被打包；vendorTop 成员由
+// 运行时树自己的 vendor 路径装机，从不经本缓存。
+const overlayPins = new Set([...wanted.keys(), ...Object.keys(overlay.vendorTop ?? {})])
 
 const manifests = new Map()
 function walk(dir) {
@@ -52,7 +67,7 @@ function walk(dir) {
 walk(repo)
 
 for (const [name, sourceCommit] of packageSourceCommits) {
-  if (!wanted.has(name)) throw new Error(`source override is not present in the engine overlay: ${name}`)
+  if (!overlayPins.has(name)) throw new Error(`source override is not present in the engine overlay: ${name}`)
   if (!sourceCommit || !/^[0-9a-f]{40}$/.test(sourceCommit)) throw new Error(`invalid source commit for ${name}`)
 }
 
@@ -64,10 +79,8 @@ const packed = []
 for (const [name, version] of [...wanted].sort(([a], [b]) => a.localeCompare(b))) {
   const entry = manifests.get(name)
   if (!entry) throw new Error(`missing source package: ${name}`)
-  // Every overlay pin must match the tree as staged: the vendor source overrides
-  // replace the pinned Cordis packages before this runs, so no version rewriting
-  // happens here and the packed manifests stay exactly as their source commits
-  // published them.
+  // Every pin follows the official target manifest. Vendor evidence audits the
+  // same target without rewinding sources; packed versions are never rewritten.
   if (entry.manifest.version !== version) {
     throw new Error(`${name} source version ${entry.manifest.version} does not match overlay pin ${version}`)
   }

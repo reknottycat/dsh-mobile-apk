@@ -1,0 +1,23 @@
+{
+  "checkedOn": "2026-12-27",
+  "requiredBy": "@deepseek-ai/dsh@0.4.0-rc.2",
+  "requiredRangeAtRecord": "^24.22.3 || >=26.13.1",
+  "nodeVersion": "24.24.0",
+  "nodeMajor": 24,
+  "nodeModuleVersion": 137,
+  "baseTarballs": {
+    "arm64": {
+      "file": "base/base-usr-arm64.tar.xz",
+      "bytes": 103009184,
+      "sha256": "40a51d6a331c1069b4fad0ae9b4a855672395a0a553c3ce69b39656d89df67df"
+    },
+    "x86_64": {
+      "file": "base/base-usr-x86_64.tar.xz",
+      "bytes": 117912132,
+      "sha256": "2f792de5eccb071a039224c1a9021b3f418e80f96f4ec0798dadf05be5418fab"
+    }
+  },
+  "evidence": [
+    "android_node_candidate.py signed packages and reviewed whole-archive hashes. Not device execution."
+  ]
+}

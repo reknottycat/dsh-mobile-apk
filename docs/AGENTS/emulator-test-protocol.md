@@ -26,9 +26,26 @@
 全部满足「代码层与 CDP 层都是绿的、只有真机用户层暴露」，先例见协调仓
 `docs/0.14.1-preview-DEVICE-DEFECT-TRIAGE-AND-TEST-REFLECTION.md`。
 
-## 1. 适用范围（代码层恒需；A/B 两轨何时必跑）
+## 1. 适用范围（按风险选择证据；A/B 两轨何时必跑）
 
-**代码层恒需**（Kotlin 单测 + 静态门禁 + 本改动的反证用例），任何改动不得例外。
+### Risk classification
+
+Apply the risk classification in `AGENTS.md` section 4 before selecting evidence:
+
+| Class | Scope | Required evidence |
+|---|---|---|
+| L0 | Documentation and comments without behavior changes | Relevant CI and documentation checks |
+| L1 | Internal script/build logic without changing a security-sensitive decision | Targeted tests or self-tests plus a controlled negative case |
+| L2 | Snapshot transactions, signatures, bridge contracts, or a gate's acceptance/rejection criteria | Immediate code, CDP, and ADB validation of the affected behavior |
+| L3 | UI/UX and Android shell behavior | Immediate emulator validation at all three layers |
+
+The script exemption below applies only to L1 changes. A change to a gate's acceptance criteria is L2 even if its implementation is a script. Mixed changes use the highest applicable class. For L2 build-time gates, execute positive and negative checks against the actual gate and validate the affected runtime path on a device; a successful device boot alone does not prove rejection of corrupt input. Standalone web pages use browser validation of their own behavior rather than APK installation.
+
+All release candidates still require the final-source, packaged-APK validation described in `AGENTS.md` section 2.2. Development hot-push or earlier integration evidence cannot substitute for that final run. PRs without device validation must state that explicitly.
+
+Coordination-only tools and delivery plans are external prerequisites, not files shipped in this APK repository. In particular, `scripts/clean-deploy-tmp.mjs` referenced by `AGENTS.md` section 4 belongs to the coordination checkout. Its reviewable repository/commit must accompany a cleanup handoff before it can be treated as delivered here. This protocol does not certify or provide that deletion implementation.
+
+**Code evidence follows the affected inputs**: use relevant Kotlin tests, static gates, and regression/negative cases for runtime changes. L0 documentation does not require unrelated Kotlin tests; L1 requires targeted script evidence as specified above.
 
 **另加 A/B 两轨**（A 轨 CDP 断言 + B 轨 adb 用户级操作）——凡改动会让用户**看见或摸到**不同：
 
@@ -38,7 +55,7 @@
 - 交互路径：点击/长按/滑动/文本输入/按键、键盘与 IME、权限弹窗与授权引导；
 - 桥面：任何页面可调用的桥方法增删改（页面侧可见行为变化）。
 
-**不强制 B 轨**（但仍要走对应静态门禁）：纯文档、构建脚本、门禁脚本自身、Kotlin 内部重构（不改可见行为，且单测覆盖）。
+**不强制 B 轨**（按上表 L0/L1 分类，仍需对应证据）：纯文档、构建脚本内部逻辑、不改变验收判据的门禁脚本维护、Kotlin 内部重构（不改可见行为，且单测覆盖）。L2 判据和安全敏感面不适用此豁免。
 
 判据只有一句：**改完之后，一个真人用这块屏幕能不能完成同一件事**。CDP 断言回答不了这个问题。
 
@@ -56,6 +73,10 @@
 - 坑 147：`screencap -d <displayId>` 对虚拟屏必然失败，虚拟屏截图面与普通截图不同（B 轨证据要选对命令）。
 
 ## 3. 设备与前置检查（跑之前先过一遍）
+
+隔离原生控制宿主的 MuMu 仪器套件：先安装同一构建的 x86_64 调试 APK 与 androidTest APK，再执行 `pwsh -File scripts/test-native-control-mumu.ps1 -VmIndex <编号> -ExpectedName <专用实例名> -EvidenceDir <新目录>`。脚本限定实例与 ABI，拒绝运行中的 Node；启动仪器进程后临时重绑 A11y，结束恢复设置。套件覆盖私有 IPC、真实截图、裁剪交付、节点文本与过期 ref，以及通过调试按钮计数验证真实点击与同一请求的幂等回执。它属于原生组件设备验证；生产模型任务、CDP 和 ADB 用户操作按三层门另验。
+
+Shizuku 点按用例加 `-Shizuku`，仅在专用实例的 Shizuku 管理页实际开启 DSH 授权后运行；该模式不绑定 DSH 无障碍。撤权后另用新证据目录加 `-Shizuku -ShizukuDenied`，要求服务仍运行、请求未派发且测试按钮计数不变。
 
 设备矩阵、装机命令、CDP 端口与探活见 `AGENTS.md` §2 与 `docs/AGENTS/adb-chain.md`。本规范只列**跑验收前**必须确认的前置：
 
@@ -121,7 +142,16 @@ adb -s <serial> logcat -d -s dsh-browser:V AndroidRuntime:E System.err:W
 
 ## 5. A 轨套件与连接
 
-套件清单与参数约定见 `AGENTS.md` §2 的表（`verify-webview-015` / `verify-state-sync` / `verify-browser-host` / `verify-browser-panel` / `verify-vdisplay-viewer` / `verify-vdisplay-float` / `verify-engine-log-copy`）。
+For late cold-start recovery, run only `LateColdStartDeviceTest` with instrumentation's `-e class` filter. Its real-Activity fixture preserves and restores the repair preferences, uses an isolated loopback HTTP endpoint and does not replace engine credentials or the active engine log. Compare the same test APK against the affected shell and the fixed shell: late-page and resume cases must detect the old failure; new repair decisions, including those made during an HTTP request, must remain blocking. Then separately start the actual engine with the historical gate intact, record page readiness and ledger convergence, and perform real portrait/landscape tasks. Fixture HTTP success is not qualification of the actual engine or a release APK.
+For Safe Mode migration qualification, filter instrumentation to `SafeModeMigrationDeviceTest`. It uses an isolated cache profile with the production web path layout and real Android links/directories. Run the same test APK against the affected older shell and a shell whose `SafeMode.kt` matches the reviewed main revision. Separately verify actual console `dsh safe` on/status/off, comment retention and byte-exact restoration in both orientations. Back up the active profile first; do not replace an existing Safe Mode marker for a fixture. Configuration transaction verification does not imply the engine has restarted with the filtered configuration.
+
+For console keyboard changes, measure both the visual viewport and the native IME overlap: an edge-to-edge WebView can retain its full layout viewport behind the keyboard. Assert that the command input and Send control stay above the actual keyboard edge and that output retains a nonzero height. Cover portrait, landscape, already-resized native views, keyboard dismissal and a subsequent command.
+
+WebUI 返回专项可用 `node scripts/verify-webui-navigation.mjs --serial <设备> --json <报告>`，记录 CDP 状态、ADB 返回与窗口焦点，详见 [WebUI 导航](WEBUI-NAVIGATION.md)。
+
+套件清单与参数约定见 `AGENTS.md` §2 的表（`verify-webview-015` / `verify-state-sync` / `verify-browser-host` / `verify-browser-panel` / `verify-vdisplay-viewer` / `verify-linux-environment`（Linux 环境安装/健康/摘要负控） / `verify-vdisplay-float` / `verify-engine-log-copy`）。
+
+`verify-webview-015.mjs` supports the Chinese and English accessible names for settings, account menus, phone control, reset links and attachment commands. Its account-menu probe prefers the explicit accessible name over unrelated More buttons. Run `node scripts/verify-webview-015.mjs --self-test` for the locale and missing/disabled-control regressions; PR CI runs the same tests. Resolve a fresh WebView target before each device run.
 
 硬性约束（违反会**静默连错目标**）：
 
@@ -200,3 +230,21 @@ PR 描述里贴**结论表**（每行一条用户动作）：
   不按「某一步返回成功」判。**工具自报成功不算达成**——必须有设备侧可观察的结果（截图、落点 displayId、像素变化）。
 - **反证**：同一任务在受限条件下重跑一次（如屏幕范围切 `real-only`、关掉某条通道），断言结果整体翻转；
   不翻转说明任务没有真正压到该条件。
+- ScreenScope 矩阵的 `real-only` 反证必须覆盖 `android_vdisplay_input` 的真实调用：结果应为稳定
+  `screen-out-of-scope`，且壳侧不得执行 `input -d`；引擎 bridge 服务面与壳侧 `VdisplayController.input`
+  都有执行点门禁，工具文案或模型自行避让不构成安全证据。`virtual-only`/`all` 下仅允许已登记的
+  虚拟别名；显式 target 必须对应实际注入 display，不能被 selected 屏静默替换。
+
+Settings probes read section labels after excluding injected description and chevron nodes. The visible text of a mobile category row contains both its upstream name and the adaptation's description; matching the whole text against the bare section name misses the phone-control page. This changes only the navigation probe, not the user's settings flow.
+
+回到底部按钮（#1145）的代码层排版反证入口：`node scripts/verify-to-bottom-gutter.mjs --self-test`。
+它在真实 Chromium 中加载当前上游 chat CSS 夹具，验证三个视口、两个输入区高度与七档距底位置，
+并关闭新增样式复现遮挡。该命令只计代码层；设备侧仍需打开真实长对话、滚动到按钮出现的位置，
+用 CDP 读取按钮与正文边界，再用 ADB 连续滚动、点击回到底部及切换输入法，保留横竖屏截图。
+
+原生控制的专用 MuMu 启动器另支持 `-DualChannel` 与 `-VirtualDisplay`，均要求预先在 Shizuku 管理页授权。前者在仪器进程启动后重绑 A11y，断言双通道就绪、点按走 A11y 且重发不再点击；后者在 A11y 关闭时验证壳侧建屏、同别名重建、旧代次明确拒绝及撤出注册。它们与 `-Shizuku` 互斥，均只计隔离组件设备证据。
+## 11. 原生悬浮窗验证补充
+
+[verify-overlay-v2.mjs](<scripts/verify-overlay-v2.mjs>)默认只inspect，只有显式`--scenario gestures`才执行输入；每步截图与actual frame联存。须先准备允许悬浮窗的中性后台应用，确认真实PNG方向/density，不在系统权限页套用旧球坐标。到顶保持用`--top-idle-ms 60000`；药丸第二次上推必须在实际触区内且坐标非负，驱动注入的目标速度不等于Android收到的真实末速，失败后结合debug手势日志核对，禁止下调产品阈值洗绿。
+
+同一设备不得并行跑状态套件、手势、性能、安装或任意人工点击。性能采样必须记录前后PID/starttime/实际uptime，切UI后独立确认实际窗形态；WindowManager删除卡片后该窗口的gfxinfo环可能消失，要在窗口仍在时采帧并去重。主PID gfx数据不是整机SurfaceFlinger/WebView子进程/GPU成本；ADB tap到dumpsys检测是RTT上界，不是首帧耗时。结果与未验范围集中在[测试报告](<docs/overlay-refactor-2026-11/test-report-phase2.md>)。

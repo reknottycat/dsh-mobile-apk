@@ -1,12 +1,9 @@
 # release.yml — 一键正式发布链（workflow_dispatch：传入 version + notes）
 #
 # 目标（用户口径）：workflow_dispatch 输入 version + notes -> CI 自动完成
-#   【构建快照（arm64 + x86_64）-> 打包 APK（双 ABI）-> 跑门禁 -> 建 draft Release -> 上传 9 件资产】
+#   【构建快照（arm64 + x86_64）-> 打包 APK（双 ABI）-> 跑门禁 -> 上传待发布 artifact -> 独立 job 建 draft Release】
 #
-# 现状（2026-09-27）：**本文件是骨架，尚未端到端触发过**（本轮无法真触发 CI）。
-#   - 与既有 .github/workflows/build-snapshot.yml 是同一条链的两个阶段：后者已做到
-#     「注入 -> 门禁 -> 双 ABI APK -> MANIFEST -> upload-artifact」，缺的只有
-#     「从源重建快照」与「建 draft Release / 上传资产」。本 workflow 把这两段补齐并收成一个入口。
+# snapshot 和 release 生成签名前的输入。受保护的 sign 作业签名并生成交付清单，publish 使用同一份交付产物。
 #   - **测试包不走这里**：测试包在本地构建（-Fast / -Suffix 等），理由与影响见
 #     docs/0.14.2-fx-2-DEFECTS-AND-PLAN.md 的 G.2。
 #
@@ -17,7 +14,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: '版本号（不带 v，如 0.14.2-fx-2）；必须等于 app/build.gradle.kts 的 versionName'
+        description: '版本号（不带 v，如 0.15.0-preview-3）；必须等于 app/build.gradle.kts 的 versionName'
         required: true
         type: string
       notes:
@@ -25,22 +22,66 @@ on:
         required: false
         type: string
         default: ''
-      skip_snapshot_rebuild:
-        description: '复用已产出的快照（调试用；正式发布必须 false）'
-        required: false
-        type: boolean
-        default: false
+      bionilux_tag:
+        description: '已通过真机验证并正式发布的 Bionilux 版本，带 v'
+        required: true
+        type: string
+      bionilux_manifest_sha256:
+        description: '已验收 Bionilux linux-release.json 的 SHA-256（包含双 ABI 资产摘要）'
+        required: true
+        type: string
+      bionilux_loader_sha256:
+        description: '已验收的 loader SHA-256，依次为 arm64 和 x86_64，以空格分隔'
+        required: true
+        type: string
+
+# 并发控制（2026-10-28）：发布链绝不取消，也绝不允许两次并行。两次同时发布会在同一 tag 上
+# 抢传资产，而 GitHub 的资产上传是逐文件覆盖语义，混出来的 Release 事后无法分辨哪个文件来自哪次构建。
+# group 不带 ref：发布是全局单飞的，不同分支同时发版同样要排队。
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
 
 permissions:
-  contents: write   # 建 draft Release + 上传资产
+  contents: read
   actions: read
 
 jobs:
+  identity:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with: { node-version: '24' }
+      - name: 发布只接受本仓已审核标签、Gradle 公开身份和锁定的组件
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          BIONILUX_TAG: ${{ inputs.bionilux_tag }}
+          BIONILUX_MANIFEST_SHA256: ${{ inputs.bionilux_manifest_sha256 }}
+          BIONILUX_LOADER_SHA256: ${{ inputs.bionilux_loader_sha256 }}
+        run: |
+          set -euo pipefail
+          identity=$(node scripts/source-build/shell-identity.mjs --release "$(git rev-parse HEAD)")
+          test "$(jq -er .versionName <<<"$identity")" = "$INPUT_VERSION"
+          node scripts/source-build/check-build-pin.mjs
+          node scripts/source-build/prepare-bionilux.mjs --release-inputs
+          bash scripts/check-release-tag.sh --self-test
+          bash scripts/check-release-tag.sh "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "v$INPUT_VERSION" "$GITHUB_SHA"
+
+      - name: 发布前核验 arm64 与 x86_64 主 ABI 模拟器插件对照
+        run: bash scripts/source-build/check-release-adoption.sh
+
   # ── J1 从源重建快照（双 ABI）─────────────────────────────────────────────
   # 独立 job：这是整链最重的一段（本地约 4 分钟/ABI），且不需要 gradle；失败时可只重跑它。
   snapshot:
+    needs: [identity]
+    if: inputs.version != '0.15.0-preview-3'
     runs-on: ubuntu-latest
-    if: ${{ inputs.skip_snapshot_rebuild != true }}
+    # 实测：snapshot job 历史最长 4 分 39 秒（2026-10-22 run 39780515378），取 30 分钟约 6 倍余量。
+    timeout-minutes: 30
     strategy:
       matrix:
         abi: [arm64, x86_64]
@@ -48,12 +89,39 @@ jobs:
     env:
       DSH_APK_DIR: ${{ github.workspace }}
     steps:
+      # 每个快照 job 只拉当前 ABI 的 base-usr 与共用 base-dsh，base/ 缓存命中则跳过拉取。
+      # checkout 的 lfs:true 按 ref fetch；历史 LFS 对象盘点不能当作单次 CI 下载量。
       - uses: actions/checkout@v4
         with:
+          persist-credentials: false
           fetch-depth: 0
-          lfs: true                     # base/ 底座是 LFS 归档（快照重建的输入）
+          lfs: false                    # 见上方说明：改按需拉取，勿改回 true
+      # 缓存键取 **pointer 文件的哈希**：pointer 内含 oid+size，对象一变键即变，不会命中陈旧归档。
+      - name: 缓存底座归档（命中则跳过 LFS 拉取）
+        id: lfs-base
+        uses: actions/cache@v4
+        with:
+          path: base
+          key: lfsbase-${{ matrix.abi }}-${{ hashFiles('base/base-dsh.tar.xz', format('base/base-usr-{0}.tar.xz', matrix.abi)) }}
+      - name: 按需拉取 LFS 底座（仅本 ABI，未命中缓存时）
+        if: steps.lfs-base.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -e
+          git lfs install --local
+          git lfs pull --include="base/base-usr-${{ matrix.abi }}.tar.xz,base/base-dsh.tar.xz"
+      # 守卫：按需拉取失败时工作区会留下约 130 字节的 pointer 文本——它「看起来是个文件」，
+      # 能被 cp/tar 读到，失败会以「tar 解压出错」之类难懂的下游症状出现。这里在源头判红。
+      - name: 断言底座确实已落地（拒绝 LFS pointer 冒充文件）
+        shell: bash
+        run: |
+          set -e
+          node scripts/require-lfs-materialized.mjs \
+            "base/base-usr-${{ matrix.abi }}.tar.xz" "base/base-dsh.tar.xz"
       - uses: actions/setup-node@v4
         with: { node-version: '24' }
+      - name: Verify pinned Harness and Android Node before snapshot assembly
+        run: node scripts/source-build/check-build-pin.mjs
       - name: python -> python3
         run: |
           sudo apt-get update -y
@@ -61,26 +129,25 @@ jobs:
           python --version
       # 快照构建期会跑 check-browser-syntax-floor（判据 1 依赖真实 TypeScript 解析器），
       # 并注入各插件的 lib/ ⇒ 缺依赖会以 exit 2「无法判定」拒发（首次派发实测：release run 36352307693 两个 ABI 同因失败）。
-      # 与 build-apk.yml 同一口径：有锁文件走 npm ci（按锁文件可复现），无锁文件走 npm install。
-      - name: 构建插件（有锁文件走 npm ci；dsh-host-web-compat 用已提交 lib）
+      - name: 准备快照语法工具链（仅依赖，不构建产品插件）
         shell: bash
         run: |
-          set -e
-          install_deps() {
-            if [ -f "$1/package-lock.json" ]; then
-              echo "  deps: npm ci（锁文件在场，可复现）"
-              (cd "$1" && npm ci --no-audit --no-fund)
-            else
-              echo "  deps: npm install（无锁文件，按 package.json 解析）"
-              (cd "$1" && npm install --no-audit --no-fund)
-            fi
-          }
-          # 顺序有意义：dsh-shell-termux 必须**先**构建 —— plugins/dsh-android-linux-env 通过 `file:../../dsh-shell-termux`
-          # 依赖它，编译期解析其 lib/ 类型面；若它尚未构建，tsc 报 TS2307 Cannot find module（真实 run 实测）。
-          for d in dsh-shell-termux dsh-client-ui-responsive plugins/dsh-android-bridge plugins/dsh-android-manage plugins/dsh-android-linux-env plugins/dsh-android-file-open plugins/dsh-model-capability plugins/dsh-android-browser plugins/dsh-android-vdisplay; do
-            echo "== npm build $d =="
-            install_deps "$d"
-            (cd "$d" && npm run build)
+          set -euo pipefail
+          # 原始快照消费官方引擎与底座；这里只需 TypeScript/esbuild 解析和降级工具。
+          #
+          # 为什么必须装 **两个**包（2026-10-08 实锤，release run 37856843613 两 ABI 同因失败）：
+          #   check-browser-syntax-floor 把 esbuild 钉在 ESBUILD_PIN=0.25.12（判据 2 的兼容表就是口径，
+          #   漂移即 exit 2）。它的候选顺序是 plugins/dsh-android-bridge -> dsh-android-vdisplay ->
+          #   dsh-client-ui-responsive -> node_modules。
+          #   dsh-client-ui-responsive 的锁图里 esbuild 是 0.21.5（经 tsdown 传递依赖），它**自己并不声明** esbuild；
+          #   只装它会让解析命中 0.21.5 -> 版本漂移 -> exit 2 -> 快照不可发布。
+          #   plugins/dsh-android-bridge 显式声明 esbuild ^0.25.0（锁图 0.25.12），是候选链上第一个能满足 pin 的载体。
+          #   它无 file: 依赖（不同于 linux-env 需要 termux 先构建），故可在本步单独安装。
+          # 注意：本步**只装依赖、不构建**产品插件（保持 CI 瘦身的初衷）；
+          # 且**不得**据此放宽门禁——版本漂移仍应 fail-loud，这里只是确保链上确实存在钉住的版本。
+          for d in dsh-client-ui-responsive plugins/dsh-android-bridge; do
+            node scripts/source-build/install-project-dependencies.mjs "$d" \
+              ".deploy-tmp/source-build/plugin-lock-resolution-${{ matrix.abi }}.json"
           done
       - name: stage 底座归档（base/ -> .deploy-tmp/<base-dir>/）
         shell: bash
@@ -104,6 +171,7 @@ jobs:
           set -e
           f=".deploy-tmp/snapshot-013/${{ matrix.abi }}/snapshot.tar.xz"
           [ -f "$f" ] || { echo "::error::快照未产出: $f"; exit 1; }
+          python3 scripts/source-build/check-snapshot-pin.py --abi "${{ matrix.abi }}" --snapshot "$f"
           ls -l "$f"
       - uses: actions/upload-artifact@v4
         with:
@@ -111,21 +179,36 @@ jobs:
           path: .deploy-tmp/snapshot-013/${{ matrix.abi }}/snapshot.tar.xz
           if-no-files-found: error
           retention-days: 7
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plugin-locks-${{ matrix.abi }}
+          path: .deploy-tmp/source-build/plugin-lock-resolution-${{ matrix.abi }}.json
+          if-no-files-found: error
+          retention-days: 7
 
-  # ── J2 打包 + 门禁 + draft Release ───────────────────────────────────────
+  # ── J2 打包 + 门禁 + 待发布 artifact（无远程写权限）─────────────────────
   release:
     needs: [snapshot]
-    # J1 被 skip 时仍要跑（needs 的 skipped 会被当失败，故 always + 显式判空）
-    if: always() && (needs.snapshot.result == 'success' || inputs.skip_snapshot_rebuild == true)
     runs-on: ubuntu-latest
+    # 实测：release job 历史最长 23 分 47 秒（2026-10-17 run 39045994319，双 ABI 全链含全量门禁），
+    # 取 90 分钟约 3.8 倍余量。发布链是最不该被误杀的一条。
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      actions: read
     env:
       DSH_APK_DIR: ${{ github.workspace }}
       ANDROID_USER_HOME: ${{ github.workspace }}/.android-home
     steps:
+      # LFS 流量治理（0.14.5）：本 job **完全不需要** LFS 底座。
+      #   取证：scripts/build-apk-013.ps1:252 只消费 `.deploy-tmp/snapshot-013/<abi>/snapshot.tar.xz`
+      #   并在缺席时明确提示「先跑 build-snapshot-013.mjs」——它从不读 base/。
+      #   底座由上面的 snapshot job 消费；此处原先的 `lfs: true` 纯属浪费。
       - uses: actions/checkout@v4
         with:
+          persist-credentials: false
           fetch-depth: 0
-          lfs: true
+          lfs: false
       - uses: actions/setup-node@v4
         with: { node-version: '24' }
       - uses: actions/setup-java@v4
@@ -135,7 +218,6 @@ jobs:
           sudo apt-get update -y
           sudo apt-get install -y python3 python-is-python3 || sudo ln -sf /usr/bin/python3 /usr/bin/python
       - uses: actions/download-artifact@v4
-        if: ${{ inputs.skip_snapshot_rebuild != true }}
         with:
           path: .deploy-tmp/snapshot-013
       - name: 归置快照为 ABI 命名（对齐 release/ 规范）
@@ -143,42 +225,72 @@ jobs:
         run: |
           set -e
           mkdir -p snapshot
-          if [ "${{ inputs.skip_snapshot_rebuild }}" != "true" ]; then
-            cp .deploy-tmp/snapshot-013/snapshot-arm64/snapshot.tar.xz  snapshot/snapshot-arm64.tar.xz
-            cp .deploy-tmp/snapshot-013/snapshot-x86_64/snapshot.tar.xz snapshot/snapshot-x86_64.tar.xz
-          fi
+          cp .deploy-tmp/snapshot-013/snapshot-arm64/snapshot.tar.xz  snapshot/snapshot-arm64.tar.xz
+          cp .deploy-tmp/snapshot-013/snapshot-x86_64/snapshot.tar.xz snapshot/snapshot-x86_64.tar.xz
           for abi in arm64 x86_64; do
             [ -f "snapshot/snapshot-${abi}.tar.xz" ] || { echo "::error::缺 snapshot/snapshot-${abi}.tar.xz"; exit 1; }
           done
           ls -l snapshot/
       - name: 版本与纪律断言（versionName == 输入）
         shell: bash
+        # issue #1614：`inputs.version` 是 workflow_dispatch 的自由文本，**不得**内插进 bash 双引号。
+        # 走 env 传参后 run 里只引用 "$INPUT_VERSION"，shell 不会对输入做二次求值。
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          set -e
-          VER=$(sed -n 's/.*versionName = "\([^"]*\)".*/\1/p' app/build.gradle.kts | head -1)
-          CODE=$(sed -n 's/.*versionCode = \([0-9]*\).*/\1/p' app/build.gradle.kts | head -1)
-          echo "build.gradle versionName=$VER versionCode=$CODE ; input=${{ inputs.version }}"
-          [ "$VER" = "${{ inputs.version }}" ] || { echo "::error::versionName($VER) != 输入——先改 build.gradle.kts 并走 PR"; exit 1; }
+          set -euo pipefail
+          identity=$(node scripts/source-build/shell-identity.mjs --release "$(git rev-parse HEAD)")
+          VER=$(jq -er .versionName <<<"$identity")
+          CODE=$(jq -er .versionCode <<<"$identity")
+          echo "build.gradle versionName=$VER versionCode=$CODE ; input=$INPUT_VERSION"
+          [ "$VER" = "$INPUT_VERSION" ] || { echo "::error::versionName($VER) != 输入——先改 build.gradle.kts 并走 PR"; exit 1; }
+          [ -n "$CODE" ] || { echo "::error::无法读取 versionCode 默认值"; exit 1; }
           echo "ver=$VER" >> "$GITHUB_ENV"
           echo "code=$CODE" >> "$GITHUB_ENV"
-      - name: 准备固定签名 keystore（与历史发布同一把）
+      - name: 核对发布 tag 指向本次构建提交
+        shell: bash
         run: |
-          mkdir -p "$ANDROID_USER_HOME/.android"
-          cp keystore/debug.keystore "$ANDROID_USER_HOME/.android/debug.keystore"
-          ls -l "$ANDROID_USER_HOME/.android/debug.keystore"
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          bash scripts/check-release-tag.sh --self-test
+          bash scripts/check-release-tag.sh "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "v$ver" "$GITHUB_SHA"
       - name: 准备 Android SDK build-tools（apksigner 供产出侧签名断言）
         run: |
           yes | sudo "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" >/dev/null 2>&1 || true
           find "${ANDROID_HOME}/build-tools" -maxdepth 2 -type f -name apksigner | tail -1
-      - name: 构建插件（有锁文件走 npm ci）
+      - name: 准备双 ABI 的钉定原生工具链
+        shell: bash
+        run: |
+          set -euo pipefail
+          facts=$(node -p 'JSON.stringify(require("./native/phone-control-core/build-config.json"))')
+          read -r rust_version ndk_version arm_target x86_target < <(node -e '
+            const config = JSON.parse(process.argv[1]);
+            console.log(config.compiler.rustc, config.ndk.version,
+              config.abis["arm64-v8a"].rustTarget, config.abis.x86_64.rustTarget)
+          ' "$facts")
+          rustup toolchain install "$rust_version" --profile minimal --target "$arm_target,$x86_target"
+          ndk="$ANDROID_HOME/ndk/$ndk_version"
+          readelf="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          if [[ ! -x "$readelf" ]]; then
+            sudo "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$ndk_version"
+          fi
+          test -x "$readelf"
+          # The runner exports a different preinstalled NDK. Override it for Gradle's native tasks.
+          echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
+      - name: 下载并校验 Bionilux 清单和双 ABI loader
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/source-build/prepare-bionilux.mjs --github-env
+      - name: 准备插件依赖（lock-only 后 npm ci；构建由正式入口统一执行）
         shell: bash
         run: |
           set -e
-          # 顺序有意义：dsh-shell-termux 必须**先**构建 —— plugins/dsh-android-linux-env 通过 `file:../../dsh-shell-termux`
-          # 依赖它，编译期解析其 lib/ 类型面；若它尚未构建，tsc 报 TS2307 Cannot find module（真实 run 实测）。
-          for d in dsh-shell-termux dsh-client-ui-responsive plugins/dsh-android-bridge plugins/dsh-android-manage plugins/dsh-android-linux-env plugins/dsh-android-file-open plugins/dsh-model-capability plugins/dsh-android-browser plugins/dsh-android-vdisplay; do
-            if [ -f "$d/package-lock.json" ]; then (cd "$d" && npm ci --no-audit --no-fund); else (cd "$d" && npm install --no-audit --no-fund); fi
-            (cd "$d" && npm run build)
+          # 正式构建入口和依赖准备读取同一清单；有 build 的包才需要安装，顺序保持 termux 在前。
+          mapfile -t plugin_dirs < <(node -e "const {dirs}=require('./scripts/plugin-dirs.json'); console.log(dirs.filter(d=>require('./'+d+'/package.json').scripts?.build).join('\n'))")
+          test "${#plugin_dirs[@]}" -gt 0
+          for d in "${plugin_dirs[@]}"; do
+            node scripts/source-build/install-project-dependencies.mjs "$d" \
+              .deploy-tmp/source-build/plugin-lock-resolution-release.json
           done
       - name: Kotlin 单测（check-kotlin-test-count 的输入）
         shell: bash
@@ -191,20 +303,34 @@ jobs:
           # 结果目录 app/build/test-results/testDebugUnitTest 会被下面的门禁就地读取并比对基线。
           chmod +x gradlew
           ./gradlew :app:testDebugUnitTest --no-daemon --console=plain
-      # 发布门禁集里有若干条**输入是上游源码树**（check-dead-tokens 读 dsh/packages/client/ui-theme/src/styles，
-      # check-contract 读 dsh/packages/** 并对上游树做 git describe/commit 身份核对）。
-      # apk 仓自身不含 dsh/ ⇒ 不检出上游时它们会以 SKIP 结案，而严格档（--require）下 SKIP 即判红
-      # （真实 run 36355385922 就死在这里）。故在此按仓库固定提交检出上游树。
-      - name: 检出上游 dsh 树（固定提交；门禁面含上游输入）
+      # 上游源码门禁统一读 contract.upstreamRepo；旧 dsh/ 与 readonly 审核树不得代替 0.2 build input。
+      # 缺输入会 SKIP，而 --require 拒绝 SKIP；源码版本、提交和 describe 都必须与合同一致。
+      - name: 检出合同锁定的上游源码树
         shell: bash
         run: |
           set -e
-          git clone --filter=blob:none --no-checkout https://github.com/deepseek-ai/deepseek-harness.git dsh
-          cd dsh
-          git checkout 477b4f420553e8a52c2fbccc464d7561b239c443
-          git describe --tags --always
-          test -d packages/client/ui-theme/src/styles || { echo "::error::上游令牌定义面缺席"; exit 1; }
-          du -sh "$PWD"
+          mkdir -p .deploy-tmp
+          node scripts/source-build/check-build-pin.mjs
+          git clone --filter=blob:none --no-checkout https://github.com/deepseek-ai/deepseek-harness.git .deploy-tmp/deepseek-harness
+          # 提交与标签一律从合同读，不写死：写死会随每次引擎追版静默漂移，
+          # 0.14.8 追 0.2.1-rc.2 时该步直接判红（contract 已升而 workflow 仍钉 0.2.0-rc.2）。
+          # 合同是唯一真源；这里只断言「检出的树与合同逐字相符」。
+          COMMIT=$(node -p 'require("./scripts/contract.json").upstream.commit')
+          TAG=$(node -p 'require("./scripts/contract.json").baseline')
+          git -C .deploy-tmp/deepseek-harness checkout --detach "$COMMIT"
+          test "$(git -C .deploy-tmp/deepseek-harness rev-parse HEAD)" = "$COMMIT"
+          test "$(git -C .deploy-tmp/deepseek-harness describe --tags --always)" = "dsh-v$TAG"
+          node scripts/source-build/check-build-pin.mjs --upstream .deploy-tmp/deepseek-harness
+          UPSTREAM=$(node -p 'require("./scripts/contract.json").upstreamRepo')
+          node -e 'const p=require("path"), u=process.argv[1], base=p.resolve(".deploy-tmp"); if(!u || !p.resolve(u).startsWith(base+p.sep)) throw Error("invalid upstreamRepo")' "$UPSTREAM"
+          if [ "$UPSTREAM" != .deploy-tmp/deepseek-harness ]; then
+            mkdir -p "$(dirname "$UPSTREAM")"
+            ln -s "$(realpath .deploy-tmp/deepseek-harness)" "$UPSTREAM"
+          fi
+          # packageManager / engines 也由合同提供（上游 0.2.1 把 pnpm 由 11.7.0 抬到 11.28.5），
+          # 写死同样会漂移；合同缺字段即判红，避免「没登记就当通过」。
+          node -e 'const c=require("./scripts/contract.json"), p=require("./"+c.upstreamRepo+"/package.json"); if(!c.baseline || !c.upstream.commit || !c.upstream.packageManager || !c.upstream.enginesNode || p.version!==c.baseline || p.packageManager!==c.upstream.packageManager || p.engines.node!==c.upstream.enginesNode) throw Error("release source identity does not match contract")'
+          test -d "$UPSTREAM/packages/client/ui-theme/src/styles" || { echo "::error::上游令牌定义面缺席"; exit 1; }
       # 本地链期望的输入位是 .deploy-tmp/snapshot-013/<abi>/snapshot.tar.xz（**注入前**），
       # 注入/降级/门禁/打包都在链内完成。J1 产出的正是注入前快照，归置到该位置即可。
       - name: 归置快照为本地链输入位（pre-injection；注入由链内完成）
@@ -215,22 +341,6 @@ jobs:
           cp snapshot/snapshot-arm64.tar.xz .deploy-tmp/snapshot-013/arm64/snapshot.tar.xz
           cp snapshot/snapshot-x86_64.tar.xz .deploy-tmp/snapshot-013/x86_64/snapshot.tar.xz
           ls -l .deploy-tmp/snapshot-013/*/snapshot.tar.xz
-      - name: 子仓打包（发布资产里的 3 个 tgz）
-        shell: bash
-        run: |
-          set -e
-          # 与 build-snapshot.yml:98-105 同一套口径（那份已在 CI 真跑过）——
-          # shell-termux / ui-responsive 需先 build；host-web-compat 源码入库，只 pack。
-          # 三个包的 name 由各自 package.json 决定（实测: dsh-android-dsh-<name>-<version>.tgz），
-          # 不在这里改写文件名：MANIFEST 与 Release 资产名都按 pack 的原样名走。
-          mkdir -p plugins
-          (cd dsh-shell-termux && npm ci --no-audit --no-fund && npm run build && npm pack --pack-destination "$GITHUB_WORKSPACE/plugins")
-          (cd dsh-client-ui-responsive && npm ci --no-audit --no-fund && npm run build && npm pack --pack-destination "$GITHUB_WORKSPACE/plugins")
-          (cd dsh-host-web-compat && npm pack --pack-destination "$GITHUB_WORKSPACE/plugins")
-          count=$(find plugins -maxdepth 1 -name '*.tgz' | wc -l)
-          echo "packed tgz count=$count"
-          [ "$count" -ge 3 ] || { echo "::error::子仓 tgz 少于 3 件（实测 pack 名见上），发布资产会缺件"; ls -l plugins/; exit 1; }
-          ls -l plugins/
       # 复用仓库自有的本地链，而不是在 YAML 里手搓流水线：链内已包含浏览器语法下限降级、
       # 单 pass 注入（@dsh-android + vendor 外部插件 + 权威 patch，--all-profiles）、产物面门禁、
       # 双 ABI 打包，以及 -ExportSnapshots 的「注入后快照 == APK 内嵌快照」一致性校验。
@@ -241,12 +351,29 @@ jobs:
           set -e
           chmod +x gradlew
           pwsh -NoProfile -File scripts/build-apk-013.ps1 -Suffix "" -ExportSnapshots
+      - name: 子仓打包（复用正式入口已构建产物）
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p plugins
+          for d in dsh-shell-termux dsh-client-ui-responsive dsh-host-web-compat; do
+            (cd "$d" && npm pack --pack-destination "$GITHUB_WORKSPACE/plugins")
+          done
+          count=$(find plugins -maxdepth 1 -name '*.tgz' | wc -l)
+          [ "$count" -eq 3 ] || { echo "::error::子仓 tgz 必须恰好 3 件"; exit 1; }
       - name: 归集发布资产（APK + 注入后快照 + 子仓 tgz）
         shell: bash
         run: |
-          set -e
+          set -euo pipefail
           OUT="release/v${ver}"
-          mkdir -p "$OUT/apk" "$OUT/snapshot" "$OUT/plugins"
+          mkdir -p "$OUT/apk" "$OUT/snapshot" "$OUT/plugins" "$OUT/provenance"
+          cp .deploy-tmp/source-build/plugin-lock-resolution-release.json "$OUT/provenance/"
+          cp "$DSH_NATIVE_LINUX_LOADER_DIR/BUILD_INFO.json" "$OUT/provenance/bionilux-build-info.json"
+          cp "$DSH_LINUX_PINNED_MANIFEST_DIR/linux-release.json" "$OUT/provenance/bionilux-linux-release.json"
+          (cd "$DSH_NATIVE_LINUX_LOADER_DIR" && sha256sum bionilux-loader-aarch64.so bionilux-loader-x86_64.so) > "$OUT/provenance/bionilux-loader-sha256.txt"
+          for abi in arm64 x86_64; do
+            cp ".deploy-tmp/snapshot-013/plugin-locks-${abi}/plugin-lock-resolution-${abi}.json" "$OUT/provenance/"
+          done
           ls -l "out/v${ver}"
           for f in out/v${ver}/*.apk; do [ -f "$f" ] && cp "$f" "$OUT/apk/"; done
           for f in out/v${ver}/snapshot-*.tar.xz; do [ -f "$f" ] && cp "$f" "$OUT/snapshot/"; done
@@ -256,72 +383,351 @@ jobs:
           ls -lR "$OUT"
           apk_count=$(find "$OUT/apk" -name '*.apk' | wc -l)
           [ "$apk_count" -ge 2 ] || { echo "::error::APK 少于 2 件（双 ABI 缺件）"; exit 1; }
+          for abi in arm64 x86_64; do
+            apk="$OUT/apk/dsh-mobile-apk-v${ver}-$abi.apk"
+            python3 scripts/source-build/check-snapshot-pin.py --abi "$abi" --apk "$apk"
+            node scripts/check-native-linux-loader.mjs --apk "$apk" --abi "$abi" --require
+            case "$abi" in
+              arm64) android_abi=arm64-v8a; asset=bionilux-loader-aarch64.so ;;
+              x86_64) android_abi=x86_64; asset=bionilux-loader-x86_64.so ;;
+            esac
+            expected=$(sha256sum "$DSH_NATIVE_LINUX_LOADER_DIR/$asset" | awk '{print $1}')
+            actual=$(unzip -p "$apk" "lib/$android_abi/libbionilux-loader.so" | sha256sum | awk '{print $1}')
+            [ "$actual" = "$expected" ] || { echo "::error::$abi APK loader 摘要与 Bionilux 发布资产不同"; exit 1; }
+            unzip -p "$apk" assets/linux-release.json | cmp - "$DSH_LINUX_PINNED_MANIFEST_DIR/linux-release.json"
+          done
+          node scripts/check-apk-signatures.mjs --self-test
+          # keystore 凭据必须显式声明（issue #1031）：门禁不再回落到 androiddebugkey/android。
+          node scripts/check-apk-signatures.mjs --dir "$OUT/apk" --keystore keystore/debug.keystore \
+            --keystore-alias androiddebugkey --keystore-pass android
+          # 产物形态门禁：签名全绿不区分 debug/release 变体（0.14.9 发布产物即 debug 变体，
+          # badging 含 application-debuggable 而 v1/v2/v3 全 true）。--require：runner 装有 SDK，
+          # aapt2 缺席即判红（不得以 SKIP 结案）。
+          node scripts/check-apk-form.mjs --self-test
+          node scripts/check-apk-form.mjs --dir "$OUT/apk" --require
           snap_count=$(find "$OUT/snapshot" -name 'snapshot-*.tar.xz' | wc -l)
           [ "$snap_count" -ge 2 ] || { echo "::error::注入后快照少于 2 件"; exit 1; }
-      - name: 产出侧签名断言（固定证书指纹）
-        shell: bash
-        run: |
-          set -e
-          # 判据不依赖任何行的前缀/措辞（build-tools 版本间措辞会变：37.0.0 出的是
-          # `V2 Signer: certificate SHA-256 digest:`，而不是 `Signer #1 ...`——PR #268 的 CI 就
-          # 死在按旧措辞 sed 上）。这里只要求期望指纹出现在输出里。
-          APKSIGNER=$(find "${ANDROID_HOME}/build-tools" -maxdepth 2 -type f -name apksigner | sort | tail -1)
-          [ -x "$APKSIGNER" ] || { echo "::error::找不到 apksigner"; exit 1; }
-          # 期望指纹以仓库内 keystore 真读为准（不写死常量）。
-          EXPECT=$(keytool -list -v -keystore keystore/debug.keystore -storepass android -alias androiddebugkey 2>/dev/null \
-            | grep -m1 -i 'SHA256:' | sed 's/.*SHA256: *//' | tr -d ':' | tr 'A-F' 'a-f')
-          [ -n "$EXPECT" ] || { echo "::error::读不出 keystore 的 SHA-256 指纹"; exit 1; }
-          echo "expect sha256=$EXPECT"
-          fail=0
-          for apk in release/v${ver}/apk/*.apk; do
-            out=$("$APKSIGNER" verify --print-certs --verbose "$apk" 2>&1 || true)
-            echo "--- $apk 签名输出 ---"; echo "$out"
-            got=$(printf '%s\n' "$out" | grep -m1 -i 'certificate SHA-256 digest:' | sed 's/.*digest: *//' | tr -d ':' | tr 'A-F' 'a-f')
-            if [ -z "$got" ]; then
-              echo "::error::$apk 无法从 apksigner 输出解析出证书指纹（措辞可能又变了，见上方完整输出）"; fail=1; continue
-            fi
-            if [ "$got" != "$EXPECT" ]; then
-              echo "::error::$apk 签名指纹 $got != keystore $EXPECT（非本仓固定 keystore 签名，用户无法覆盖安装升级）"; fail=1; continue
-            fi
-            echo "ok: $apk sha256=$got"
-          done
-          exit $fail
-      - name: MANIFEST.txt + notes.md
+          printf '{"commit":"%s","tag":"v%s"}\n' "$(git rev-parse HEAD)" "$ver" > "$OUT/provenance/apk-source.json"
+      - name: 生成发布说明
         shell: bash
         env:
           RELEASE_NOTES: ${{ inputs.notes }}
         run: |
           set -e
           OUT="release/v${ver}"
-          ( cd "$OUT" && find . -type f ! -name MANIFEST.txt ! -name notes.md | sort | while read -r f; do
-              rel=${f#./}
-              echo "$(sha256sum "$f" | awk '{print $1}')  ${rel}  $(stat -c%s "$f")"
-            done > MANIFEST.txt )
-          # 用 env 传多行 notes（避免把表达式直接嵌进 heredoc——YAML 缩进与多行内容都会出问题）
-          printf '%s\n' "$RELEASE_NOTES" > "$OUT/notes.md"
-          [ -s "$OUT/notes.md" ] || printf '# v%s 发布说明\n\n## 改动\n- \n' "${ver}" > "$OUT/notes.md"
-          cat "$OUT/MANIFEST.txt"
+          node scripts/source-build/release-notes.mjs "$ver" > "$OUT/notes.md"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-signing-input-v${{ inputs.version }}
+          path: release/v${{ inputs.version }}/
+          if-no-files-found: error
+          retention-days: 1
+
+  preview-build:
+    needs: [identity]
+    if: inputs.version == '0.15.0-preview-3'
+    uses: ./.github/workflows/build-apk.yml
+    with:
+      abi: both
+      preview_3: true
+      suffix: ''
+      version_code: ''
+      harness_040rc1: true
+
+  preview-assemble:
+    needs: [preview-build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v4
+        with: { node-version: '24' }
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: preview-3-input-*
+          path: inputs
+      - name: 复核双 ABI、源码和 Bionilux，直接从验证过的 APK 取快照
+        env:
+          RELEASE_NOTES: ${{ inputs.notes }}
+          BIONILUX_TAG: ${{ inputs.bionilux_tag }}
+          MANIFEST_SHA: ${{ inputs.bionilux_manifest_sha256 }}
+          LOADER_SHA: ${{ inputs.bionilux_loader_sha256 }}
+        run: |
+          set -euo pipefail
+          identity=$(node scripts/source-build/shell-identity.mjs --release "$(git rev-parse HEAD)")
+          ver=$(jq -er .versionName <<<"$identity")
+          code=$(jq -er .versionCode <<<"$identity")
+          pin=scripts/source-build/harness-040rc1.json
+          test "$GITHUB_REF" = "refs/tags/v$ver"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          bash scripts/check-release-tag.sh --self-test
+          bash scripts/check-release-tag.sh "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "v$ver" "$GITHUB_SHA"
+          out="release/v$ver"
+          mkdir -p "$out"/{apk,snapshot,plugins,provenance}
+          node scripts/source-build/release-notes.mjs "$ver" > "$out/notes.md"
+          cp inputs/preview-3-input-arm64/bionilux-* "$out/provenance/"
+          test "$(jq -er .tag "$out/provenance/bionilux-build-info.json")" = "$BIONILUX_TAG"
+          test "$(sha256sum "$out/provenance/bionilux-linux-release.json" | cut -d' ' -f1)" = "$MANIFEST_SHA"
+          test "$(cut -d' ' -f1 "$out/provenance/bionilux-loader-sha256.txt" | paste -sd ' ')" = "$LOADER_SHA"
+          cp inputs/preview-3-input-arm64/*.tgz "$out/plugins/"
+          test "$(find "$out/plugins" -name '*.tgz' | wc -l)" -eq 3
+          for abi in arm64 x86_64; do
+            dir="inputs/preview-3-input-$abi"
+            apk="$dir/dsh-mobile-apk-v$ver-$abi.apk"
+            hash=$(sha256sum "$apk" | cut -d' ' -f1)
+            jq -e --slurpfile pin "$pin" --arg sha "$GITHUB_SHA" --arg hash "$hash" --arg abi "$abi" --arg ver "$ver" --argjson code "$code" \
+              '.source == $sha and .abi == $abi and .apkSha256 == $hash and .versionCode == $code and .versionName == $ver
+               and .version == $pin[0].version and .commit == $pin[0].commit and .lock == $pin[0].lockSha256
+               and .assets == $pin[0].assetsSha256[$abi] and .minSdk == 28 and .native.bioniluxTag == $pin[0].bionilux.tag
+               and .native.bioniluxSource == $pin[0].bionilux.source and .native.manifestSha256 == $pin[0].bionilux.sha256["linux-release.json"]
+               and (has("dispatch") | not) and .stage == "apk-not-device-tested" and .managedAndroidFlag == true
+               and .engine.androidCua.mode == "managed-rc2" and .engine.androidCua.screenId == "virtual-1"
+               and .engine.androidCua.traceTimings == false' "$dir/rc1-proof.json" >/dev/null
+            cp "$dir/rc1-proof.json" "$out/provenance/pre-sign-$abi.json"
+            cp "$dir/plugin-lock-resolution-$abi.json" "$out/provenance/"
+            python3 scripts/source-build/check-snapshot-pin.py --abi "$abi" --apk "$apk"
+            cp "$apk" "$out/apk/"
+            unzip -p "$apk" assets/snapshot.tar.xz > "$out/snapshot/snapshot-$abi.tar.xz"
+            test -s "$out/snapshot/snapshot-$abi.tar.xz"
+            unzip -p "$apk" assets/linux-release.json | cmp - "$out/provenance/bionilux-linux-release.json"
+          done
+          # 只读复验已绑定 SHA 的 APK 及刚从中提取的快照。重新计算 web、headless 的编译文件摘要。
+          python3 - "$out" "$ver" <<'PY'
+          import json, os, re, runpy, subprocess, sys, tarfile
+          from pathlib import Path
+
+          sys.path.insert(0, "scripts/source-build")
+          verifier = runpy.run_path("scripts/source-build/verify-rc1-apk.py")
+          require = verifier["require"]
+          out, version = Path(sys.argv[1]), sys.argv[2]
+          tools = Path(os.environ["ANDROID_HOME"]) / "build-tools"
+          aapt = max((p for p in tools.glob("*/aapt2") if re.fullmatch(r"\d+\.\d+\.\d+", p.parent.name)),
+                     key=lambda p: tuple(map(int, p.parent.name.split("."))))
+
+          def check_snapshot(abi, proof, tar):
+              replay = proof["engineAssetReplay"]
+              expected = {path: row["replayed"] for path, row in replay.items()}
+              require(all(row["stage"] == row["embedded"] == row["replayed"] for row in replay.values()),
+                      f"{abi}: inconsistent engine replay")
+              loop = replay[verifier["LOOP"]]
+              require(loop["upstream"] != loop["patched"], f"{abi}: missing managed capture patch")
+              compiled = proof["engine"]["androidCua"]["compiled"]
+              engine = verifier["check_engine"](tar, abi, proof["version"], expected, cua_screen="virtual-1",
+                                                cua_timings=False, managed=True, compiled=compiled)
+              require(engine == proof["engine"], f"{abi}: embedded engine or managed CUA proof mismatch")
+              return engine["androidCua"], loop
+
+          def check_preview(abi):
+              proof = json.loads((out / f"provenance/pre-sign-{abi}.json").read_bytes())
+              apk = out / f"apk/dsh-mobile-apk-v{version}-{abi}.apk"
+              badging = subprocess.check_output([aapt, "dump", "badging", apk], text=True)
+              verifier["check_manifest"](badging, preview3=True)
+              tree = subprocess.check_output([aapt, "dump", "xmltree", "--file", "AndroidManifest.xml", apk], text=True)
+              verifier["check_managed_manifest"](tree)
+              with tarfile.open(out / f"snapshot/snapshot-{abi}.tar.xz", "r|xz") as tar:
+                  return check_snapshot(abi, proof, tar)
+
+          require(check_preview("arm64") == check_preview("x86_64"), "managed CUA differs between ABIs")
+          PY
+          jq -n --arg commit "$GITHUB_SHA" --arg tag "v$ver" '{commit:$commit,tag:$tag}' > "$out/provenance/apk-source.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-signing-input-v${{ inputs.version }}
+          path: release/v${{ inputs.version }}/
+          if-no-files-found: error
+          retention-days: 1
+
+  sign:
+    needs: [release, preview-assemble]
+    if: >-
+      !cancelled() && !failure() &&
+      ((inputs.version == '0.15.0-preview-3' && needs.preview-assemble.result == 'success' && needs.release.result == 'skipped') ||
+       (inputs.version != '0.15.0-preview-3' && needs.release.result == 'success' && needs.preview-assemble.result == 'skipped'))
+    runs-on: ubuntu-latest
+    environment: apk-release-signing
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+    env:
+      INPUT_VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-signing-input-v${{ inputs.version }}
+          path: release/v${{ inputs.version }}
+      - name: 核对签名前的构建身份和 SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          bash scripts/check-release-tag.sh "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "v$INPUT_VERSION" "$GITHUB_SHA"
+          jq -e --arg sha "$GITHUB_SHA" --arg tag "v$INPUT_VERSION" \
+            '.commit == $sha and .tag == $tag' "release/v$INPUT_VERSION/provenance/apk-source.json"
+          if [[ ! -x "$ANDROID_HOME/build-tools/36.0.0/apksigner" ]]; then
+            sudo "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'build-tools;36.0.0'
+          fi
+          test -x "$ANDROID_HOME/build-tools/36.0.0/apksigner"
+      - name: 签名并核对发布证书
+        shell: bash
+        env:
+          APK_RELEASE_KEYSTORE_BASE64: ${{ secrets.APK_RELEASE_KEYSTORE_BASE64 }}
+          APK_RELEASE_STORE_PASSWORD: ${{ secrets.APK_RELEASE_STORE_PASSWORD }}
+          APK_RELEASE_KEY_ALIAS: ${{ secrets.APK_RELEASE_KEY_ALIAS }}
+          APK_RELEASE_KEY_PASSWORD: ${{ secrets.APK_RELEASE_KEY_PASSWORD }}
+          APK_RELEASE_CERT_SHA256: ${{ vars.APK_RELEASE_CERT_SHA256 }}
+        run: bash scripts/sign-release-apks.sh "release/v$INPUT_VERSION/apk" "$INPUT_VERSION" "$ANDROID_HOME/build-tools/36.0.0/apksigner"
+      - name: 记录最终签名 APK 摘要和已配置信任锚
+        shell: bash
+        env:
+          APK_RELEASE_CERT_SHA256: ${{ vars.APK_RELEASE_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          cd "release/v$INPUT_VERSION"
+          printf '%s\n' "$APK_RELEASE_CERT_SHA256" > provenance/apk-signing-certificate.sha256
+          find apk snapshot plugins provenance -type f | sort | while IFS= read -r f; do
+            echo "$(sha256sum "$f" | awk '{print $1}')  $f  $(stat -c%s "$f")"
+          done > MANIFEST.txt
       - uses: actions/upload-artifact@v4
         with:
           name: release-v${{ inputs.version }}
-          path: release/v*/
+          path: release/v${{ inputs.version }}/
+          if-no-files-found: error
           retention-days: 30
-      - name: 建 draft Release 并上传资产
+
+  publish:
+    needs: [sign]
+    if: ${{ !cancelled() && !failure() && needs.sign.result == 'success' }}
+    runs-on: ubuntu-latest
+    # 实测：publish job 历史约 49 秒，取 20 分钟。上传大资产受网络影响，不宜贴着实测值定。
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-v${{ inputs.version }}
+          path: release/v${{ inputs.version }}
+      - name: 确认待发布包结构
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          VER="$INPUT_VERSION"
+          DIR="release/v${VER}"
+          test -s "$DIR/notes.md"
+          test -s "$DIR/MANIFEST.txt"
+          apk_count=$(find "$DIR/apk" -maxdepth 1 -type f -name '*.apk' | wc -l)
+          [ "$apk_count" -eq 2 ] || { echo "::error::Release artifact 必须恰好包含双 ABI APK"; exit 1; }
+          jq -e --arg sha "$GITHUB_SHA" --arg tag "v$VER" \
+            '.commit == $sha and .tag == $tag' "$DIR/provenance/apk-source.json"
+          # MANIFEST is made after signature verification in the signing job. Matching every downloaded APK
+          # to its manifest digest proves publish is handling the exact verified bytes, without rebuilding or re-signing.
+          while IFS= read -r apk; do
+            rel="${apk#${DIR}/}"
+            expected=$(awk -v file="$rel" '$2 == file { print $1; count++ } END { if (count != 1) exit 1 }' "$DIR/MANIFEST.txt") || { echo "::error::MANIFEST 缺少唯一条目: $rel"; exit 1; }
+            actual=$(sha256sum "$apk" | awk '{print $1}')
+            [ "$actual" = "$expected" ] || { echo "::error::下载后的 APK 与已验证 artifact MANIFEST 不同: $rel"; exit 1; }
+            echo "发布字节核对通过: $rel sha256=$actual"
+          done < <(find "$DIR/apk" -maxdepth 1 -type f -name '*.apk' | sort)
+      - name: 建 draft Release 并上传已验证资产
+        # 两个 env 必须合并在**同一个** `env:` 下：YAML 重复键会让整份 workflow 解析失败
+        # （GitHub 报 "This run likely failed because of a workflow file issue"），
+        # 而不是某个 job 报错。issue #1614 的 env 传参与既有的 GH_TOKEN 就在这里撞过。
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_VERSION: ${{ inputs.version }}
         shell: bash
         run: |
-          set -e
-          TAG="v${{ inputs.version }}"
-          # 幂等：已存在则复用，避免重跑 422
-          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            echo "release $TAG 已存在，复用"
+          set -euo pipefail
+          VER="$INPUT_VERSION"
+          TAG="v${VER}"
+          bash scripts/check-release-tag.sh "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$TAG" "$GITHUB_SHA"
+          # 幂等：**仅对 draft** 复用，避免重跑 422（issue #1579）。
+          #
+          # 旧实现用 `gh release view "$TAG"` 判存在性，而它对**已转正**的 Release 同样返回 0，
+          # 随后逐个 `gh release upload --clobber` ⇒ 第二次派发同一 version（哪怕只是补跑 notes）
+          # 会**原地覆盖**线上字节，而 Release 正文与 tag 指向的 commit 都不变——事后无法从 Release
+          # 分辨哪个文件来自哪次构建。concurrency 只挡并发，挡不住串行重跑。
+          # 现在：已存在且**不是 draft** ⇒ 立即失败并要求人工删/改版本号；--clobber 只对 draft 保留
+          # （draft 是同一轮未发布产物，重跑覆盖它是预期行为）。
+          if existing=$(gh release view "$TAG" --repo "${{ github.repository }}" \
+            --json isDraft,targetCommitish --jq '[.isDraft,.targetCommitish] | @tsv' 2>/dev/null); then
+            IFS=$'\t' read -r IS_DRAFT TARGET_COMMITISH <<< "$existing"
+            if [ "$IS_DRAFT" != "true" ]; then
+              echo "::error::release $TAG 已存在且**已转正**（isDraft=$IS_DRAFT）——拒绝覆盖线上资产。先人工删除该 Release 或换一个 version 再派发。"
+              exit 1
+            fi
+            if [ "$TARGET_COMMITISH" != "$GITHUB_SHA" ]; then
+              echo "::error::草稿 $TAG 对应的是另一个构建提交，无法用本次 APK 覆盖"
+              exit 1
+            fi
+            echo "release $TAG 已存在且为 draft，复用（同一轮未发布产物，重跑覆盖是预期行为）"
           else
-            gh release create "$TAG" --repo "${{ github.repository }}" --draft \
-              --title "dsh-mobile $TAG" --notes-file "release/v${ver}/notes.md"
+            gh release create "$TAG" --repo "${{ github.repository }}" --draft --verify-tag --target "$GITHUB_SHA" \
+              --title "dsh-mobile $TAG" --notes-file "release/v${VER}/notes.md"
           fi
-          for f in release/v${ver}/apk/*.apk release/v${ver}/snapshot/*.tar.xz release/v${ver}/plugins/*.tgz release/v${ver}/MANIFEST.txt release/v${ver}/notes.md; do
+          for f in release/v${VER}/apk/*.apk release/v${VER}/snapshot/*.tar.xz release/v${VER}/plugins/*.tgz release/v${VER}/provenance/*.json release/v${VER}/provenance/*.sha256 release/v${VER}/provenance/bionilux-loader-sha256.txt release/v${VER}/MANIFEST.txt release/v${VER}/notes.md; do
             [ -f "$f" ] || continue
             gh release upload "$TAG" "$f" --repo "${{ github.repository }}" --clobber
           done
           gh release view "$TAG" --repo "${{ github.repository }}" --json assets --jq '.assets[].name'
+
+  # Creating a draft with GITHUB_TOKEN does not emit a new workflow-triggering release event.
+  # Explicitly refresh Pages here; only the latest public stable release is eligible.
+  # Publishing the draft later also triggers pages.yml via release: published.
+  #
+  # **必须以 main ref 派发，不得用可复用工作流调用。**
+  #
+  # 缺陷形态（0.14.10 实锤，run 40777025435）：原来写 `uses: ./.github/workflows/pages.yml`。
+  # 可复用工作流的 deployment ref 继承**调用方**的 ref —— 本次是发版分支 release/0.14.10；
+  # 而仓库 github-pages 环境的 deployment-branch-policies 只放行 branch:main 与 tag:v*，
+  # 于是 deploy job 被策略直接拒绝（sync-pages / deploy: failure），站点没有更新。
+  # 改为 `gh workflow run --ref main`：新起一次 ref=main 的独立运行，
+  # deployment ref 恒为 main，策略必然放行。
+  #
+  # 附带两点改进：
+  #   1. 不再与本次 release 运行同生共死 —— 发布产物此时已全部上传完毕，
+  #      刷新站点失败不该把整条发版判红，故失败只告警不中断；
+  #   2. 真正的站点更新仍由 pages.yml 的 `release: published` 兜底
+  #      （ref=refs/tags/v*，走 tag:v* 策略，0.14.10 实测成功）。
+  #
+  # 注意（0.14.10 实测澄清，勿误判为缺陷）：本 job 跑在「draft 刚建好、尚未转正式版」时，
+  # `/releases/latest` 按 GitHub 语义**不返回 draft**，仍指向上一个正式版，
+  # 因此这一跑构建出的就是上一个版本（本次日志实测：`[build] 版本 v0.14.9`）。
+  # 这不是缓存、不是竞态、也不是 build.mjs 的逻辑错误——build.mjs 对 draft 是 fail-closed 的
+  # （normalize() 里 `json.draft || json.prerelease || !json.published_at` 直接抛错），
+  # 能构建出旧版本恰恰证明它拿到的是上一个**正式版**。
+  # 站点真正翻到新版本由 draft 转正式版时触发的 `release: published` 完成。
+  sync-pages:
+    needs: [publish]
+    runs-on: ubuntu-latest
+    # 只是一次工作流派发，秒级；取 5 分钟。
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: 以 main ref 派发站点刷新（deployment 分支策略只放行 main 与 tag）
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh workflow run pages.yml --ref main; then
+            echo "已派发 pages.yml（ref=main），deployment ref 恒为 main"
+          else
+            echo "::warning::派发 pages.yml 失败；站点将在 draft 转正式版时由 release:published 自动更新"
+          fi

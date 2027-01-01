@@ -1,71 +1,105 @@
 # DEPENDENCIES.md — 引用库权威登记
 
-> 职责：APK 构建期依赖（gradle 7 项）、平台内置库、探活反射项与内嵌引擎边界的登记与升级策略。版本号 2026-09-14 抄自 `app/build.gradle.kts`（依赖声明 :111-120）与根 `build.gradle.kts`；工具链实测：AGP 8.8.2 / Kotlin 2.0.21 / Gradle 8.11.1 / Java 17（compileOptions/target 17）。
+> 依赖以 [APK Gradle 声明](../../app/build.gradle.kts) 和 [引擎 overlay](../../scripts/snapshot-config/engine-overlay.json) 为准。生成区由 `node scripts/check-maintenance-docs.mjs --write` 更新，`node scripts/check-maintenance-docs.mjs` 检查；源码声明不证明产物版本、ABI、hash 或测试通过。
 
-## 1. 工具链（根 build.gradle.kts + gradle-wrapper.properties）
+## 1. 工具链与构建声明
 
-| 项 | 值 | 备注 |
-|---|---|---|
-| Android Gradle Plugin | 8.8.2 | 根 build.gradle.kts |
-| Kotlin Android 插件 | 2.0.21 | 根 build.gradle.kts（jvmTarget 17） |
-| Gradle | 8.11.1 | gradle-wrapper.properties distributionUrl（发布链必须用本仓 wrapper，勿用系统 gradle） |
-| compileSdk / targetSdk / minSdk | 36 / 34 / 26 | 理由见 docs/AGENTS/ANDROID-API-USAGE.md §5 |
-| versionCode / versionName | 38 / 0.14.0-preview | app/build.gradle.kts:25-30（快照构建可加 -PversionNameSuffix） |
-| 签名 | repoDebug（keystore/debug.keystore，CI 与本地字节兼容）；来源审计链同样走这一把并在产出侧断言指纹 | build.gradle.kts 签名块注释：跨机同签名是覆盖安装前提；坑 202 |
-| lint | checkReleaseBuilds=false / abortOnError=false | 离线环境无 lint 缓存，不在发布关键路径 |
+| 项 | 源码值 / 约束 |
+|---|---|
+| 工具链 | 声明见下方生成区；发布与开发使用项目 wrapper，不用系统 Gradle 替代。 |
+| Android API / 应用版本 / 依赖声明 | 见下方 Gradle 生成区；任何新增 API 保持 minSdk 守卫。 |
+| Termux基线 | 见下方生成区的 BuildConfig.TERMUX_VERSION 源声明。 |
+| 签名 | repoDebug固定keystore，来源链与正常链使用同一证书；终包签名指纹由真实构建后补，不虚构。 |
+| lint | checkReleaseBuilds=false / abortOnError=false，不等于功能或安全门禁通过。 |
 
-## 2. gradle 依赖（app/build.gradle.kts:111-120，共 7 项，全部 implementation）
+## 2. Gradle依赖
 
-| 依赖 | 版本 | 用途（代码锚点） | 换掉的成本 |
-|---|---|---|---|
-| dev.rikka.shizuku:api | 13.1.5 | Shizuku 特权 transport：`ShizukuTransport` 直连 API（权限状态/UserService bind/绑定回调） | 回退反射会失去 UserService 强类型通道；Shizuku 是 0.14 U-4 拍板的正式特权 transport |
-| dev.rikka.shizuku:provider | 13.1.5 | manifest `rikka.shizuku.ShizukuProvider`（binder bootstrap，`INTERACT_ACROSS_USERS_FULL` 保护，门禁白名单放行） | 自写 provider 需对齐 Shizuku binder 协议；随 api 同步升级 |
-| androidx.activity:activity-ktx | 1.10.1 | ComponentActivity 基类（MainActivity/ConsoleActivity）；ActivityResultContracts 目录/权限等契约（ConfigTransfer、MainActivity） | 自写 ActivityResult 分发与回调生命周期；选择器「字段初始化即注册」时序约束要重推 |
-| androidx.core:core-ktx | 1.15.0 | FileProvider（PathOpen 外部打开）；ViewCompat/WindowInsetsCompat/WindowCompat（insets 三件套、ShellState 沉浸式） | FileProvider 可自实现 ContentProvider 但需自管 URI 授权与安全边界；insets 兼容层要回退平台 API 并全档自测 |
-| androidx.dynamicanimation:dynamicanimation | 1.1.0 | **壳侧已无使用方**（0.14.1 块I 删除 OverlayService 的 springSnapToEdge/cancelSpring/springAnim 与贴边吸附，详见坑 147 邻域与 docs/0.14.1-preview-HALO-FREE-MOVE-AND-RING.md §4.1）——依赖声明**按详档判定保留**，供将来动效复用 | 手写 spring 微分方程或降级 ValueAnimator；保留声明的原因：删依赖会牵动 gradle/lock 面与用途表，收益为零 |
-| org.apache.commons:commons-compress | 1.28.0 | 快照 xz tar 流式解压（TarArchiveInputStream/XZCompressorInputStream，SnapshotExtractor）——快照逐文件解压 + owner-only 权限 + exec xattr 全走它 | 自实现 xz+tar 成本极高；换库需重验数万文件流式解压与 symlink 保留 |
-| org.tukaani:xz | 1.10 | xz 解码算法后端（commons-compress 依赖它做 XZ） | 与 commons-compress 绑定，单独换无意义 |
+<!-- generated:gradle-declarations:start -->
+当前源码声明：versionName `0.15.0-preview-3` / versionCode `95`；suffix 来自 Gradle 属性。此处不证明 APK 产物或验收状态。
 
-### 2.1 使用面实测（grep import 计数，2026-09-14）
+| 配置 | 声明 |
+|---|---|
+| AGP | 8.8.2 |
+| Kotlin | 2.0.21 |
+| Gradle wrapper | 8.11.1 |
+| Java target | 17 |
+| Termux | 0.118.3 |
+| compileSdk | 36 |
+| targetSdk | 34 |
+| minSdk | 28 |
 
-| 依赖 | 使用文件数 | 明细 |
-|---|---|---|
-| activity-ktx | 4 | MainActivity、ConsoleActivity、GuideChrome（ComponentActivity 引用）、ConfigTransfer（契约） |
-| core-ktx | 7 | MainActivity、ConsoleActivity、WebUiChrome、EngineService、NotifyCenter（NotificationCompat）、FileIncoming、ShellState |
-| dynamicanimation | 0 | 0.14.1 块I 起壳侧零使用方（原 OverlayService 的贴边吸附已删；声明保留，用途变化已登记） |
-| commons-compress | 2 | SnapshotExtractor（解压主路径）、EngineManager（快照刷新复用同一套 tar/xz 流） |
-| xz | 0（间接） | 经 commons-compress 的 XZCompressorInputStream 间接使用 |
-| shizuku api/provider | 2 | ShizukuTransport（api 直连）、ShizukuUserService（AIDL/Stub 基类） |
+| Gradle 范围 | 依赖声明 |
+|---|---|
+| implementation | `dev.rikka.shizuku:api:13.1.5` |
+| implementation | `dev.rikka.shizuku:provider:13.1.5` |
+| implementation | `androidx.activity:activity-ktx:1.10.1` |
+| implementation | `androidx.webkit:webkit:1.12.1` |
+| implementation | `androidx.core:core-ktx:1.15.0` |
+| implementation | `androidx.dynamicanimation:dynamicanimation:1.1.0` |
+| implementation | `org.apache.commons:commons-compress:1.28.0` |
+| implementation | `org.tukaani:xz:1.10` |
+| testImplementation | `junit:junit:4.13.2` |
+| androidTestImplementation | `androidx.test.ext:junit:1.2.1` |
+| androidTestImplementation | `androidx.test:runner:1.6.2` |
+| testImplementation | `org.json:json:20240303` |
+| exclude | `**/node_modules/**` |
+| file | `src/main/assets/snapshot.tar.xz` |
+<!-- generated:gradle-declarations:end -->
 
-### 2.2 相关构建配置（build.gradle.kts 实测）
+| 依赖 | 当前用途 / 升级联动 |
+|---|---|
+| dev.rikka.shizuku:api/provider | 强类型UserService/API与bootstrap；ShizukuTransport/ShizukuUserService/VdisplayController。源码POM登记口径为MIT，不沿用旧文的Apache-2.0误记；aar notices仍须按实际分发核实。 |
+| androidx.activity:activity-ktx | ComponentActivity、ActivityResult；同文件legacy ConfigTransfer未挂载，但DirectoryPickerController的SAF注册仍被MainActivity使用。 |
+| androidx.webkit:webkit | BrowserHost document-start/UA-CH；0.14.3 BrowserHostProfile需要MULTI_PROFILE、set/getProfile、profile cookie/webStorage/geolocation/serviceWorker API。必须运行时feature gate并在load/settings前验证nonDefault，不能fallback Default。 |
+| androidx.core:core-ktx | FileProvider、NotificationCompat、insets与WindowCompat等。 |
+| androidx.dynamicanimation:dynamicanimation | 声明保留；贴边spring已退役，不能当现行悬浮球行为。 |
+| org.apache.commons:commons-compress | 快照tar/xz流式解压、symlink/权限/xattr路径；noCompress xz保留原字节流。 |
+| org.tukaani:xz | commons-compress的XZ算法后端。 |
+| junit:junit | JVM策略/core/源码接线及process/capture settlement fixtures。 |
+| org.json:json | JVM真实JSONObject/JSONArray，Android平台运行用系统实现。 |
+| androidx.test.ext:junit / runner | VirtualDisplay instrumentation探针，不进产品工具面。 |
 
-- `buildConfigField TERMUX_VERSION = "0.118.3"`（:31）：快照内 Termux 基线版本号，用于运行时一致性展示/诊断。
-- `androidResources.noCompress += "xz"`（:46，注释：snapshot.tar.xz 已 xz 压缩，AAPT 二次压缩破坏流式读取）——commons-compress 依赖拿到原始字节流的前提。
-- mergeDebugAssets/mergeReleaseAssets doFirst 校验：assets/snapshot.tar.xz 缺失即抛 GradleException 并给出下载指引（快照大文件不入库）。
+新core/lease/issue政策类未添加Gradle生产依赖；同文件ShizukuCaptureIo与EpochResourceOwner也复用java/Android基础能力。Profile.dispose只停自己的worker并flush自己的cookie；limited clear不承诺清空IndexedDB/CacheStorage/worker registration，不能调用全局singleton实现隔离。
 
-## 3. 平台内置（无 gradle 依赖，勿加重复坐标）
+## 3. 平台内置与探活
 
-- **org.json**（JSONObject/JSONArray/NULL 语义）：Android 平台内置，多文件使用——AndroidBridge、AdbState、EngineProbe、FileIncoming、OverlayLiveFeed、OverlayPanel、UpdateManager、OverlayService、WatchdogV2、BrowserHost、Notify*、Vdisplay* 等。注意桥返回 JSON 以真机内置实现为准（NULL 处理曾有 `optString` 对 NULL 返 "null" 字面量的坑，悬浮球会话标题已判空）。
-- **手写 WebSocket**（MuxClient.kt）：java.net.Socket + Base64 + MessageDigest(SHA-1) + SecureRandom 完成 RFC6455 握手/帧解析/掩码——不引 OkHttp 等网络库（换掉的成本 = 新增 3-4MB 依赖面 + 回环信任围栏行为重验，且 downlink-only 语义要重验）。
-- **其他 java.* 面**：HttpURLConnection（DownloadSaver/EngineProbe/OverlayService.postRpc/OverlayPanel.postRespond/UpdateManager/ControlPoller）、ProcessBuilder（EngineManager/ConsoleSession/AdbState/ShizukuUserService spawn）、java.nio.file.Files（EngineManager）——均标准库，零依赖。
+org.json、ProcessBuilder、HttpURLConnection、java.nio.file、java.util.concurrent是平台/标准库；Root维护使用android.system.Os的held-FD/no-follow操作，不引重复JNI依赖。ProcIo独立cleanup workers不阻塞waiter，返回不可变partial；耐久lease用Context私有SharedPreferences commit与boot-id/BOOT_COUNT，未知epoch拒绝。手写MuxClient WebSocket握手/帧协议依赖Socket、SHA-1、Base64，不因浏览器迁移另引网络库。
 
-## 4. Shizuku 依赖面（0.14.0 由反射转正式依赖，历史决策见 git）
+ShizukuSupport/ShizukuProbe仍反射探活，授权只能由用户在Shizuku中授予；原生应用su授权与AI root consent是独立门。多用户采用完整UID。UserService协议v4与应用版本绑定，升级/存活服务需要确认configuration，旧服务不能冒充已配置。
 
-- **直连（新）**：`ShizukuTransport`/`ShizukuUserService`/`VdisplayController` 使用 `dev.rikka.shizuku:api/provider 13.1.5` 的类型（`Shizuku.UserServiceArgs`、`Stub.asInterface` 等），承载虚拟屏特权 transport。
-- **反射（保留）**：`ShizukuSupport`（引导页状态行）与 `ShizukuProbe`（五态探针，fail-closed）仍走 `Class.forName` 反射——探针在 aar 未接入/类被 shrink 时也能安全降级。
-- **授权纪律**：Shizuku 授权只能由用户在 Shizuku App 内授予；壳侧只做标准请求与状态读，不把授权请求当作授予（`ShizukuTransport` 文件头注释）。
-- **合规现状（缺口）**：Shizuku 为 Apache-2.0 的 gradle aar 依赖；`check-third-party.mjs` 只覆盖快照 dpkg 矩阵，**不覆盖 gradle aar**，`assets/licenses/THIRD_PARTY_NOTICES.md` 也未含 Shizuku 条目——补登记事项见 `known-gaps.md`（0.14.0 收尾）。
+## 4. 引擎、npm与许可的第二依赖面
 
-## 5. 内嵌引擎与快照依赖（不进 gradle 的第二依赖面）
+当前引擎为官方 `dsh-v0.4.0-rc.2`，提交 `29eacede0b60be1d4943f53ab40854d55a207ffd`。默认快照使用 Node 24.24.0、Cordis 4.3.0、Schemastery 3.21.0、Pi AI 与 Telemetry 1.11.0。插件按提交的依赖锁编译。运行时按 [合同](../../scripts/contract.json) 和 [装配清单](../../scripts/snapshot-config/engine-overlay.json) 核对，两个 ABI 分别选择 Koffi 3.2.1 的同架构绑定。Android 8.0 和 8.1 缺少该绑定要求的 `getentropy@LIBC_P`。
 
-- 引擎：`@deepseek-ai/dsh` 0.1.5-rc.1，快照内 `usr/lib/node_modules/@deepseek-ai/dsh`（EngineManager dshBin），web 模式监听 127.0.0.1:3080（--no-open）；APK 版本与引擎版本解耦，桥协议版本化（androidBridge.version）。
-- 快照内 npm 依赖树（@deepseek-ai/* 包、react/shiki 等 cordis 装配）与 Termux 包（node/git/android-tools 等）由协调仓 `scripts/build-snapshot-013.mjs` 构建注入，**不在本仓库管理**。
-- 许可合规边界：全部第三方清单与许可证全文随包分发在 `assets/licenses/`（THIRD_PARTY_NOTICES.md + GPL-2.0/GPL-3.0/LGPL-2.1/LGPL-3.0 四全文）；清单由协调仓 `scripts/check-third-party.mjs` 从快照 dpkg 清单生成（GPL 义务硬门禁）。本文件只登记构建期依赖；快照内依赖以该文件为权威。
+npm 归档没有自动应用上游 pnpm 补丁。构建使用 `scripts/patches/upstream/pi-ai-1.11.0.patch`，SHA-256 为 `ea28b0076c337ea67a1d01770a0b0721856143f595eb6ce3db9ea5699bb899da`。Android PTC 仍需同步 host、child 和副本。详见[运行时补丁台账](RUNTIME-PATCHES.md)。
 
-## 6. 升级策略建议
+官方浏览器UI仅私有MIT复用BrowserBody/Title/controller契约，保留SOURCE清单/LICENSE，不导入官方feature插件运行时公开API或Electron/Iframe实现；Sidebar指南与tab框架通过注册消费。组件源码/manifest的目标依赖不等于lib已重建或镜像已完成。GPL/第三方notice按快照dpkg与aar/npm各自范围核实，dpkg门禁不覆盖aar；合规状态必须核对当前候选的最终 license artifact。
 
-1. **低频原则**：依赖面服务于「稳定壳 + 云端自包含构建」，无功能需求不主动升级；AGP/Kotlin 升级必须连带验证 `.github/workflows/build-apk.yml` 与本地 `gradlew assembleDebug` 双链一致。
-2. **必测真机回归项**（任何依赖变更后）：快照全量解压（指纹翻转 + `.snapshot-fingerprint` 更新，勿中途杀进程）；引擎冷启动探活与市场安装（linker64 回退 + termux-exec preload 链）；悬浮球三窗口显示/无吸附拖动手感（dynamicanimation 已无使用方，见用途表）；SAF 目录选择与 All Files Access 分代（activity-ktx 契约敏感，26-29/30+/33+ 三档）；FileProvider 外部打开白名单（core-ktx）；Shizuku transport（api/provider 版本与 Shizuku App 侧协议兼容——升级前先在模拟器装对应 Shizuku 版本实测 bind）。
-3. **commons-compress/xz 锁定**：与快照 tar 产物格式强耦合，仅在快照构建链同步验证后升级；解压失败 = 用户首启白屏级事故。
-4. **新增依赖**：先过 GPL/许可合规（登记 scripts/third-party-licenses.json + THIRD_PARTY_NOTICES.md），再评估体积与 ABI 面——当前零 JNI/.so 依赖，保持该状态。
+### Android 响应式插件与宿主
 
+- 上游 `ui-responsive` 在当前引擎中提供 `uiResponsive` 服务。Android 层用 `android-ui-responsive` 挂载。快照刷新时，`FactoryProfilePatch.merge` 仅迁移包名匹配 `@dsh-android/dsh-client-ui-responsive` 的旧行。保留上游、其他插件和用户配置；若新旧挂载并存，旧行还带独立设置，拒绝覆盖，先核对两份设置。旧行消失还需通过 `SnapshotTransaction` 的写前校验。
+- 扩展支持范围前，分别用目标宿主的真实类型与 Web 服务验证导出、槽位、共享模块和服务注入。右栏会话由 `uiWorkspace.openWorkspace` 同步接管草稿，取消或失败不能挪走草稿；浏览器只能从带 `url` 的标签参数中读取地址。核对新装和迁移后 Android 挂载各一次、聊天输入、反馈及手机/平板的模型菜单位置。
+- 开发锁、随包 peer、运行时契约须严格一致。`scripts/contract-pin-gaps.json` 的例外清单为空。运行 `node scripts/check-contract.mjs --require` 和 `node scripts/check-contract.mjs --self-test` 核对基线与反例。
+
+## 5. 升级回归与证据
+
+版本变更需同步来源pin、lock根声明、同源补丁/资产、夹具和许可来源。运行时资产从目标版本原始产物完整重建，不叠旧资产；逐字节一致与全部补丁marker/精确verifier都要成立。三条资产的基准字节数和摘要见[运行时补丁台账](RUNTIME-PATCHES.md) 第 2 节。webKit升级重点验证profile首次赋值、worker/cookie/storage隔离、不支持provider失败、UA-CH与Activity重建holder；Shizuku重点验证旧AIDL服务、工作资料UID、chunk撤consent与耐久UNKNOWN。快照/SAF/Files/通知/控制台/引擎流式任务按 [外部测试需求](<docs/0.14.3-TEST-REQUIREMENTS.md>) 执行。
+
+当前候选的自检、构建与三层验收状态见对应版本的阶段交接记录；本文件只登记依赖与升级联动，不独立宣称发布批准。0.14.3 外部测试需求属于历史版本证据，不能代替当前候选验收。
+
+### Linux asset XZ decoder
+
+The Android installer statically links liblzma 5.8.4 through the locked liblzma and liblzma-sys 0.4.9 crates. The runtime library is built for arm64-v8a and x86_64 with the same pinned NDK, Rust toolchain and 16 KiB ELF checks as the Android control library. The decoder runs in one thread and uses a 64 MiB native memory limit. Its license texts ship in the APK under licenses/Linux-asset-codec.txt.
+
+## 市场、订阅和控制面复核
+
+市场 0.1.7 与订阅 0.9.12 的实现与许可沿用原来源。只有经过核对的 peer 元数据可以随当前契约调整。运行 `node scripts/check-vendor-provenance.mjs` 检查文件来源与变更范围。`prepareVendorPeers` 对已提交的声明做校验，不会放宽版本。
+
+`DSH_VENDOR_BASE` 指向隔离的真实宿主目录，其 `node_modules` 应包含当前版本的 `@deepseek-ai/dsh`、全部依赖和对应框架。可复用通过清单和摘要校验的宿主装配树。使用符合引擎要求的 Node 运行以下命令。
+
+```bash
+test -n "$DSH_VENDOR_BASE"
+node --test scripts/source-build/prepare-vendor-peers.test.mjs
+```
+
+缺少该目录会跳过真实注册用例。验证覆盖兼容性、挂载、命令、工具、路由、提供方和卸载。联网安装、OAuth、真实账号和 Android 界面需另列结果。

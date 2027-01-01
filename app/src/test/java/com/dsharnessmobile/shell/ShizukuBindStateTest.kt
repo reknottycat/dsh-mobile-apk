@@ -131,6 +131,73 @@ class ShizukuBindStateTest {
     assertTrue("断连后必须能重建连接", s.beginAttempt(5L))
   }
 
+  @Test
+  fun lateConnectionAfterResetCannotResurrectTheRemovedService() {
+    val s = ShizukuBindState(watchdog)
+    s.beginAttempt(0L)
+    val old = s.currentGeneration
+    s.onReset()
+    assertFalse(s.onConnected(true, old))
+    assertEquals(ShizukuBindCodes.RESET, s.lastError)
+    assertFalse(s.binding)
+  }
+
+  @Test
+  fun lateConnectionAfterTimeoutCannotCompleteANewerAttempt() {
+    val s = ShizukuBindState(watchdog)
+    s.beginAttempt(0L)
+    val old = s.currentGeneration
+    s.reapIfStale(watchdog + 1)
+    s.beginAttempt(watchdog + 2)
+    val current = s.currentGeneration
+    assertFalse(s.onConnected(true, old))
+    assertTrue(s.binding)
+    assertEquals(ShizukuBindCodes.CONNECTING, s.lastError)
+    assertTrue(s.onConnected(true, current))
+    assertEquals("", s.lastError)
+  }
+
+  @Test
+  fun oldDisconnectCannotClearAHealthyReplacement() {
+    val s = ShizukuBindState(watchdog)
+    s.beginAttempt(0L)
+    val old = s.currentGeneration
+    s.onConnected(true, old)
+    s.onReset()
+    s.beginAttempt(1L)
+    val current = s.currentGeneration
+    s.onConnected(true, current)
+    assertFalse(s.onDisconnected(old))
+    assertEquals("", s.lastError)
+    assertTrue(s.onDisconnected(current))
+    assertEquals(ShizukuBindCodes.DISCONNECTED, s.lastError)
+  }
+
+  @Test
+  fun lateFailureCannotCancelTheReplacementWaiter() {
+    val s = ShizukuBindState(watchdog)
+    s.beginAttempt(0L)
+    val old = s.currentGeneration
+    s.onReset()
+    s.beginAttempt(1L)
+    assertFalse(s.onBindThrew("old-failure", old))
+    assertTrue(s.binding)
+    assertEquals(2, s.attempts)
+    assertEquals(ShizukuBindCodes.CONNECTING, s.lastError)
+  }
+
+  @Test
+  fun disconnectedAttemptCannotBeResurrectedByADuplicateConnection() {
+    val s = ShizukuBindState(watchdog)
+    s.beginAttempt(0L)
+    val old = s.currentGeneration
+    s.onConnected(true, old)
+    assertFalse(s.onConnected(true, old))
+    s.onDisconnected(old)
+    assertFalse(s.onConnected(true, old))
+    assertEquals(ShizukuBindCodes.DISCONNECTED, s.lastError)
+  }
+
   // ── 文案三态：不许用一句「正在建立」盖住三种状态 ────────────────────
 
   /** 不变量：「正在建立」这四个字**当且仅当** binding 为真时才允许出现。 */
@@ -142,6 +209,7 @@ class ShizukuBindStateTest {
       ShizukuBindCodes.BIND_TIMEOUT,
       ShizukuBindCodes.INVALID_BINDER,
       ShizukuBindCodes.DISCONNECTED,
+      ShizukuBindCodes.START_FAILED,
       "shizuku-user-service-bind-failed:IllegalStateException",
       "shizuku-something-new",
     )
@@ -172,6 +240,29 @@ class ShizukuBindStateTest {
     val text = shizukuBindGuidance(ShizukuBindCodes.NOT_BOUND, binding = false, ageMs = -1L, watchdogMs = watchdog)
     assertTrue("必须点明尚未发起", text.contains("尚未发起"))
     assertFalse("尚未发起时不得让人干等", text.contains("正在建立"))
+  }
+
+  /** English guidance must never fall back to the Chinese sentence in an English UI. */
+  @Test
+  fun everyEnglishGuidanceStaysEnglish() {
+    val codes = listOf(
+      ShizukuBindCodes.BIND_TIMEOUT,
+      ShizukuBindCodes.NOT_BOUND,
+      ShizukuBindCodes.DISCONNECTED,
+      ShizukuBindCodes.INVALID_BINDER,
+      ShizukuBindCodes.RESET,
+      ShizukuBindCodes.START_FAILED,
+      "shizuku-user-service-bind-failed:IllegalStateException",
+      "shizuku-something-new",
+    )
+    for (code in codes) {
+      val text = shizukuBindGuidance(code, binding = false, ageMs = -1L, watchdogMs = watchdog, english = true)
+      assertTrue("英文引导不得为空（code=$code）", text.isNotBlank())
+      assertFalse("英文引导不得混入中文（code=$code）：$text", Regex("[\\u4e00-\\u9fff]").containsMatchIn(text))
+    }
+    val live = shizukuBindGuidance(ShizukuBindCodes.CONNECTING, binding = true, ageMs = 3_000L, watchdogMs = watchdog, english = true)
+    assertFalse("英文进行中文案不得混入中文：$live", Regex("[\\u4e00-\\u9fff]").containsMatchIn(live))
+    assertTrue("英文进行中文案必须给出已等待秒数", live.contains("3s"))
   }
 
   /** 进行中文案必须带已等待秒数（否则用户无法判断它到底在动还是冻住）。 */
@@ -337,11 +428,28 @@ class ShizukuBindStateTest {
     val body = src.substring(start, minOf(src.length, start + 4_000))
     assertTrue(
       "承重墙必须在场：unbindUserService(args(...), connection, remove = true)",
-      body.contains("Shizuku.unbindUserService(args(app), connection") && body.contains("/* remove = */ true"),
+      body.contains("discardOnMain(previous?.userArgs ?: args(app), previous?.connection, remove = true)"),
     )
+    val cleanup = src.substring(src.indexOf("  private fun discardOnMain("), src.indexOf("  private fun bindOnMain("))
+    assertTrue("注销与移除必须排到 SDK 回调所在的主线程", cleanup.contains("connectionMain.post"))
+    val detach = cleanup.indexOf("Shizuku.unbindUserService(userArgs, connection, /* remove = */ false)")
+    val remove = cleanup.indexOf("Shizuku.unbindUserService(userArgs, connection, /* remove = */ true)")
+    assertTrue("两步调用必须同时存在，且先注销 SDK 缓存再移除远端", detach >= 0 && remove >= 0 && detach < remove)
+    val watchdogBody = src.substring(src.indexOf("  private fun reapStaleBind("), src.indexOf("  private fun args("))
+    assertTrue("超时也必须移除远端僵尸，而非只清本地标志", watchdogBody.contains("discardOnMain(previous.userArgs, previous.connection, remove = true)"))
     assertFalse("resetConnection 不得同步等待新绑定（UI 路径）", body.contains("latch.await("))
     assertTrue("必须调用 bindState.onReset()（否则我们这一侧的闩不清，重置无效）", body.contains("bindState.onReset()"))
-    assertTrue("必须让 caps 缓存失效（否则最多 5 秒仍报旧值）", body.contains("ControlCarrier.invalidateShizukuCache()"))
+    // 旧实现靠 ControlCarrier.invalidateShizukuCache() 清 5 秒缓存；载体退役后，
+    // 能力失效的承重入口是 NativeShizukuFacts.onConnectionLost(新代)：它把绑定/功能就绪/
+    // 远端身份/各实测能力位一起降级并推进失效计数，使在飞结果无法写回。
+    assertTrue("必须让原生能力事实失效（旧 5 秒缓存已随载体退役）",
+      body.contains("NativeShizukuFacts.shared.onConnectionLost(bindState.currentGeneration)"))
+    val facts = File("src/main/java/com/dsharnessmobile/shell/nativecontrol/NativeShizukuFacts.kt").readText()
+    val lost = facts.substringAfter("fun onConnectionLost(generation: Long)").substringBefore("\n  }")
+    assertTrue("失效必须覆盖各类实测能力位",
+      listOf("functionalReady = null", "serverUid = null", "realTap = null", "realText = null", "realTree = null")
+        .all { lost.contains(it) })
+    assertTrue("失效必须推进票据计数（在飞结果不得写回）", lost.contains("invalidate()"))
     // 写后回读仍在（status(app)），但返回必须经动作面组装——直接 return status 会把「重置成功、
     // 通道待重建」渲染成「重置失败」（0.14.2 设备实测缺陷）。
     assertTrue("必须写后回读 status()（就绪事实取自真源，不得自造）", body.contains("status(app)"))
@@ -460,6 +568,209 @@ class ShizukuBindStateTest {
     assertFalse(
       "status() 的 ok 必须保持就绪判据，不得被动作面语义污染",
       statusBody.contains(".put(\"ok\", true).put(\"reset\", true)"),
+    )
+  }
+
+  // ══════════════════════════════════════════════════════════════════════════════
+  // issue #471：连续启动失败的暴露、指数退避与联发科 ROM NPE 识别
+  // ══════════════════════════════════════════════════════════════════════════════
+  //
+  // 现场：MTK ROM 在 LoadedApk.makeApplicationInner 抛 NPE，UserService 子进程 System.exit(1)，
+  // 客户端每 ~20s 重试一次、676+ 次全失败，界面永远只说「通道建立中」，真实原因从未露出。
+  // 本组锁住四件事：失败计数到阈值 / 自动重试指数退避 / 成功与重置清零 / 从日志认出现场并给动作。
+
+  @Test
+  fun retryDelayGrowsExponentiallyAndIsCapped() {
+    assertEquals("没有失败就不该有退避", 0L, retryDelayMs(0))
+    assertEquals(15_000L, retryDelayMs(1))
+    assertEquals(30_000L, retryDelayMs(2))
+    assertEquals(60_000L, retryDelayMs(3))
+    assertEquals(120_000L, retryDelayMs(4))
+    assertEquals(240_000L, retryDelayMs(5))
+    assertEquals("超过上限必须收敛到 5 分钟", 300_000L, retryDelayMs(6))
+    assertEquals("任意多次失败也不得超过上限", 300_000L, retryDelayMs(50))
+  }
+
+  @Test
+  fun threeConsecutiveStartFailuresArmTheStartFailedState() {
+    val s = ShizukuBindState(watchdog)
+    repeat(2) { i ->
+      val at = i * 1_000L
+      s.beginAttempt(at)
+      s.onBindThrew("shizuku-user-service-bind-failed:RuntimeException", s.currentGeneration, at + 1L)
+    }
+    assertEquals(2, s.failures)
+    assertFalse("两次失败还不算「连续启动失败」态", s.startFailed)
+
+    s.beginAttempt(10_000L)
+    s.onBindThrew("shizuku-user-service-bind-failed:RuntimeException", s.currentGeneration, 10_001L)
+    assertTrue("第三次连续失败必须进入 start-failed 态（UI 据此暴露真实原因）", s.startFailed)
+    assertEquals(ShizukuBindState.START_FAILURE_THRESHOLD, s.failures)
+  }
+
+  @Test
+  fun invalidBinderCallbacksAlsoCountAsStartFailures() {
+    val s = ShizukuBindState(watchdog)
+    repeat(3) { i ->
+      val at = i * 100L
+      s.beginAttempt(at)
+      s.onConnected(binderValid = false, callbackGeneration = s.currentGeneration, now = at + 1L)
+    }
+    assertEquals("无效 binder 与超时同属启动失败", 3, s.failures)
+    assertTrue(s.startFailed)
+  }
+
+  @Test
+  fun automaticRetryWaitsForTheBackoffWindow() {
+    val s = ShizukuBindState(watchdog)
+    s.beginAttempt(0L)
+    s.onBindThrew("boom", s.currentGeneration, 1_000L)
+    assertEquals("首次失败后等 15s", 15_000L, s.autoRetryAfterMs(1_000L))
+    assertFalse("窗口内不得自动重试（这正是 676 次重试风暴的闸）", s.canAutoRetry(15_999L))
+    assertTrue(s.canAutoRetry(16_000L))
+    assertEquals(0L, s.autoRetryAfterMs(20_000L))
+
+    s.beginAttempt(16_000L)
+    s.onBindThrew("boom", s.currentGeneration, 16_001L)
+    assertEquals("连续第二次失败退避翻倍", 30_000L, s.autoRetryAfterMs(16_001L))
+  }
+
+  @Test
+  fun reapingAZombieBindCountsAsAStartFailure() {
+    val s = ShizukuBindState(watchdog)
+    s.beginAttempt(0L)
+    s.reapIfStale(watchdog + 1)
+    assertEquals("看门狗回收的僵尸绑定同样是启动失败", 1, s.failures)
+    assertEquals(15_000L, s.autoRetryAfterMs(watchdog + 1))
+  }
+
+  @Test
+  fun aSuccessfulConnectionClearsTheFailureStreakAndBackoff() {
+    val s = ShizukuBindState(watchdog)
+    repeat(3) { i ->
+      s.beginAttempt(i * 100L)
+      s.onBindThrew("boom", s.currentGeneration, i * 100L + 1L)
+    }
+    assertTrue(s.startFailed)
+
+    s.beginAttempt(50_000L)
+    s.onConnected(binderValid = true, callbackGeneration = s.currentGeneration, now = 50_001L)
+    assertEquals("连上后失败链必须清零", 0, s.failures)
+    assertFalse(s.startFailed)
+    assertTrue("连上后不存在退避窗口", s.canAutoRetry(50_001L))
+  }
+
+  @Test
+  fun aUserResetClearsTheFailureStreakSoRetryIsImmediate() {
+    val s = ShizukuBindState(watchdog)
+    repeat(3) { i ->
+      s.beginAttempt(i * 100L)
+      s.onBindThrew("boom", s.currentGeneration, i * 100L + 1L)
+    }
+    assertFalse(s.canAutoRetry(1_000L))
+    s.onReset()
+    assertEquals("用户显式重置后失败链清零", 0, s.failures)
+    assertTrue("重置后必须可立刻重试，而不是继续等退避", s.canAutoRetry(1_000L))
+    assertTrue(s.beginAttempt(1_000L))
+  }
+
+  @Test
+  fun theMtkRomCrashIsRecognizedFromTheChildProcessStack() {
+    val mtk = """
+      E AndroidRuntime: FATAL EXCEPTION: main
+      E AndroidRuntime: Process: com.dsharnessmobile.shell:dsh-vdisplay, PID: 1234
+      E AndroidRuntime: java.lang.NullPointerException
+      E AndroidRuntime:     at android.app.LoadedApk.makeApplicationInner(LoadedApk.java:1500)
+      E AndroidRuntime:     at android.app.ActivityThread.handleBindApplication(ActivityThread.java:7000)
+    """.trimIndent()
+    assertEquals(
+      "makeApplicationInner + LoadedApk 的 NPE 必须被认成 ROM 注入崩溃",
+      ShizukuStartFailureKind.ROM_LOADED_APK_NPE,
+      classifyShizukuStartFailure(mtk),
+    )
+    assertEquals(
+      "LoadedApk + NullPointerException 的组合也足以定形",
+      ShizukuStartFailureKind.ROM_LOADED_APK_NPE,
+      classifyShizukuStartFailure("LoadedApk: NullPointerException while making application"),
+    )
+    assertEquals(ShizukuStartFailureKind.NONE, classifyShizukuStartFailure(""))
+    assertEquals("无关内容不得冒充已知形态", ShizukuStartFailureKind.UNKNOWN, classifyShizukuStartFailure("plain text"))
+  }
+
+  @Test
+  fun aGenericChildCrashIsNotBlamedOnTheRom() {
+    val crash = """
+      E AndroidRuntime: FATAL EXCEPTION: main
+      E AndroidRuntime: Process: com.dsharnessmobile.shell:dsh-vdisplay, PID: 4321
+      E AndroidRuntime: java.lang.IllegalStateException: boom
+      E AndroidRuntime: ShizukuServiceStarter: main exited with System.exit(1)
+    """.trimIndent()
+    assertEquals(
+      "普通子进程崩溃只报「启动后退出」，不得误导用户去降级 Shizuku",
+      ShizukuStartFailureKind.PROCESS_EXITED,
+      classifyShizukuStartFailure(crash),
+    )
+  }
+
+  @Test
+  fun theRomGuidanceOffersDowngradeAndAdbChannel() {
+    val text = shizukuStartFailureGuidance(
+      ShizukuStartFailureKind.ROM_LOADED_APK_NPE, failures = 3, retryAfterMs = 60_000L,
+    )
+    assertTrue("必须给出临时规避版本：$text", text.contains("13.5.4"))
+    assertTrue("必须给出替代通道：$text", text.contains("ADB"))
+    assertTrue("必须写出连续失败次数：$text", text.contains("3 次"))
+    assertTrue("必须写出下一次重试时间：$text", text.contains("60s"))
+    assertFalse("启动失败不是「正在建立」：$text", text.contains("正在建立"))
+  }
+
+  @Test
+  fun englishStartFailureGuidanceStaysEnglish() {
+    for (kind in ShizukuStartFailureKind.values()) {
+      val text = shizukuStartFailureGuidance(kind, failures = 3, retryAfterMs = 60_000L, english = true)
+      assertTrue("英文引导不得为空（kind=$kind）", text.isNotBlank())
+      assertFalse("英文引导不得混入中文（kind=$kind）：$text", Regex("[\\u4e00-\\u9fff]").containsMatchIn(text))
+    }
+  }
+
+  @Test
+  fun diagnosticsExcerptKeepsOnlyStartupFailureLines() {
+    val raw = """
+      I/ActivityManager( 100): unrelated line
+      E/AndroidRuntime( 200): FATAL EXCEPTION: main
+      E/AndroidRuntime( 200): Process: com.dsharnessmobile.shell:dsh-vdisplay, PID: 2
+      E/AndroidRuntime( 200): java.lang.NullPointerException
+      E/AndroidRuntime( 200):     at android.app.LoadedApk.makeApplicationInner(LoadedApk.java:1)
+      E/AndroidRuntime( 200):     at android.app.ActivityThread.handleBindApplication(ActivityThread.java:2)
+      I/Other( 300): noise
+    """.trimIndent()
+    val excerpt = shizukuDiagnosticsExcerpt(raw)
+    assertTrue(excerpt.contains("makeApplicationInner"))
+    assertTrue("不带 token 的堆栈续行必须保留（否则用户看不到调用链）：$excerpt", excerpt.contains("handleBindApplication"))
+    assertTrue(excerpt.contains("dsh-vdisplay"))
+    assertFalse("无关行不得进入诊断：$excerpt", excerpt.contains("unrelated"))
+    assertFalse("无关行不得进入诊断：$excerpt", excerpt.contains("noise"))
+    assertTrue("没有匹配行时必须如实说明", shizukuDiagnosticsExcerpt("no related lines").contains("没有匹配到"))
+  }
+
+  /**
+   * 接线断言（与 resetConnection 的源码级断言同手法）：[ShizukuTransport] 是 Android 面、
+   * 无 JVM 注入点，所以「退避闸真的接在自动重试上」「诊断字段真的进了 status()」只能从源码判。
+   */
+  @Test
+  fun transportWiresTheBackoffGateAndStartFailureDiagnostics() {
+    val src = File("src/main/java/com/dsharnessmobile/shell/ShizukuTransport.kt").readText()
+    assertTrue("status 必须暴露连续失败次数", src.contains("out.put(\"connectFailures\", bindState.failures)"))
+    assertTrue("status 必须暴露启动失败态", src.contains("out.put(\"startFailed\", bindState.startFailed)"))
+    assertTrue("status 必须暴露下一次自动重试时间", src.contains("out.put(\"retryAfterMs\", bindState.autoRetryAfterMs(now))"))
+    assertTrue("诊断日志必须随状态暴露", src.contains("out.put(\"diagnostics\", startFailureLogs)"))
+    assertTrue("诊断必须有界读取 logcat", src.contains("ProcIo.readBounded(process, 10, DIAG_LOGCAT_BYTES)"))
+    val kickStart = src.indexOf("fun kickBind(context: Context)")
+    assertTrue("kickBind 必须在场", kickStart >= 0)
+    val kick = src.substring(kickStart, minOf(src.length, kickStart + 3_000))
+    assertTrue(
+      "自动重试必须先过指数退避闸（否则 2s 轮询会继续每 20s 拉起注定失败的子进程）",
+      kick.contains("bindState.canAutoRetry(now)"),
     )
   }
 }

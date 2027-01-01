@@ -20,6 +20,18 @@ import org.junit.Test
  *     `dsh/packages/client/connection/src/index.ts:105/113` 默认 30）。
  */
 class EngineAuthPolicyTest {
+  @Test
+  fun rejectedCookieRefreshesOnceAndNeverOnForbiddenOrFailedRefresh() {
+    val login = EngineAuth.LoginRetry()
+    assertFalse(login.refreshIfRejected(403) { error("forbidden") })
+    assertFalse(login.refreshIfRejected(503) { error("unavailable") })
+    assertTrue(login.refreshIfRejected(401) { "new-cookie" })
+    assertFalse(login.refreshIfRejected(401) { error("repeated login") })
+    val failed = EngineAuth.LoginRetry()
+    assertFalse(failed.refreshIfRejected(401) { null })
+    assertFalse(failed.refreshIfRejected(401) { error("repeated login") })
+  }
+
 
   // ── (c) token 归属 ─────────────────────────────────────────────────────────
 
@@ -55,11 +67,71 @@ class EngineAuthPolicyTest {
     assertFalse("起点前 30s（超出容差）必须拒绝", EngineAuth.logBelongsToCurrentGeneration(generationStart - 30_000L, generationStart))
   }
 
-  /** 起点未知（0）时保持旧行为（不做归属校验），且文件不存在（mtime=0）时必须拒绝。 */
+  /** 文件系统不报告 btime（creationTime 恒 0）时必须降级为仅 mtime 判据，不得 fail-closed。 */
   @Test
-  fun `unknown generation start keeps legacy behaviour and missing file is rejected`() {
-    assertTrue("起点未知时不得误杀", EngineAuth.logBelongsToCurrentGeneration(123L, generationStartMs = 0L))
+  fun `missing birth time degrades to mtime-only instead of failing closed`() {
+    val generationStart = 1_000_000L
+    assertTrue(
+      "btime 缺席 + 本代 mtime 必须接受（MuMu ext4 实锤形态）",
+      EngineAuth.logTimesBelongToCurrentGeneration(
+        modifiedMs = generationStart + 3_000L, createdMs = 0L, generationStartMs = generationStart,
+      ),
+    )
+    assertFalse(
+      "btime 可用且早于本代（旧文件补写 mtime）必须拒绝——纵深防御保留",
+      EngineAuth.logTimesBelongToCurrentGeneration(
+        modifiedMs = generationStart + 3_000L, createdMs = generationStart - 60_000L,
+        generationStartMs = generationStart,
+      ),
+    )
+    assertFalse(
+      "mtime 早于本代无论 btime 如何都必须拒绝",
+      EngineAuth.logTimesBelongToCurrentGeneration(
+        modifiedMs = generationStart - 60_000L, createdMs = generationStart + 1_000L,
+        generationStartMs = generationStart,
+      ),
+    )
+    assertFalse(
+      "mtime=0（文件缺失/不可读）必须拒绝",
+      EngineAuth.logTimesBelongToCurrentGeneration(
+        modifiedMs = 0L, createdMs = 0L, generationStartMs = generationStart,
+      ),
+    )
+  }
+
+  /** Unknown generation is fail-closed; a zero timestamp cannot prove current ownership. */
+  @Test
+  fun `unknown generation start and missing file are rejected`() {
+    assertFalse("起点未知时不得提取 token", EngineAuth.logBelongsToCurrentGeneration(123L, generationStartMs = 0L))
     assertFalse("文件不存在（mtime=0）不得当成本代", EngineAuth.logBelongsToCurrentGeneration(0L, generationStartMs = 1_000L))
+  }
+
+  @Test
+  fun `production extractor reads only current log and rejects unknown generation`() {
+    val dir = java.nio.file.Files.createTempDirectory("engine-auth-token")
+    try {
+      val current = dir.resolve("engine.log").toFile()
+      val freshToken = "current_token_123456789012345678901234567890"
+      current.writeText("dsh web: http://127.0.0.1:3080/?token=$freshToken\n")
+      val generation = current.lastModified() - 1L
+      assertEquals("current engine.log token is extracted", freshToken, EngineAuth.tokenFromCurrentLog(current, generation))
+
+      // Refreshing mtime cannot resurrect stale content: creation time remains before this generation.
+      val createdMs = java.nio.file.Files.readAttributes(
+        current.toPath(), java.nio.file.attribute.BasicFileAttributes::class.java,
+      ).creationTime().toMillis()
+      val staleGeneration = createdMs + 60_000L
+      java.nio.file.Files.setLastModifiedTime(current.toPath(), java.nio.file.attribute.FileTime.fromMillis(staleGeneration + 1L))
+      assertNull("stale current-log content with refreshed mtime is rejected", EngineAuth.tokenFromCurrentLog(current, staleGeneration))
+
+      val rotated = dir.resolve("engine.log.1").toFile()
+      rotated.writeText("dsh web: http://127.0.0.1:3080/?token=rotated_token_123456789012345678901234567890\n")
+      java.nio.file.Files.setLastModifiedTime(rotated.toPath(), java.nio.file.attribute.FileTime.fromMillis(generation - 60_000L))
+      assertNull("rotated diagnostics never prove ownership", EngineAuth.tokenFromCurrentLog(rotated, generation))
+      assertNull("unknown generation fails closed in production extractor", EngineAuth.tokenFromCurrentLog(current, 0L))
+    } finally {
+      dir.toFile().deleteRecursively()
+    }
   }
 
   // ── (d) cookie 时窗 ────────────────────────────────────────────────────────

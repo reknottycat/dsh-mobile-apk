@@ -84,9 +84,41 @@ class CallSiteContractTest {
   @Test
   fun configureWebViewDoesNotRefreshTheCookieOnTheMainThread() {
     val configure = memberBody(codeOnly(source("MainActivity.kt")), "private fun configureWebView()")
-    assertTrue("FX-210.5：初始化只允许零网络的本地 cookie", configure.contains("EngineAuth.cookie(this)"))
+    assertTrue("FX-210.5：初始化必须交给确认端点后的导航入口", configure.contains("loadConfirmedEnginePage()"))
+    val load = memberBody(codeOnly(source("MainActivity.kt")), "private fun loadConfirmedEnginePage(")
+    assertTrue("FX-210.5：导航入口只允许零网络的本地 cookie", load.contains("EngineAuth.cookie(this)"))
     val beforeRefresh = configure.substringBefore("EngineAuth.refresh(this)")
     assertTrue("FX-210.5：refresh 只允许出现在后台线程块内", beforeRefresh.contains("Thread {"))
+  }
+
+  /**
+   * issue #1914：鉴权 cookie 的同步写入不得回到主线程。
+   *
+   * 行为回归在 [EngineCookieInjectionTest] 里（注入线程、先后顺序、最新请求获胜）；
+   * 这里再钉住调用点：导航入口与恢复路径必须经过 `engineCookieInjection`，
+   * 否则以后谁把 `CookieManager.getInstance().setCookie` 直接写回来，单测仍会全绿。
+   */
+  @Test
+  fun enginePageNavigationNeverInjectsCookieSynchronously() {
+    val code = codeOnly(source("MainActivity.kt"))
+    val load = memberBody(code, "private fun loadConfirmedEnginePage(")
+    assertFalse(
+      "issue #1914：导航入口不得同步调用 CookieManager.setCookie",
+      load.contains("CookieManager.getInstance().setCookie"),
+    )
+    assertTrue(
+      "issue #1914：导航入口必须经工作线程注入后再导航",
+      load.contains("engineCookieInjection.injectThen("),
+    )
+    val recovery = memberBody(code, "private fun recoverPageIfPending(")
+    assertFalse(
+      "issue #1914：前台恢复路径同样不得同步写 cookie",
+      recovery.contains("CookieManager.getInstance().setCookie"),
+    )
+    assertTrue(
+      "issue #1914：恢复路径必须经同一注入器",
+      recovery.contains("loadConfirmedEnginePage(expected, it)") && load.contains("engineCookieInjection.injectThen("),
+    )
   }
 
   /** ST-02：开关真源 = 偏好 && 系统权限 && 服务实例在场。 */
@@ -138,11 +170,46 @@ class CallSiteContractTest {
     assertTrue("FX-210.1：函数体必须先 recover 再 probe", body.trimStart().startsWith("recover()"))
   }
 
+  /**
+   * 离线插件管理（2026-10-18）：「引擎没起来」不得再等于「不能管理插件」。
+   *
+   * 旧实现的缺陷是回路自锁：插件管理只有 engine RPC 一个数据源，而用户要关的恰恰是让引擎起不来的
+   * 那个插件。这里断言路由仍在（撤掉离线页会变红），且离线页确实读 live 装配清单而不是引擎。
+   */
+  @Test
+  fun pluginManagementFallsBackToTheOfflineSourceWhenTheEngineIsDown() {
+    val page = codeOnly(source("PluginManagementPage.kt"))
+    assertTrue("引擎不可用时必须路由到离线管理页", page.contains("showOfflineManagement(availability)"))
+    val offline = codeOnly(source("PluginOfflinePanel.kt"))
+    assertTrue("离线数据源必须直接读写 live 装配清单", offline.contains("profiles/web/cordis.patch.yml"))
+    assertFalse("离线路径不得依赖运行中的引擎", offline.contains("EngineProbe"))
+    assertTrue("离线读列表必须复用同一折叠口径", offline.contains("PluginPatchOffline.rows("))
+  }
+  /**
+   * 启动即时反馈（2026-10-18）：»正在启动引擎…» 必须在拉起 worker 之前就落到相位上。
+   *
+   * 旧实现在 worker 线程里切相位，且排在 prepareStartupOwnership 与探活之后——主线程空等属主探测
+   * 时屏幕毫无反应，用户以为按钮没生效。本契约把「相位先于 worker」钉在可断言的位置：
+   * 把那次切相位挪回线程里（或挪到 Thread 之后），这里立刻变红。
+   */
+  @Test
+  fun startSwitchesToStartingBeforeTheWorkerThread() {
+    val flow = codeOnly(source("EngineStartFlow.kt"))
+    val entry = memberBody(flow, "fun start(")
+    assertTrue(entry.contains("flowOwnership.launchWorker(token) { launchStartupWorker(token) }"))
+    assertTrue(entry.indexOf("android.os.Looper.getMainLooper()") in 0 until entry.indexOf("flowOwnership.begin(entry)"))
+    val body = memberBody(flow, "private fun launchStartupWorker(")
+    val phaseAt = body.indexOf("applyGuidePhase(GuidePhase.Starting")
+    val workerAt = body.indexOf("val caller = Thread {")
+    assertTrue("相位切换必须存在（启动即有反馈）", phaseAt >= 0)
+    assertTrue("worker 线程必须存在（启动主体未变）", workerAt >= 0)
+    assertTrue("相位切换必须先于 worker 线程（否则属主探测期间按钮毫无反馈）", phaseAt < workerAt)
+  }
   /** FX-210.1：服务路径（EngineService）也要前置恢复入口。 */
   @Test
   fun engineServiceAlsoRunsTheRecoveryPrelude() {
     val code = codeOnly(source("EngineService.kt"))
-    val ensureEngine = memberBody(code, "private fun ensureEngine()")
+    val ensureEngine = memberBody(code, "private fun ensureEngine(epoch: ServiceEpoch)")
     val recoverAt = ensureEngine.indexOf("recoverInterruptedRefresh()")
     val watchdogAt = ensureEngine.indexOf("WatchdogV2.acquireWakeLock")
     assertTrue("FX-210.1：服务路径必须调恢复入口", recoverAt >= 0)
@@ -478,6 +545,87 @@ class CallSiteContractTest {
     assertTrue("A2：守卫必须判断 panelOccupied", body.contains("!panelOccupied"))
     assertTrue("回归：既有「有草稿不收」不得被覆盖", body.contains("!panel.hasDraft()"))
   }
+  // ── 0.14.9-preview 块J：悬浮球隐藏态 + 边缘召回条 ─────────────────────
+  // 详档 docs/0.14.9-preview-OVERLAY-BALL-HIDE.md §3/§4 的落点与反证要求。
+  // 行为（贴边几何）由 OverlayRecallTest 覆盖；这里守**调用点与真源**——撤掉任一条即红。
+
+  /** J-A1：入口必须在展开面板里（可见文字入口），且它是唯一进入隐藏态的路径。 */
+  @Test
+  fun theHideEntryLivesInThePanelAndCallsHideBall() {
+    val panel = codeOnly(source("OverlayPanel.kt"))
+    assertTrue("J-A1：面板必须有「隐藏悬浮球」入口（可发现性：不得只靠手势）", panel.contains("t(\"隐藏悬浮球\", \"Hide floating ball\")"))
+    assertTrue("J-A1：入口必须挂进顶行（与 ✕ 收起并排）", panel.contains("overlay-hide-entry"))
+    assertTrue("J-A1：点击必须走 svc.hideBall()", panel.contains("setOnClickListener { svc.hideBall() }"))
+    assertTrue("J-A1：换肤必须同步该入口颜色（漏了会留旧主题灰）", panel.contains("hideEntryView?.setTextColor(c.chevron)"))
+    val svc = codeOnly(source("OverlayService.kt"))
+    assertTrue("J-A1：隐藏入口必须收口到一个服务级函数", svc.contains("internal fun hideBall()"))
+    assertTrue("J-A1：回程入口必须是 recallBall()", svc.contains("internal fun recallBall()"))
+  }
+
+  /**
+   * J-A2：隐藏 = 球窗与光环窗**离窗**（removeView），不是 alpha/visibility。
+   *
+   * 这是块J 的核心反证：留在 WindowManager 里的不可见 overlay 窗口照样吃触摸，
+   * 34dp 的隐形触区就是历史「互吞」的同形缺陷。撤掉 removeView、改成 alpha=0f 即红。
+   */
+  @Test
+  fun hidingRemovesBothWindowsInsteadOfFadingThem() {
+    val svc = codeOnly(source("OverlayService.kt"))
+    val body = memberBody(svc, "internal fun hideBall()")
+    assertTrue("J-A2：必须先收面板（用户按的按钮就在面板上）", body.contains("hidePanel()"))
+    assertTrue("J-A2：球窗必须离窗", body.contains("removeWindow(rootView)"))
+    assertTrue("J-A2：光环窗必须离窗", body.contains("removeWindow(haloView)"))
+    assertTrue("J-A2：离窗后必须留下召回条", body.contains("recall.show("))
+    assertFalse("J-A2：不得用透明度冒充消失（不可见窗口仍在吃触摸）", body.contains("alpha = 0f"))
+    assertFalse("J-A2：不得用 visibility 冒充消失", body.contains("visibility = View.GONE"))
+  }
+
+  /**
+   * J-A3：召回必须**先光环、后球**重新入窗（F8 z 序：同类型 overlay 窗口后加者在上，
+   * 顺序写反 = 辉光整窗盖住球面，2026-09-05 真机实测过的回归）。
+   */
+  @Test
+  fun recallReAddsTheHaloBeforeTheBallToKeepZOrder() {
+    val body = memberBody(codeOnly(source("OverlayService.kt")), "internal fun recallBall()")
+    val haloAt = body.indexOf("wm.addView(h,")
+    val ballAt = body.indexOf("wm.addView(r,")
+    assertTrue("J-A3：必须重新入窗光环窗", haloAt >= 0)
+    assertTrue("J-A3：必须重新入窗球窗", ballAt >= 0)
+    assertTrue("J-A3：光环窗必须先于球窗 addView（z 序）", haloAt < ballAt)
+    assertTrue("J-A3：条必须先收（否则召回后屏上留一条）", body.contains("recall.hide()"))
+    assertTrue("J-A3：召回后必须复位光环状态", body.contains("setHalo(deriveHalo())"))
+  }
+
+  /**
+   * J-A4：召回条是本服务的**第四个窗口**，只在隐藏期间懒建——buildRoot 的窗口计数必须不变
+   * （I-A2 的「窗口数仍为 3」是同一件事的另一面，那条断言在本类已有用例里）。
+   * 另外条窗口必须 NOT_FOCUSABLE：抢焦点会把 WebView 的输入法顶掉。
+   */
+  @Test
+  fun theRecallStripIsBuiltLazilyAndNeverStealsFocus() {
+    val svc = codeOnly(source("OverlayService.kt"))
+    val buildRoot = memberBody(svc, "private fun buildRoot()")
+    assertFalse("J-A4：buildRoot 不得建召回条（窗口计数会破）", buildRoot.contains("recall."))
+    val recall = codeOnly(source("OverlayRecall.kt"))
+    assertTrue("J-A4：条必须有窗口参数（懒建）", recall.contains("WindowManager.LayoutParams("))
+    assertTrue("J-A4：条窗口必须 NOT_FOCUSABLE（否则顶掉输入法）", recall.contains("FLAG_NOT_FOCUSABLE"))
+    assertTrue("J-A4：条必须在场时认得出自己（uiautomator/无障碍）", recall.contains("contentDescription = UiText.t(svc, \"唤回悬浮球\""))
+    assertTrue("J-A4：条的唯一点击动作是召回", recall.contains("svc.recallBall()"))
+  }
+
+  /**
+   * J-A5：隐藏态**刻意不落盘**（无 prefs 键）——详档 §4「明确不做」。
+   * 这一条是反向契约：谁把「隐藏」做成持久化（getSharedPreferences/putBoolean），
+   * 谁就要先改那条设计决定与文档，而不是悄悄让它复活。
+   */
+  @Test
+  fun hidingIsDeliberatelyNotPersisted() {
+    val hideBody = memberBody(codeOnly(source("OverlayService.kt")), "internal fun hideBall()")
+    assertFalse("J-A5：hideBall 不得写偏好", hideBody.contains("putBoolean"))
+    assertFalse("J-A5：hideBall 不得读偏好", hideBody.contains("getSharedPreferences"))
+    val recall = codeOnly(source("OverlayRecall.kt"))
+    assertFalse("J-A5：召回条类不得碰偏好（隐藏态是会话内状态）", recall.contains("SharedPreferences"))
+  }
 }
 
 /**
@@ -544,7 +692,8 @@ class BootDiagnosticsContractTest {
   fun renderProcessGoneCallbackIsPresentAndConsumed() {
     val body = memberBody(codeOnly(source("MainActivity.kt")), "override fun onRenderProcessGone(")
     assertTrue("§2.3：必须落 render-gone 诊断", body.contains("\"render-gone\""))
-    assertTrue("§2.3：必须置失败态并回引导页", body.contains("enginePageFailed = true") && body.contains("showGuide()"))
+    assertTrue("§2.3：必须置失败态并按前台恢复策略延后/有界重建", body.contains("enginePageFailed = true") &&
+      body.contains("pageRecovery.rendererLost()") && body.contains("recoverPageIfPending()"))
     assertTrue("§2.3：必须消费（返回 true），否则留在一个永不响应的 WebView 上", body.contains("return true"))
   }
 
@@ -605,8 +754,10 @@ class BootDiagnosticsContractTest {
   @Test
   fun webViewVersionIsReadBack() {
     val code = codeOnly(source("MainActivity.kt"))
-    assertTrue("§2.4：必须读内核包", code.contains("WebView.getCurrentWebViewPackage()"))
+    assertTrue("§2.4：必须经 shim 读内核版本", code.contains("WebViewShim.providerVersionName()"))
     assertTrue("§2.4：必须解析 major", code.contains("currentWebViewMajor()"))
+    // 原始调用收进 shim（单面真源）：MainActivity 不得再自带 getCurrentWebViewPackage 副本。
+    assertFalse("§2.4：provider 回读不得散在各调用点", code.contains("getCurrentWebViewPackage"))
   }
 
   /** §2.4：版本必须落 webview-version 诊断（落盘面）。 */
@@ -654,6 +805,110 @@ class BootDiagnosticsContractTest {
    * 该函数依赖 `Context`（`context.filesDir` / `context.assets`），纯 JVM 行为测试拿不到，
    * 故按本类口径断言**真源表达式**；撤掉守卫即红。
    */
+  /**
+   * D3（0.14.6）：安全模式启动必须**先停本壳托管的旧引擎**再走启动流。
+   *
+   * 缺陷形态（真机）：enterSafeMode 此前只调 activity.startEngineFlow()，而那条路先探活、
+   * 探到旧引擎仍在就 early-return 并 showWeb()——从不经过 EngineManager.startEngine，
+   * 于是两道既有闸门（快照新鲜度 / live 树完整性）一次都不执行，旧进程继续服务**旧 manifest**
+   * （含刚被摘掉的第三方插件条目），页面再次报同样的失败并连环报错，安全模式根本没生效。
+   * 这是 0.14.4 已修的 DEVICE-FINDING-3 的同族形态（startEngine 不带 force ⇒ 早退 ⇒ 旧清单）。
+   *
+   * 该缺陷纯 JVM 行为测试覆盖不到（要 Activity/Context 真跑一次启动流），故按本类口径断言源码契约：
+   * 撤掉这次改动（把调用点换回 startEngineFlow()）即红。
+   */
+  @Test
+  fun safeModeRestartStopsTheOwnedEngineBeforeStarting() {
+    val renderer = codeOnly(source("GuidePageRenderer.kt"))
+    val tail = memberBody(renderer, "private fun enterSafeMode()")
+    assertTrue(
+      "D3：安全模式的重启动作必须走 restartOwnedEngineForSafeMode()（先停旧引擎再启动）",
+      tail.contains("activity.engineFlow.restartOwnedEngineForSafeMode()"),
+    )
+    assertFalse(
+      "D3：不得退回裸 startEngineFlow()——旧引擎仍在时它会 early-return，安全模式不生效",
+      tail.contains("activity.startEngineFlow()"),
+    )
+    // 真源表达式：先停、再启；且停止失败不得继续 spawn。
+    val flow = codeOnly(source("EngineStartFlow.kt"))
+    val body = memberBody(flow, "private fun performSafeModeRestart(token:")
+    assertTrue(tail.indexOf("Thread {") in 0 until tail.indexOf("SafeMode.readFailureContext("))
+    assertTrue(tail.indexOf("Thread {") in 0 until tail.indexOf("SafeMode.enter("))
+    assertTrue(tail.indexOf("activity.runOnUiThread {", tail.indexOf("SafeMode.enter(")) in 0 until tail.indexOf("SafeMode.copyToClipboard("))
+    val handoff = body.substringAfter("engine.clearRefreshLedger()")
+    assertTrue(handoff.indexOf("activity.runOnUiThread {") in 0 until handoff.indexOf("activity.startEngineFlow("))
+    assertTrue(handoff.indexOf("if (!safeModeCurrent(token))") in 0 until handoff.indexOf("activity.startEngineFlow("))
+    assertTrue(flow.substringAfter("internal fun beginSafeModeWork(").substringBefore("internal fun finishSafeModeWork(")
+      .contains("RepairState.required(activity)"))
+    assertTrue(
+      "D3：必须先调用 stopOwnedEngine()（只停本壳持有句柄的子进程）",
+      body.contains("engine.stopOwnedEngine()"),
+    )
+    assertTrue(
+      "D3：停失败/未归属时必须收口返回，不得继续 spawn",
+      body.contains("if (!stopped)") && body.contains("safe-mode-restart-not-owned"),
+    )
+    assertTrue(
+      "D3：停成功后必须归零重试计数与刷新账本（与手动重试同口径）",
+      body.contains("engineRetryCount = 0") && body.contains("clearRefreshLedger()"),
+    )
+    assertTrue(
+      "D3：判据必须走纯函数 safeModeRestartDecision（可 JVM 反证）",
+      body.contains("safeModeRestartDecision("),
+    )
+    // 放行面/拒绝面的如实文案（D4/D5）住在 applySafeModeRestartHint，不在本线程体里——
+    // 故作独立的成员体断言，避免把「取错函数体」当成判据失败（本次我自己踩过一次）。
+    val hintBody = memberBody(flow, "private fun applySafeModeRestartHint(")
+    assertTrue(
+      "D3：放行面切 Starting 相位（不是任何就绪态）",
+      hintBody.contains("GuidePhase.Starting"),
+    )
+    assertTrue(
+      "D3：放行面必须给如实文案（safeModeRestartHint）",
+      hintBody.contains("safeModeRestartHint(decision,"),
+    )
+    assertTrue(
+      "D3：拒绝面停在可读错误页（Error 相位保留安全模式出口）",
+      hintBody.contains("GuidePhase.Error"),
+    )
+  }
+
+  /**
+   * D3 的第二条反证：判据与动作**不得**在 UI 线程上原地执行。
+   *
+   * liveRuntimeComplete() 要遍历运行时树（文件系统 IO）、stopOwnedEngine() 内含最长 1s 探活；
+   * enterSafeMode 的 postDelayed 回调运行在主线程上，原地调用就是一条真实 ANR 路径。
+   */
+  @Test
+  fun safeModeRestartLeavesTheUiThread() {
+    val flow = codeOnly(source("EngineStartFlow.kt"))
+    val entry = memberBody(flow, "internal fun restartOwnedEngineForSafeMode()")
+    assertTrue(
+      "D3：阻塞的判据与停止动作必须搬离 UI 线程（daemon Thread）",
+      entry.contains("Thread {") && entry.contains("isDaemon = true"),
+    )
+    assertTrue(
+      "D3：线程体必须是独立的 performSafeModeRestart()，不在 UI 线程上直接执行",
+      entry.contains("performSafeModeRestart(token)"),
+    )
+    assertFalse(
+      "D3：入口方法本身不得直接调用阻塞的 liveRuntimeComplete()/stopOwnedEngine()",
+      entry.contains("liveRuntimeComplete()") || entry.contains("stopOwnedEngine()"),
+    )
+  }
+
+  @Test
+  fun managedCuaDoesNotSeedOrRewriteLegacyPhoneProfiles() {
+    val body = memberBody(codeOnly(source("EngineManager.kt")), "private fun seedPhoneControlPreset(")
+    val gate = body.indexOf("if (BuildConfig.PHONE_CONTROL_CUA) return ManagedCuaPresetMigration.archiveIfStock(privateDsh)")
+    assertEquals(1, body.split("ManagedCuaPresetMigration.archiveIfStock(").size - 1)
+    val sourceCheck = body.indexOf("if (!composition.isFile && !shipped.isFile) return")
+    assertTrue(gate >= 0 && gate < body.indexOf("val dir = File("))
+    assertTrue(sourceCheck > gate && sourceCheck < body.indexOf("mkdirs()"))
+    assertTrue(body.contains("if (!composition.exists()) AtomicFileReplace.writeText(composition, shipped.readText())"))
+    assertFalse(body.contains(".delete"))
+  }
+
   @Test
   fun phoneControlSeedingToleratesAnAbsentSkillFile() {
     val body = memberBody(
@@ -669,4 +924,5 @@ class BootDiagnosticsContractTest {
       body.contains("skillFile.readText().trim() != PHONE_CONTROL_SKILL"),
     )
   }
+
 }

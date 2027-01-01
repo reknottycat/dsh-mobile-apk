@@ -32,7 +32,7 @@ async function callRoute(harness, path) {
   const route = harness.routes.get(path)
   assert.ok(route, '路由必须注册：' + path)
   const res = { code: 0, body: '', headers: {}, writeHead(c, h) { this.code = c; this.headers = h ?? {} }, end(b) { this.body = b ?? '' } }
-  await route.handler({ method: 'GET', headers: { host: '127.0.0.1:3080' } }, res)
+  await route.handler({ method: 'GET', headers: { host: '127.0.0.1:4145' } }, res)
   assert.equal(res.code, 200)
   return JSON.parse(res.body)
 }
@@ -97,4 +97,21 @@ test('ST-17 齐全 → full / missing 空', async () => {
     assert.equal(status.toolchainState, 'full')
     assert.deepEqual(status.missing, [])
   })
+})
+
+test('Termux 报告的 shell 必须是本次部署的 bash，而不是 PATH 上的默认值', async () => {
+  const { Context } = await import('@deepseek-ai/cordis')
+  const { default: Shell } = await import('@dsh-android/dsh-shell-termux')
+  const ctx = new Context()
+  try {
+    ctx.provide('sandboxPolicy', { resolve: () => ({ mode: 'workspace-write' }) })
+    const executable = '/custom/prefix/bin/bash'
+    const shell = new Shell(ctx, Shell.Config({ prefix: '/custom/prefix', bashPath: executable, home: '/custom/home' }))
+    const spec = shell.resolve({ command: 'pwd', env: { DSH_WRITE_MODE: 'danger-full-access' } })
+    assert.deepEqual(shell.program, { dialect: 'bash', executable })
+    assert.equal(spec.env.SHELL, executable)
+    assert.equal(spec.env.DSH_WRITE_MODE, 'workspace-write')
+  } finally {
+    await ctx.fiber.dispose()
+  }
 })

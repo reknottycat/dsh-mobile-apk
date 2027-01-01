@@ -7,6 +7,7 @@
  */
 import { afterEach, describe, expect, it } from 'vitest'
 import { MobileFormMarker } from '../src/client/mobile/form-marker.ts'
+import { MOBILE_SETTINGS_CSS } from '../src/client/mobile-settings.css.ts'
 import { MOBILE_FORM_CSS } from '../src/client/mobile/mobile-form.css.ts'
 
 const markers: MobileFormMarker[] = []
@@ -107,5 +108,66 @@ describe('MobileFormMarker settings dialog fact', () => {
     markers.splice(markers.indexOf(marker), 1)
     expect(document.documentElement.hasAttribute('data-dsh-settings-open')).toBe(false)
     expect(document.documentElement.hasAttribute('data-dsh-modal-open')).toBe(false)
+  })
+
+  it('tags a settings panel that upstream mounts inside the shell overlay layer', async () => {
+    // 0.2.2 起 SettingsRoot 的面板渲染在 AppFrame 的 [data-shell-overlay] 里；旧的
+    // 「排除覆盖层内对话框」过滤会把它一起排掉，整套移动设置层因此永不激活
+    // （真机表现：点开设置后是桌面双栏布局，错位且进不去分区）。
+    const overlay = document.createElement('div')
+    overlay.setAttribute('data-shell-overlay', '')
+    const dialog = document.createElement('div')
+    dialog.setAttribute('role', 'dialog')
+    dialog.setAttribute('aria-modal', 'true')
+    dialog.setAttribute('data-shortcut-modal', 'settings')
+    dialog.append(document.createElement('nav'))
+    overlay.append(dialog)
+    document.body.append(overlay)
+    attach()
+    await settle()
+    expect(dialog.hasAttribute('data-dsh-settings-dialog')).toBe(true)
+    expect(document.documentElement.hasAttribute('data-dsh-settings-open')).toBe(true)
+    expect(document.documentElement.hasAttribute('data-dsh-modal-open')).toBe(true)
+  })
+})
+
+describe('RC2 settings portal on WebView 83', () => {
+  it('marks only the settings presentation wrapper and cleans up on reparent, close and detach', async () => {
+    const marker = attach()
+    const tag = 'data-dsh-settings-overlay'
+    const panel = mountDialog(true)
+    panel.setAttribute('data-shortcut-modal', 'settings')
+    await settle()
+    expect(document.body.hasAttribute(tag)).toBe(false)
+    const wrapper = document.createElement('div')
+    wrapper.setAttribute('role', 'presentation')
+    const other = wrapper.cloneNode() as HTMLElement
+    document.body.append(wrapper, other)
+    wrapper.append(panel)
+    await settle()
+    expect(wrapper.hasAttribute(tag)).toBe(true)
+    expect(other.hasAttribute(tag)).toBe(false)
+    other.append(panel)
+    await settle()
+    expect(wrapper.hasAttribute(tag)).toBe(false)
+    expect(other.hasAttribute(tag)).toBe(true)
+    panel.remove()
+    await settle()
+    expect(other.hasAttribute(tag)).toBe(false)
+    wrapper.append(panel)
+    await settle()
+    marker.detach()
+    expect(wrapper.hasAttribute(tag)).toBe(false)
+  })
+
+  it('restores the physical edges of the overlay and mask only without inset support', () => {
+    const legacy = MOBILE_SETTINGS_CSS.split('@supports not (inset: 0) {')[1] ?? ''
+    const overlay = legacy.split('[data-dsh-settings-overlay] {')[1]?.split('}')[0] ?? ''
+    const mask = legacy.split("[data-dsh-settings-overlay] > [aria-hidden='true'] {")[1]?.split('}')[0] ?? ''
+    expect(overlay).toContain('top: 0;')
+    expect(mask).toContain('top: var(--dsh-frame-chrome-top, 0px);')
+    for (const edge of ['right', 'bottom', 'left']) {
+      for (const block of [overlay, mask]) expect(block).toContain(edge + ': 0;')
+    }
   })
 })

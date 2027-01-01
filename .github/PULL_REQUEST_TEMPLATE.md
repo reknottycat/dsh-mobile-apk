@@ -1,9 +1,32 @@
 <!-- dsh-mobile PR 模板：状态登记制（计划 §4.5 ST-25）。任何「新增/修改跨层状态」的改动必须填全四栏；
-     登记表 = scripts/state-registry.json（本仓同源副本，check-patch-mirror 守）；门禁 = node scripts/check-state-registry.mjs -->
+     登记表 = scripts/state-registry.json；门禁 = node scripts/check-state-registry.mjs -->
 
 ## 变更摘要
 
 （一句话说清改了什么、为什么）
+
+## 提交前自审
+
+- [ ] 按本仓 `CONTRIBUTING.md` 的清单读过完整 diff：无调试残留、无本机路径/凭据、提交信息与改动一致
+- [ ] 新增或改写的自定义界面在中英文下各看过一次（不涉及界面填「不适用」）
+- [ ] 描述里的验证确实跑过，与输出一致；标签 1-3 个
+
+## 验证证据
+
+（贴实际命令与关键输出；文档类写自检项。测试没跑就写「未跑」及原因）
+
+- 证据风险档（L0 文档 / L1 门禁与构建链 / L2 安全敏感面 / L3 界面与壳侧行为）：
+
+## 设备验收
+
+> 二选一，写法见 `CONTRIBUTING.md` 的「设备验收」。状态块写在正文里就够了，标签由维护者按需打。
+
+- [ ] 已在本机验证（状态 A）——在下方贴证据：树@sha · 设备 serial · 用例名 · 结论 `PASS`/`FAIL`
+- [ ] 请求维护者验收（状态 B）——在下方填四段式：设备前提 / 前向步骤 / 期望可观测 / 失败反例
+- [ ] 不适用（只改文档、注释等 L0 改动，说明理由）
+
+证据或卡：
+
 
 ## 状态登记（新增或修改跨层状态时必填；四栏缺一即评审拒）
 
@@ -16,7 +39,7 @@
 
 ## 验证
 
-- [ ] `node scripts/check-state-registry.mjs`（登记表与 PR 四栏一致性；本仓 script 与协调仓逐字节同源）
+- [ ] `node scripts/check-state-registry.mjs`（登记表与 PR 四栏一致性）
 - [ ] 相关门禁（`node scripts/check-release-gates.mjs`）与行为回归全绿
 - [ ] 反向验证：故意注入违规/撤掉修复后，对应门禁或测试确实变红
 

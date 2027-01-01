@@ -17,9 +17,11 @@
  *  - **写后回读**：`setNotifySetting` 的返回带 `applied`，只有 `applied=true` 才展示为新值，
  *    否则保留壳侧回读值并如实显示失败原因（拒绝乐观置位）。
  */
-import { useCallback, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
+import { Button, IconChevronRightOutlineMedium, Switch } from '@deepseek-ai/dsh-client-ui-primitives'
 import { useShellState } from '../mobile/use-shell-state.ts'
 import { describeImportance, describeNotifyWriteFailure, noticeDataAttrs, type Notice } from '../user-copy.ts'
+import { observeDocumentLanguage, tr } from '../i18n.ts'
 import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import type {} from '../android-bridge.ts'
@@ -29,8 +31,8 @@ interface NotifySnapshot {
   ok?: boolean
   /** 前台也投递系统通知时为空；true = 前台抑制开启（工作汇报延后到后台补投）。 */
   suppressForeground?: boolean
-  /** 本版默认值（false = 前台真发）。展示它让「当前值 vs 默认值」可区分。 */
-  suppressForegroundDefault?: boolean
+  notificationsEnabled?: boolean
+  permissionGranted?: boolean
   /** 五类分类开关：report / question / approval / todo / silent。 */
   categories?: Record<string, boolean>
   /** 写入口附带的判定字段。 */
@@ -39,22 +41,26 @@ interface NotifySnapshot {
   key?: string
 }
 
-/**
- * 分类展示名 + **关掉会怎样**（与 `NotifyCenter.Face` 的五类一一对应；顺序即 UI 顺序）。
- *
- * 为什么每行必须带后果（0.14.1 批 4 / P0-5）：旧界面是五个纯标签开关，一行解释都没有。
- * 而关掉「提问 / 授权请求」的实际后果远重于其它三类——引擎侧 `ask_user_question` 与授权请求
- * **没有超时**，用户以为「少点打扰」，实际是任务永久挂起（现象是「AI 不动了」）。
- * 壳侧已把这类的关闭语义改成「不弹窗、不响铃，但仍投递到通知栏可作答」；文案必须如实说明这一点，
- * 否则用户仍在按旧语义做决定。
- */
-const CATEGORY_LABELS: ReadonlyArray<readonly [string, string, string]> = [
-  ['report', '工作汇报', '关闭后不再提醒；任务本身不受影响'],
-  ['question', '提问', '关闭 = 不弹窗、不响铃；提问仍会出现在通知栏、可直接作答（AI 在等你的回答）'],
-  ['approval', '授权请求', '关闭 = 不弹窗、不响铃；仍需你在通知栏或应用内批准，工具不会自动放行'],
-  ['todo', '待办进度', '关闭后不再显示步骤进度；任务本身不受影响'],
-  ['silent', '后台动态', '关闭后不再显示看门狗与引擎状态；只影响提示，不影响引擎'],
-]
+function notificationGroups() {
+  return [
+    {
+      label: tr('需要你回应', 'Needs your attention'),
+      rows: [
+        { key: 'cat.question', label: tr('提问', 'Questions'), description: tr('关闭弹窗和声音后，若系统允许通知，仍可在通知栏作答。', 'With pop-ups and sound off, you can still answer in the notification shade if Android allows notifications.') },
+        { key: 'cat.approval', label: tr('授权请求', 'Approvals'), description: tr('关闭提醒后，仍需手动批准。', 'Turning off alerts still requires you to approve requests.') },
+      ],
+    },
+    {
+      label: tr('任务进展', 'Task progress'),
+      rows: [
+        { key: 'cat.report', label: tr('工作汇报', 'Reports'), description: tr('任务完成或阶段结束时提醒。', 'Alerts when a task finishes or reaches a milestone.') },
+        { key: 'suppressForeground', label: tr('前台暂缓工作汇报', 'Defer reports in the foreground'), description: tr('离开应用或关闭此项后补发。', 'Delivers queued reports after leaving the app or turning this setting off.') },
+        { key: 'cat.todo', label: tr('待办进度', 'Progress'), description: tr('显示任务步骤进展。', 'Shows progress through task steps.') },
+        { key: 'cat.silent', label: tr('后台动态', 'Background'), description: tr('显示引擎状态。', 'Shows engine status.') },
+      ],
+    },
+  ]
+}
 
 /**
  * 自检结果（壳侧 `NotifyCenter.selfCheck` 的 JSON 形态）。
@@ -84,11 +90,24 @@ interface NotifyChannelRow {
   guidance?: string
 }
 
+function channelStatus(channel: NotifyChannelRow): string {
+  if (channel.degraded === true) return tr('已静默', 'Muted')
+  if (channel.exists === false) return tr('未创建', 'Not created')
+  switch (channel.importance) {
+    case 5:
+    case 4: return tr('弹窗并响铃', 'Pop-up and sound')
+    case 3: return tr('响铃', 'Sound')
+    case 2: return tr('仅通知栏', 'Notification shade')
+    case 1: return tr('静默显示', 'Silent')
+    case 0: return tr('已关闭', 'Off')
+    default: return tr('状态未知', 'Unknown')
+  }
+}
+
 interface NotifySelfCheck {
   ok?: boolean
   notificationsEnabled?: boolean
   permissionGranted?: boolean
-  permissionLabel?: string
   channels?: ReadonlyArray<NotifyChannelRow>
 }
 
@@ -137,7 +156,7 @@ function readSettings(): string | undefined {
 export function NotifySettingsRow() {
   const [raw, refresh] = useShellState<string | undefined>(readSettings, { pollMs: 0 })
   // 回执 = 人话正文 + 机器码；码只进 `data-code`（P3-1/P3-6）。
-  const [message, setMessage] = useState<Notice | null>(null)
+  const [message, setMessage] = useState<(Notice & { diagnostics?: true }) | null>(null)
   // 自检按需拉取（用户点「通知自检」才读）：它是诊断面，不该在每次渲染都问壳侧。
   const [selfCheck, setSelfCheck] = useState<NotifySelfCheck | null>(null)
   const [selfCheckTried, setSelfCheckTried] = useState(false)
@@ -153,7 +172,7 @@ export function NotifySettingsRow() {
       reply = null
     }
     if (reply === null) {
-      setMessage({ text: '写入失败：应用内连接不可用（仅安卓应用内可用）——请重新打开应用后重试' })
+      setMessage({ text: tr('写入失败：应用内连接不可用（仅安卓应用内可用）——请重新打开应用后重试', 'Write failed: the app bridge is unavailable. Reopen the app and try again.') })
       refresh()
       return
     }
@@ -173,16 +192,19 @@ export function NotifySettingsRow() {
   if (snapshot === null) {
     return (
       <div className="dsh-dev-notify" data-plugin="dev-notify-settings">
-        <p className="dsh-dev-hint">通知设置不可用（桥未装配或壳侧上下文未绑定）。</p>
+        <p className="dsh-dev-hint">{tr('通知设置不可用（桥未装配或壳侧上下文未绑定）。', 'Notification settings are unavailable (bridge missing or not bound).')}</p>
       </div>
     )
   }
 
-  const suppress = snapshot.suppressForeground === true
-  const isDefault = suppress === (snapshot.suppressForegroundDefault === true)
-  const categories = snapshot.categories ?? {}
+  const systemStatus = snapshot.notificationsEnabled === false || snapshot.permissionGranted === false
+    ? tr('系统未允许', 'Blocked by Android')
+    : snapshot.notificationsEnabled === true && snapshot.permissionGranted === true
+      ? tr('已允许', 'Allowed')
+      : tr('状态不可用', 'Status unavailable')
+  const diagnosticsBlocked = (snapshot.notificationsEnabled ?? selfCheck?.notificationsEnabled) === false
+    || (snapshot.permissionGranted ?? selfCheck?.permissionGranted) === false
   const channelRows: ReadonlyArray<NotifyChannelRow> = selfCheck?.channels ?? []
-  const degradedRows = channelRows.filter((row) => row.degraded === true)
   /** 渠道档位文本：壳侧人话优先，缺失才回退到页面侧的数值翻译（快照可能比 APK 新）。 */
   const importanceTextOf = (row: NotifyChannelRow): string =>
     row.importanceLabel !== undefined && row.importanceLabel !== ''
@@ -191,144 +213,251 @@ export function NotifySettingsRow() {
 
   return (
     <div className="dsh-dev-notify" data-plugin="dev-notify-settings">
-      <label className="dsh-dev-row dsh-dev-switch">
-        <input
-          type="checkbox"
-          role="switch"
-          aria-label="前台抑制通知"
-          checked={suppress}
-          onChange={(event) => { write('suppressForeground', event.target.checked) }}
-        />
-        <span>应用在前台时不弹工作汇报（改为延后，回后台补投）</span>
-      </label>
-      <p className="dsh-dev-hint">
-        当前：{suppress ? '前台抑制开启（工作汇报延后）' : '前台照常推送'}
-        {isDefault ? '；等于本版默认值' : '；已偏离本版默认值'}
-      </p>
-      <p className="dsh-dev-hint">
-        关闭抑制（默认）即「前台也发系统通知」；开启后命中的工作汇报进入待投队列，
-        回到后台或再次关闭抑制时补投（队列有 TTL 与容量上限）。提问与授权请求永不受此项影响。
-      </p>
-
-      <div className="dsh-dev-notify-cats">
-        {CATEGORY_LABELS.map(([key, label, consequence]) => (
-          <div key={key} className="dsh-dev-notify-cat">
-            <label className="dsh-dev-row dsh-dev-switch">
-              <input
-                type="checkbox"
-                role="switch"
-                aria-label={label}
-                checked={categories[key] === true}
-                onChange={(event) => { write('cat.' + key, event.target.checked) }}
-              />
-              <span>{label}</span>
-            </label>
-            <p className="dsh-dev-hint">{consequence}</p>
-          </div>
-        ))}
+      <div className="dsh-gs-row">
+        <div className="dsh-gs-text">
+          <div className="dsh-gs-title">{tr('系统通知', 'System notifications')}</div>
+          <div className="dsh-gs-desc" data-notify-system-status="">{systemStatus}</div>
+        </div>
+        <div className="dsh-gs-control">
+          <Button
+            size="sm"
+            onClick={() => {
+              let opened = false
+              try {
+                opened = window.androidBridge?.openNotifyAppSettings?.() === true
+              } catch {
+                opened = false
+              }
+              if (!opened) setMessage({ text: tr('无法打开系统通知设置，请在系统设置中找到本应用的通知项。', 'System notification settings could not be opened. Find this app in Android settings.') })
+            }}
+          >
+            {tr('系统设置', 'System settings')}
+          </Button>
+        </div>
       </div>
-      <div className="dsh-dev-row dsh-dev-split">
-        <button
-          type="button"
-          className="dsh-dev-btn"
-          onClick={() => {
-            setSelfCheckTried(true)
-            setSelfCheck(readSelfCheck())
-          }}
-        >
-          通知自检
-        </button>
-        <button
-          type="button"
-          className="dsh-dev-btn"
-          onClick={() => {
-            let ok = false
-            try {
-              ok = window.androidBridge?.openNotifyAppSettings?.() === true
-            } catch {
-              ok = false
-            }
-            if (!ok) setMessage({ text: '该系统没有「应用通知设置」页——请在系统设置里手动找到本应用的通知项' })
-          }}
-        >
-          系统通知设置
-        </button>
-      </div>
-      {/* S3-26：自证「哪几类真的能到达」。渠道状态看上面的自检，这里看**实际到达效果**——
-          「我把提问提醒关了 / 系统降级了渠道之后，任务完成还会不会提醒我」是这一族最实际的疑问。 */}
-      <div className="dsh-dev-row">
-        <button
-          type="button"
-          className="dsh-dev-btn"
-          onClick={() => {
-            let posted = 0
-            try {
-              posted = window.androidBridge?.notifySendTest?.() ?? 0
-            } catch {
-              posted = 0
-            }
-            setMessage(
-              posted > 0
-                ? { text: '已发送 ' + String(posted) + ' 条测试通知（五类各一条）——请到通知栏看哪几条真的到了、哪几条是静默的' }
-                : { text: '一条也没发出去：通知权限未授予或渠道不可用——请先在上面的自检里看渠道状态，并到系统设置里允许通知' },
-            )
-          }}
-        >
-          发送测试通知
-        </button>
-      </div>
-      {selfCheckTried && selfCheck === null && (
-        <p className="dsh-dev-warn">自检不可用（桥未装配或壳侧上下文未绑定）。</p>
-      )}
-      {selfCheck !== null && (
-        <div className="dsh-dev-notify-check">
-          {/* 总开关与权限：任务完成却不提醒时，用户至少能在这里看到是哪一层被关了。 */}
-          <p className="dsh-dev-hint">
-            应用通知总开关：{selfCheck.notificationsEnabled === false ? '系统已关闭' : '已开启'}
-            {'；'}通知权限：{selfCheck.permissionLabel ?? (selfCheck.permissionGranted === true ? '已授予' : '未授予（任务完成不会提醒）')}
-          </p>
-          {degradedRows.length > 0 ? (
-            <p className="dsh-dev-warn">
-              系统已降级以下通知：「{degradedRows.map((row) => row.label ?? row.category ?? '未知渠道').join('、')}」——
-              应用无法调回，需在系统设置里恢复（可从右侧按钮进入）。
-            </p>
-          ) : (
-            <p className="dsh-dev-hint">系统未降级任何通知渠道。</p>
-          )}
-          {channelRows.map((c) => (
-            <div key={String(c.selected ?? c.category)} className="dsh-dev-row dsh-dev-check-row">
-              <span>
-                {(c.label ?? c.category ?? '未知渠道')}
-                {'：'}
-                {c.degraded === true
-                  ? '系统已降级'
-                  : (c.exists === false ? '渠道不存在' : '正常')}
-                {/* 档位口径优先取壳侧人话（P3-1：两侧同源，不各自翻译一遍）。 */}
-                {importanceTextOf(c) === '' ? '' : '（' + importanceTextOf(c) + '）'}
-              </span>
-              <button
-                type="button"
-                className="dsh-dev-link"
-                onClick={() => {
-                  const channelId = String(c.selected ?? '')
-                  let ok = false
-                  try {
-                    ok = channelId !== '' && window.androidBridge?.openNotifyChannelSettings?.(channelId) === true
-                  } catch {
-                    ok = false
-                  }
-                  if (!ok) setMessage({ text: '无法打开该渠道的系统设置页——请在系统设置里手动查找' })
-                }}
-              >
-                打开该渠道设置
-              </button>
+      {notificationGroups().map(({ label, rows }) => (
+        <section key={label} className="dsh-notify-group" aria-label={label}>
+          <h3>{label}</h3>
+          {rows.map(({ key, label, description }) => (
+            <div key={key} className="dsh-gs-row">
+              <div className="dsh-gs-text">
+                <div className="dsh-gs-title">{label}</div>
+                <div className="dsh-gs-desc">{description}</div>
+              </div>
+              <div className="dsh-gs-control">
+                <Switch
+                  checked={key === 'suppressForeground'
+                    ? snapshot.suppressForeground === true
+                    : snapshot.categories?.[key.slice(4)] === true}
+                  onChange={(next) => { write(key, next) }}
+                  label={label}
+                />
+              </div>
             </div>
           ))}
+        </section>
+      ))}
+      {message !== null && !message.diagnostics && (
+        <p className="dsh-dev-warn" role="status" {...noticeDataAttrs(message)}>{message.text}</p>
+      )}
+      <details className="dsh-notify-diagnostics">
+        <summary className="dsh-gs-row">
+          {tr('排查通知', 'Troubleshoot notifications')}
+          <IconChevronRightOutlineMedium size={14} aria-hidden="true" />
+        </summary>
+        <div className="dsh-dev-notify-check">
+          <div className="dsh-notify-check-heading">
+            <div className="dsh-notify-check-copy">
+              <h4>{tr('通知渠道', 'Notification channels')}</h4>
+              {diagnosticsBlocked && (
+                <p className="dsh-dev-hint">{tr('系统未允许通知', 'Blocked by Android')}</p>
+              )}
+            </div>
+            <div className="dsh-notify-check-actions">
+              <Button
+                onClick={() => {
+                  setSelfCheckTried(true)
+                  setSelfCheck(readSelfCheck())
+                }}
+              >
+                {tr('通知自检', 'Check notifications')}
+              </Button>
+              <Button
+                onClick={() => {
+                  let posted = 0
+                  try {
+                    posted = window.androidBridge?.notifySendTest?.() ?? 0
+                  } catch {
+                    posted = 0
+                  }
+                  setMessage(
+                    posted > 0
+                      ? { diagnostics: true, text: tr('已发送 ', 'Sent ') + String(posted) + tr(' 条测试通知。请到通知栏查看。', ' test notifications. Check the notification shade.') }
+                      : { diagnostics: true, text: tr('一条也没发出去。请在系统设置中检查通知权限和渠道。', 'Nothing was sent. Check notification permissions and channels in Android settings.') },
+                  )
+                }}
+              >
+                {tr('发送测试通知', 'Send a test notification')}
+              </Button>
+            </div>
+          </div>
+          {selfCheckTried && selfCheck === null && (
+            <p className="dsh-dev-warn" role="status">{tr('自检不可用（桥未装配或壳侧上下文未绑定）。', 'The self-check is unavailable (bridge missing or not bound).')}</p>
+          )}
+          {message?.diagnostics && (
+            <p className="dsh-dev-warn" role="status" {...noticeDataAttrs(message)}>{message.text}</p>
+          )}
+          {selfCheck !== null && (
+            <ul className="dsh-notify-channels">
+              {channelRows.map((channel) => {
+                const label = channel.label ?? channel.category ?? tr('未知渠道', 'Unknown channel')
+                const channelId = channel.selected ?? ''
+                const status = channelStatus(channel)
+                const contents = (
+                  <>
+                    <span>{label}</span>
+                    <span className="dsh-notify-channel-status">{status}</span>
+                  </>
+                )
+                return (
+                  <li key={channel.category ?? channelId}>
+                    {channelId === '' ? (
+                      <div className="dsh-dev-check-row" title={importanceTextOf(channel)}>{contents}</div>
+                    ) : (
+                      <button
+                        type="button"
+                        className="dsh-dev-check-row"
+                        title={importanceTextOf(channel)}
+                        aria-label={tr(label + '，' + status + '，打开渠道设置', label + ', ' + status + ', open channel settings')}
+                        onClick={() => {
+                          let opened = false
+                          try {
+                            opened = window.androidBridge?.openNotifyChannelSettings?.(channelId) === true
+                          } catch {
+                            opened = false
+                          }
+                          if (!opened) setMessage({ diagnostics: true, text: tr('无法打开该渠道的系统设置页，请在系统设置里手动查找。', 'The channel settings page did not open. Find it in system settings.') })
+                        }}
+                      >
+                        {contents}
+                        <IconChevronRightOutlineMedium size={14} aria-hidden="true" />
+                      </button>
+                    )}
+                  </li>
+                )
+              })}
+            </ul>
+          )}
         </div>
-      )}
-      {message !== null && (
-        <p className="dsh-dev-warn" {...noticeDataAttrs(message)}>{message.text}</p>
-      )}
+      </details>
+    </div>
+  )
+}
+
+/** 壳侧悬浮球开关真值回读（桥不可用/抛错 → false）。
+ *  ST-02（页侧半边）：壳侧 getOverlayEnabled() = 偏好 && 悬浮窗权限 && 服务实例在场，
+ *  权限缺失时偏好已回落 false —— 展示值只能以该回读为准，不得沿用上次的 UI 值。 */
+function readOverlayEnabled(): boolean {
+  try {
+    return window.androidBridge?.getOverlayEnabled?.() ?? false
+  } catch {
+    return false
+  }
+}
+
+type OverlayEntryShape = 'ball' | 'strip'
+
+/** An unreadable/missing bridge is not a default-ball preference or a successful write. */
+function readOverlayEntryStyle(): OverlayEntryShape | undefined {
+  try {
+    const bridge = window.androidBridge
+    if (typeof bridge?.getOverlayEntryStyle !== 'function' || typeof bridge.setOverlayEntryStyle !== 'function') return undefined
+    const stored = bridge.getOverlayEntryStyle()
+    return stored === 'ball' || stored === 'strip' ? stored : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function OverlaySettings() {
+  // 0.13.2 W7：悬浮球开关（壳侧持久化 + overlay 权限引导；未授权返回 false 并自动跳系统设置）。
+  // ST-02：展示值一律以桥回读为准（壳侧 = 偏好 && 权限 && 服务在场），不做乐观置位。
+  const [overlayOn, refreshOverlay] = useShellState<boolean>(readOverlayEnabled)
+  const [overlayMsg, setOverlayMsg] = useState<string | null>(null)
+  const [entryStyle, refreshEntryStyle] = useShellState(readOverlayEntryStyle)
+  const [entryStyleFailed, setEntryStyleFailed] = useState(false)
+
+  // 0.13.2 W7：悬浮球开关（实时查看 AI 工具调用 + 停止）。
+  const toggleOverlay = useCallback((enabled: boolean) => {
+    setOverlayMsg(null)
+    try {
+      const started = window.androidBridge?.setOverlayEnabled?.(enabled) ?? false
+      // ST-02：开关以桥回读为准（权限缺失时壳侧偏好已回落 false），不再乐观置位；
+      // 「返回后自动生效」因此不再成立——必须回前台重读 + 用户重新打开开关。
+      refreshOverlay()
+      if (enabled && !started) {
+        setOverlayMsg(tr('已打开系统授权页；授予后请重新打开本开关', 'The system permission page is open; turn this switch on again after granting.'))
+      } else if (enabled) {
+        setOverlayMsg(tr('悬浮球已开启：任意界面可拖拽；点开面板实时查看工具调用，可一键停止', 'The floating ball is on: drag it anywhere and tap it to watch tool calls and stop them.'))
+      } else {
+        setOverlayMsg(tr('悬浮球已关闭', 'The floating ball is off'))
+      }
+    } catch {
+      setOverlayMsg(tr('应用内连接不可用（悬浮球仅安卓应用内支持）——请重新打开应用后重试', 'The bridge is unavailable; the floating ball only works inside the Android app. Reopen it and try again.'))
+    }
+  }, [refreshOverlay])
+
+  const changeEntryStyle = useCallback((requested: string) => {
+    if (requested !== 'ball' && requested !== 'strip') return
+    setEntryStyleFailed(false)
+    try {
+      const bridge = window.androidBridge
+      if (readOverlayEntryStyle() === undefined || bridge?.setOverlayEntryStyle === undefined) {
+        setEntryStyleFailed(true)
+      } else {
+        bridge.setOverlayEntryStyle(requested)
+        // Read after writing, including refusal/mismatch; never show an optimistic shape.
+        setEntryStyleFailed(readOverlayEntryStyle() !== requested)
+      }
+    } catch {
+      setEntryStyleFailed(true)
+    }
+    refreshEntryStyle()
+  }, [refreshEntryStyle])
+
+  return (
+    <div className="dsh-dev-notify" data-plugin="dev-notify-settings">
+      <div className="dsh-gs-row">
+        <div className="dsh-gs-text">
+          <div className="dsh-gs-title">{tr('悬浮球（任务面板入口）', 'Floating ball (task panel)')}</div>
+          <div className="dsh-gs-desc">
+            {tr('点开可看工具调用并随时停止。', 'Tap to view tool calls and stop them at any time.')}
+          </div>
+        </div>
+        <div className="dsh-gs-control">
+          <Switch checked={overlayOn} onChange={(next) => toggleOverlay(next)} label={tr('悬浮球（任务面板入口）', 'Floating ball (task panel)')} />
+        </div>
+      </div>
+      {overlayMsg !== null && <p className="dsh-dev-hint">{overlayMsg}</p>}
+      <label className="dsh-screen-scope-row" data-overlay-entry-setting>
+        <span>
+          <strong>{tr('新悬浮入口形态', 'New floating entry shape')}</strong>
+          <small>{tr('仅对新悬浮界面生效；此设置不会启用新界面或开启悬浮窗，旧版入口保持不变。', 'Requires the new overlay UI. This setting does not enable it or turn on the overlay; the legacy entry is unchanged.')}</small>
+          <small>{tr('自由球可拖动；贴边后继续向外滑可收成细条，细条向屏内拉出恢复球。', 'Drag the free ball; after reaching either edge, slide farther outward to make a strip. Pull the strip inward to restore the ball.')}</small>
+          {entryStyle === undefined && <small>{tr('当前应用无法读写入口形态，请更新或重新打开应用后重试。', 'The entry shape is unavailable in this app. Update or reopen the app and try again.')}</small>}
+        </span>
+        <select
+          aria-label={tr('新悬浮入口形态', 'New floating entry shape')}
+          disabled={entryStyle === undefined}
+          value={entryStyle ?? ''}
+          onChange={(event) => changeEntryStyle(event.target.value)}
+        >
+          <option value="" disabled>{tr('不可用', 'Unavailable')}</option>
+          <option value="ball">{tr('自由悬浮球', 'Free ball')}</option>
+          <option value="strip">{tr('边缘细条', 'Edge strip')}</option>
+        </select>
+      </label>
+      {entryStyleFailed && <p role="status" className="dsh-dev-hint">{tr('入口形态未保存，请重新打开应用后重试。', 'The entry shape was not saved. Reopen the app and try again.')}</p>}
     </div>
   )
 }
@@ -347,14 +476,11 @@ export function NotifySettingsRow() {
  * @returns 该设置分区的内容列。
  */
 export function NotifySettingsSection(_props: PropsRuntime<'settings.section'>) {
+  const [, refreshLanguage] = useState(0)
+  useEffect(() => observeDocumentLanguage(() => refreshLanguage(revision => revision + 1)), [])
   return (
-    <section className="dsh-screen-control-card" aria-labelledby="dsh-notify-title">
-      <header className="dsh-screen-control-header">
-        <span>
-          <strong id="dsh-notify-title">通知</strong>
-          <small>任务汇报、向你提问与授权请求的提醒方式；模型不能自行更改这里的任何设置。</small>
-        </span>
-      </header>
+    <section data-dsh-apk-settings="page" aria-label={tr('通知', 'Notifications')}>
+      <OverlaySettings />
       <NotifySettingsRow />
     </section>
   )

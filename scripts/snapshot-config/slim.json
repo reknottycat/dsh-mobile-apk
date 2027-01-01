@@ -1,5 +1,131 @@
 {
   "$comment": "快照瘦身清单（体积审计 2026-08-23/09-07）。node-pty prebuilds：win32/darwin 纯死重（Android 永不加载，含 ~52MB .pdb）；reflinkGlobs：pnpm standalone 跨平台 reflink .node（glob 在双引号内不被 shell 展开——删除必须走 find -name）；misplacedDirs：relocate-snapshot 错位产物（usr/data/data/com.termux 子树，PATH 不会搜到）；orphanGlobalNodePackages：global node_modules 中没有任何消费者、而引擎内嵌副本仍保留的重复包；sourcemapDelete：全树 .map（上游包 35.2MB raw，生产不调试源码）。 treeDelete：整树删除（相对 stage/root 的路径）——用于 man 手册页这类整目录死重；extensionDelete：某子树内按扩展名删除（root 相对 stage/root）——用于引擎子树的 .d.ts 类型声明。两者都是**清单驱动**的通用裁剪步（此前只有 sourcemapDelete 一条硬编码特例），由 check-snapshot-builder-output 守「无死键」。 engineStalePackages = 基座引擎树里带出的**上一代**包（登记表没有、闭包到不了）：构建期剔除，check-engine-overlay 反向断言其缺席；若上游将来重新引入同名包，构建会主动中止并要求把该条从这里删掉。 platformDeadPackages=来源链专用：完整 pnpm deploy 在 Linux CI 上按**宿主平台**解析 optional 依赖，把 linux-x64/arm64 的原生载荷一并装进引擎树（正常链从设备基座出发故不含它们）。实测占 1.07 GB。",
+  "retiredWebSeed": {
+    "sha256": "e6f2386f91d33e1c8003211027adcf49640a31c2bf481ee8497003fda3d0fa2b",
+    "pnpm": {
+      "name": "dsh-code-diff-viewer",
+      "id": "dsh-code-diff-viewer@https://codeload.github.com/kelai141/dsh-code-diff-viewer/tar.gz/981ec7849939cc0c480446feba1aa2970defdfcf",
+      "store": "dsh-code-diff-viewer@https+++codeload.github.com+kelai141+dsh-code-diff-viewer+tar.gz+9_d73d0005f3e12f909f53060d8b9d6272",
+      "lockBefore": "0d20ee32674ea9e09529e51693066e75ed29657fb8ab4e2a70550a4c05cfb071",
+      "lockAfter": "8fb26893dd246eed0b689b95bb119612c682b9bfb6e39f07a92e1d0cf51f0998"
+    },
+    "entries": [
+      "@fast-csv/format",
+      "@fast-csv/parse",
+      "@joplin/turndown-plugin-gfm",
+      "@mixmark-io/domino",
+      "@types/node",
+      "@xmldom/xmldom",
+      "LICENSE",
+      "README.md",
+      "README.zh.md",
+      "archiver",
+      "archiver-utils",
+      "argparse",
+      "async",
+      "balanced-match",
+      "base64-js",
+      "big-integer",
+      "binary",
+      "bl",
+      "bluebird",
+      "bmp-js",
+      "brace-expansion",
+      "buffer",
+      "buffer-crc32",
+      "buffer-indexof-polyfill",
+      "buffers",
+      "chainsaw",
+      "compress-commons",
+      "concat-map",
+      "cordis.patch.yml",
+      "core-util-is",
+      "crc-32",
+      "crc32-stream",
+      "dayjs",
+      "dingbat-to-unicode",
+      "dsh-attachment-formats",
+      "duck",
+      "duplexer2",
+      "end-of-stream",
+      "exceljs",
+      "fast-csv",
+      "fs-constants",
+      "fs.realpath",
+      "fstream",
+      "glob",
+      "graceful-fs",
+      "idb-keyval",
+      "ieee754",
+      "immediate",
+      "inflight",
+      "inherits",
+      "is-electron",
+      "is-url",
+      "isarray",
+      "jszip",
+      "lazystream",
+      "lib",
+      "lie",
+      "listenercount",
+      "lodash.defaults",
+      "lodash.difference",
+      "lodash.escaperegexp",
+      "lodash.flatten",
+      "lodash.groupby",
+      "lodash.isboolean",
+      "lodash.isequal",
+      "lodash.isfunction",
+      "lodash.isnil",
+      "lodash.isplainobject",
+      "lodash.isundefined",
+      "lodash.union",
+      "lodash.uniq",
+      "lop",
+      "mammoth",
+      "minimatch",
+      "minimist",
+      "mkdirp",
+      "node-fetch",
+      "normalize-path",
+      "once",
+      "opencollective-postinstall",
+      "option",
+      "package.json",
+      "pako",
+      "path-is-absolute",
+      "pdfjs-dist",
+      "process-nextick-args",
+      "readable-stream",
+      "readdir-glob",
+      "regenerator-runtime",
+      "rimraf",
+      "safe-buffer",
+      "saxes",
+      "setimmediate",
+      "sprintf-js",
+      "string_decoder",
+      "tar-stream",
+      "tesseract.js",
+      "tesseract.js-core",
+      "tmp",
+      "tr46",
+      "traverse",
+      "turndown",
+      "underscore",
+      "unzipper",
+      "util-deprecate",
+      "uuid",
+      "wasm-feature-detect",
+      "webidl-conversions",
+      "whatwg-url",
+      "wrappy",
+      "xmlbuilder",
+      "xmlchars",
+      "zip-stream",
+      "zlibjs"
+    ]
+  },
   "nodePtyPrebuilds": [
     "win32-arm64",
     "win32-x64",
@@ -19,15 +145,136 @@
   "sourcemapDelete": true,
   "treeDelete": [
     {
+      "path": "usr/lib/node_modules/@deepseek-ai/dsh/node_modules/@mixmark-io/domino/test",
+      "reason": "Domino 开发文件，保留运行时实现和许可"
+    },
+    {
+      "path": "usr/lib/node_modules/@deepseek-ai/dsh/node_modules/@mixmark-io/domino/.yarn",
+      "reason": "Domino 开发文件，保留运行时实现和许可"
+    },
+    {
       "path": "usr/share/man",
       "reason": "man 手册页：设备上无任何消费者（无 man 浏览路径），整树删除同时降字节/条目/符号链接三个维度"
+    },
+    {
+      "path": "usr/share/cmake-4.4/Help",
+      "reason": "当前双 ABI 基座不带 cmake、ctest 或 cpack 命令。只去掉 4.4 离线帮助，保留 Modules、Templates 和许可"
+    },
+    {
+      "path": "usr/libexec/installed-tests/termux-exec",
+      "reason": "Termux Exec 自测程序和夹具，不进入 Android 运行时。删后再生成 shebang 清单"
+    },
+    {
+      "path": "usr/libexec/installed-tests/termux-core",
+      "reason": "Termux Core 自测程序和夹具，保留实际命令及运行库"
+    },
+    {
+      "path": "usr/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-experimental-inspector/lib/devtools",
+      "reason": "Inspector DevTools 静态前端资源包（约 22.95 MiB，含 Lighthouse worker ~8.78 MiB）：默认 web/headless profile 不启用 experimental-inspector，避免常驻快照体积膨胀"
+    }
+  ],
+  "reviewedPackages": [
+    {
+      "name": "openai",
+      "version": "7.59.0",
+      "sha256": "b1a12945644aa3cc6ab13ec231f2608f1ea4ac2012d8467ec83c2d7cf7307773",
+      "sources": true
+    },
+    {
+      "name": "@anthropic-ai/sdk",
+      "version": "0.129.0",
+      "sha256": "e4097590cdc35808ddd31f9c8b2dd73e26044ac5616b2ebbe39bf605f76931aa",
+      "sources": true
+    },
+    {
+      "name": "@modelcontextprotocol/client",
+      "version": "2.2.0",
+      "sha256": "cbaee2ec850b36750e4e66927d7b0968b362d0feb20bde408183ded9e6b88e6b"
+    },
+    {
+      "name": "@modelcontextprotocol/core",
+      "version": "2.2.0",
+      "sha256": "f8d5a5a7b9237c6287a915d9788a455cf0be3281e8c3c3e18d3d504e64913682"
+    },
+    {
+      "name": "@modelcontextprotocol/server",
+      "version": "2.2.0",
+      "sha256": "64bdf08a913dd74fe4aad58b70bdd66b0027140121e35230130a637db72ac074"
+    },
+    {
+      "name": "typebox",
+      "version": "1.3.27",
+      "sha256": "06989552a54d4797083b9437403dac8abef4e2b563274cbd4aa82e4d97731451"
+    },
+    {
+      "name": "zod",
+      "version": "4.6.6",
+      "sha256": "a2ed12b934f36fc0244d8231a1789c281b575f2681b7a88820459050f2780eeb",
+      "tests": true
+    },
+    {
+      "name": "sharp",
+      "version": "0.35.5",
+      "sha256": "1fab8e40ed17b9d1e9d176e1781db316b5e07657d361219314f2256d01b429fc"
+    },
+    {
+      "name": "fflate",
+      "version": "0.8.3",
+      "sha256": "6289307cc6551206adf81b5236d29dbaf6ef47a21ec6d514cc1faf2ab14f260a"
+    }
+  ],
+  "hoistedDedup": [
+    {
+      "package": "zod",
+      "expectedVersion": "4.6.6",
+      "hosts": [
+        "@deepseek-ai/dsh-action-cards",
+        "@deepseek-ai/dsh-creation-recommendations",
+        "@deepseek-ai/dsh-experimental-liveshare",
+        "@deepseek-ai/dsh-plugin-recommendations"
+      ]
     }
   ],
   "extensionDelete": [
     {
+      "root": "usr/lib/node_modules/@deepseek-ai/dsh/node_modules/node-pty/third_party/conpty",
+      "ext": ".dll",
+      "reason": "Windows ConPTY 二进制或调试符号，保留许可与 Android PTY"
+    },
+    {
+      "root": "usr/lib/node_modules/@deepseek-ai/dsh/node_modules/node-pty/third_party/conpty",
+      "ext": ".exe",
+      "reason": "Windows ConPTY 二进制或调试符号，保留许可与 Android PTY"
+    },
+    {
+      "root": "usr/lib/node_modules/@deepseek-ai/dsh/node_modules/node-pty/third_party/conpty",
+      "ext": ".pdb",
+      "reason": "Windows ConPTY 二进制或调试符号，保留许可与 Android PTY"
+    },
+    {
       "root": "usr/lib/node_modules/@deepseek-ai/dsh",
       "ext": ".d.ts",
       "reason": "引擎子树类型声明：Node 运行期执行的是 lib/*.js，.d.ts 不参与执行；全树扫「.js 用 require/import 拉 .ts 说明符」= 0 命中"
+    },
+    {
+      "root": "usr",
+      "ext": ".pfx",
+      "reason": "PKCS#12 密钥库容器：Android 运行期零消费者（无 Windows/Java 签名路径），且实测快照内 usr/share/cmake-*/Templates/Windows/Windows_TemporaryKey.pfx 是含私钥袋的真容器（openssl pkcs12 -info 显示 Shrouded Keybag，空口令可导出），违反「快照不含私钥」的承诺"
+    },
+    {
+      "root": "usr",
+      "ext": ".p12",
+      "reason": "同上：PKCS#12 密钥库的另一种扩展名，Android 无消费者；抛同一类私钥泄漏"
+    },
+    {
+      "root": "usr",
+      "ext": ".coveralls.yml",
+      "reason": "Coveralls CI 凭据文件：Android 运行期零消费者。实测 debug 包自带 .coveralls.yml 内含 repo_token（真 token 字符串），随 npm 包公开分发但不是我们的凭据；按「快照不含凭据」的承诺一并剔除，不靠豁免文字过关"
+    },
+    {
+      "root": "usr",
+      "ext": ".coveralls.yaml",
+      "reason": "同上：Coveralls 凭据文件的另一种扩展名"
     }
   ],
   "engineStalePackages": [
@@ -50,6 +297,136 @@
       "name": "@deepseek-ai/dsh-workflow-worker-thread",
       "lastSeenVersion": "0.1.1-rc.2",
       "reason": "同上"
+    },
+    {
+      "name": "@deepseek-ai/dsh-subagent-in-process-driver",
+      "lastSeenVersion": "0.2.0-rc.2",
+      "reason": "上游 0.2.1-rc.2 整包删除（packages/subagent/subagent-in-process-driver 目录已删）；基座引擎树仍带出它，overlay 不认 ⇒ 按 0.14.2 残留剔除口径登记"
+    },
+    {
+      "name": "@deepseek-ai/dsh-client-ui-settings-plugin-inventory",
+      "lastSeenVersion": "0.1.1-rc.2",
+      "reason": "Retired from the locked DSH 0.3.0-rc.2 closure."
+    },
+    {
+      "name": "@deepseek-ai/dsh-client-ui-settings-plugins",
+      "lastSeenVersion": "0.1.1-rc.2",
+      "reason": "Retired from the locked DSH 0.3.0-rc.2 closure."
+    },
+    {
+      "name": "@smithy/is-array-buffer",
+      "lastSeenVersion": "2.2.0",
+      "reason": "Retired from the locked DSH 0.3.0-rc.2 closure."
+    },
+    {
+      "name": "@smithy/util-utf8",
+      "lastSeenVersion": "2.3.0",
+      "reason": "Retired from the locked DSH 0.3.0-rc.2 closure."
+    },
+    {
+      "name": "@smithy/util-buffer-from",
+      "lastSeenVersion": "2.2.0",
+      "reason": "Retired from the locked DSH 0.3.0-rc.2 closure."
+    },
+    {
+      "name": "@aws-sdk/util-locate-window",
+      "lastSeenVersion": "3.965.10",
+      "reason": "Retired from the locked DSH 0.3.0-rc.2 closure."
+    },
+    {
+      "name": "@aws-crypto/sha256-browser",
+      "lastSeenVersion": "5.2.0",
+      "reason": "Retired from the locked DSH 0.3.0-rc.2 closure."
+    },
+    {
+      "name": "@aws-crypto/supports-web-crypto",
+      "lastSeenVersion": "5.2.0",
+      "reason": "Retired from the locked DSH 0.3.0-rc.2 closure."
+    },
+    {
+      "name": "@aws-crypto/util",
+      "lastSeenVersion": "5.2.0",
+      "reason": "Retired from the locked DSH 0.3.0-rc.2 closure."
+    },
+    {
+      "name": "@aws-crypto/sha256-js",
+      "lastSeenVersion": "5.2.0",
+      "reason": "Retired from the locked DSH 0.3.0-rc.2 closure."
+    },
+    {
+      "name": "@deepseek-ai/dsh-cua-bundle",
+      "lastSeenVersion": "0.3.0-rc.1",
+      "reason": "Retired from the locked DSH 0.3.0-rc.2 closure."
+    },
+    {
+      "name": "@deepseek-ai/dsh-agent-tool-presentation",
+      "lastSeenVersion": "0.3.0-rc.2",
+      "reason": "Removed upstream and no longer referenced by the locked DSH 0.4.0-rc.1 runtime."
+    },
+    {
+      "name": "@deepseek-ai/dsh-client-ui-workflow-run",
+      "lastSeenVersion": "0.3.0-rc.2",
+      "reason": "Removed upstream and no longer referenced by the locked DSH 0.4.0-rc.1 runtime."
+    },
+    {
+      "name": "@deepseek-ai/dsh-experimental-ralph-bundle",
+      "lastSeenVersion": "0.3.0-rc.2",
+      "reason": "Removed upstream and no longer referenced by the locked DSH 0.4.0-rc.1 runtime."
+    },
+    {
+      "name": "@deepseek-ai/dsh-tool-exec-host",
+      "lastSeenVersion": "0.3.0-rc.2",
+      "reason": "Removed upstream and no longer referenced by the locked DSH 0.4.0-rc.1 runtime."
+    },
+    {
+      "name": "@deepseek-ai/dsh-tool-ralph",
+      "lastSeenVersion": "0.3.0-rc.2",
+      "reason": "Removed upstream and no longer referenced by the locked DSH 0.4.0-rc.1 runtime."
+    },
+    {
+      "name": "@deepseek-ai/dsh-tool-workflow",
+      "lastSeenVersion": "0.3.0-rc.2",
+      "reason": "Removed upstream and no longer referenced by the locked DSH 0.4.0-rc.1 runtime."
+    },
+    {
+      "name": "@deepseek-ai/dsh-workflow",
+      "lastSeenVersion": "0.3.0-rc.2",
+      "reason": "Removed upstream and no longer referenced by the locked DSH 0.4.0-rc.1 runtime."
+    },
+    {
+      "name": "@deepseek-ai/dsh-workflow-ptc",
+      "lastSeenVersion": "0.3.0-rc.2",
+      "reason": "Removed upstream and no longer referenced by the locked DSH 0.4.0-rc.1 runtime."
+    },
+    {
+      "name": "acorn-walk",
+      "lastSeenVersion": "8.3.5",
+      "reason": "Removed from ptc-runtime-node and absent from the upstream lockfile."
+    },
+    {
+      "name": "@deepseek-ai/dsh-client-runtime",
+      "lastSeenVersion": "0.1.1-rc.2",
+      "reason": "旧基座残留。上游 0.4.0-rc.1 的运行时依赖、装配行和 Android 插件产物均不再引用该包。"
+    },
+    {
+      "name": "@deepseek-ai/dsh-host-apiproxy",
+      "lastSeenVersion": "0.1.1-rc.2",
+      "reason": "旧基座残留。上游 0.4.0-rc.1 的运行时依赖、装配行和 Android 插件产物均不再引用该包。"
+    },
+    {
+      "name": "@deepseek-ai/dsh-tool-subagent-report",
+      "lastSeenVersion": "0.1.1-rc.2",
+      "reason": "旧基座残留。上游 0.4.0-rc.1 的运行时依赖、装配行和 Android 插件产物均不再引用该包。"
+    },
+    {
+      "name": "@deepseek-ai/dsh-agent-presets",
+      "lastSeenVersion": "0.1.1-rc.2",
+      "reason": "双 ABI 旧基座残留。旧 agent-presets 依赖 invariants，当前预设由 agent-preset 和 web-app 提供，两者均不依赖旧包。"
+    },
+    {
+      "name": "@deepseek-ai/dsh-invariants",
+      "lastSeenVersion": "0.1.1-rc.2",
+      "reason": "双 ABI 旧基座残留。旧 agent-presets 依赖 invariants，当前预设由 agent-preset 和 web-app 提供，两者均不依赖旧包。"
     }
   ],
   "platformDeadPackages": [

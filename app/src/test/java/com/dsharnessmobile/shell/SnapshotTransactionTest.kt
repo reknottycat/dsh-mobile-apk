@@ -1,6 +1,7 @@
 package com.dsharnessmobile.shell
 
 import java.io.File
+import java.io.IOException
 import java.nio.file.Files
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -12,6 +13,78 @@ import org.junit.Test
 class SnapshotTransactionTest {
 
   private val preserved = setOf("sessions", "settings.yaml", ".credentials.yaml")
+
+  @Test fun serviceRecoversBetweenUsrRenamesBeforeTestingNodeReadiness() {
+    val files = tempDir()
+    try {
+      val stage = SnapshotTransaction.stageRoot(files)
+      val previous = SnapshotTransaction.previousRoot(files)
+      writeRuntime(stage, "new-node", "new-profile")
+      val node = File(files, "usr/bin/node")
+      File(previous, "usr/bin").mkdirs()
+      File(previous, "usr/bin/node").writeText("old-node")
+      SnapshotTransaction.writeMarker(files,
+        SnapshotTransaction.Marker(SnapshotTransaction.Phase.SWAPPING, "fp1", 1L, listOf("usr")))
+      assertFalse(node.exists())
+      val result = SnapshotTransaction.recover(files, stage, File(files, "usr"), File(files, "home"))
+      assertEquals(SnapshotTransaction.Outcome.ROLLED_BACK, result.outcome)
+      assertEquals("old-node", node.readText())
+      assertNull(SnapshotTransaction.readMarker(files))
+
+      val path = "src/main/java/com/dsharnessmobile/shell/EngineService.kt"
+      val startup = listOf(File(path), File("app", path)).first { it.isFile }.readText()
+        .substringAfter("private fun ensureEngine(epoch:").substringBefore("private fun watchdogTick(")
+      val recovery = startup.indexOf("engineManager.recoverInterruptedRefresh()")
+      val ready = startup.indexOf("engineManager.engineReady")
+      assertTrue(recovery in 0 until ready)
+      assertTrue(startup.substring(recovery, ready).contains("if (!isEpochCurrent(epoch)) return"))
+      assertTrue(ready < startup.indexOf("WatchdogV2.acquireWakeLock"))
+    } finally {
+      SnapshotFs.deletePath(files)
+    }
+  }
+
+  @Test
+  fun failedAtomicTextPublicationKeepsOldBytes() {
+    val dir = tempDir()
+    try {
+      val target = File(dir, "package.json")
+      val original = File(dir, "original.json")
+      val old = "{\"用户\":\"旧配置\"}\n".toByteArray(Charsets.UTF_8)
+      original.writeBytes(old)
+      Files.copy(original.toPath(), target.toPath())
+      var calls = 0
+      try {
+        SnapshotTransaction.writeTextAtomic(target, "{\"new\":true}", "fixture", publish = { temporary, live ->
+          calls++
+          assertTrue(old.contentEquals(live.readBytes()))
+          assertEquals("{\"new\":true}", temporary.readText())
+          false
+        }) { org.json.JSONObject(it) }
+        throw AssertionError("发布失败必须中止")
+      } catch (error: SnapshotFsException) {
+        assertEquals(CODE_ATOMIC_WRITE, error.code)
+      }
+      assertEquals(1, calls)
+      assertTrue("替换失败不得截断旧配置", old.contentEquals(target.readBytes()))
+      assertFalse("失败后不得留下本次临时文件", dir.listFiles().orEmpty().any { it.name.endsWith(".tmp") })
+    } finally { dir.deleteRecursively() }
+  }
+
+  @Test
+  fun atomicTextPublicationPublishesCompleteValidatedContent() {
+    val dir = tempDir()
+    try {
+      val target = File(dir, "package.json").apply { writeText("{\"old\":true}") }
+      SnapshotTransaction.writeTextAtomic(target, "{\"new\":true}", "fixture") { org.json.JSONObject(it) }
+      assertEquals("{\"new\":true}", target.readText())
+      try {
+        SnapshotTransaction.writeTextAtomic(target, "{broken", "fixture") { org.json.JSONObject(it) }
+        throw AssertionError("非法 JSON 必须被拒绝")
+      } catch (_: org.json.JSONException) { }
+      assertEquals("{\"new\":true}", target.readText())
+    } finally { dir.deleteRecursively() }
+  }
 
   @Test
   fun activatesFactoryEntriesAndNeverTouchesUserData() {
@@ -48,6 +121,39 @@ class SnapshotTransactionTest {
       assertFalse(SnapshotFs.exists(SnapshotTransaction.previousRoot(filesDir)))
       assertFalse(SnapshotFs.exists(stage))
       assertNull(SnapshotTransaction.readMarker(filesDir))
+    } finally {
+      SnapshotFs.deletePath(filesDir)
+    }
+  }
+
+  @Test
+  fun preservesUnknownDshDataOnFactoryCollisionAndSeedsMissingEntries() {
+    val filesDir = tempDir()
+    try {
+      val live = File(filesDir, "live").apply { mkdirs() }
+      val stage = SnapshotTransaction.stageRoot(filesDir)
+      writeRuntime(live, "old-node", "old-profile")
+      writeRuntime(stage, "new-node", "new-profile")
+      File(live, "home/.dsh/user-extension.json").writeText("user-value")
+      File(stage, "home/.dsh/user-extension.json").writeText("factory-value")
+      File(stage, "home/.dsh/new-factory-seed.json").writeText("seed-value")
+      val entries = mutableListOf<String>()
+
+      SnapshotTransaction.swap(
+        filesDir = filesDir,
+        stagedRoot = stage,
+        usrDir = File(live, "usr"),
+        homeDir = File(live, "home"),
+        preservedNames = preserved,
+        fingerprint = "fp1",
+        startedAt = 1L,
+        onEntry = entries::add,
+      )
+
+      assertEquals("user-value", File(live, "home/.dsh/user-extension.json").readText())
+      assertEquals("seed-value", File(live, "home/.dsh/new-factory-seed.json").readText())
+      assertTrue(entries.contains("保留未分类DSH数据 user-extension.json"))
+      SnapshotTransaction.finish(filesDir)
     } finally {
       SnapshotFs.deletePath(filesDir)
     }
@@ -407,7 +513,7 @@ class SnapshotTransactionTest {
       SnapshotFs.createDirectories(stage)
       SnapshotTransaction.writeMarker(
         filesDir,
-        SnapshotTransaction.Marker(SnapshotTransaction.Phase.SWAPPING, "fp1", 1L, listOf("usr")),
+        SnapshotTransaction.Marker(SnapshotTransaction.Phase.SWAPPING, "fp1", 1L, listOf("usr"), created = setOf("usr")),
       )
 
       SnapshotTransaction.recover(filesDir, stage, File(live, "usr"), File(live, "home"))
@@ -482,7 +588,7 @@ class SnapshotTransactionTest {
       SnapshotFs.createDirectories(stage)
       SnapshotTransaction.writeMarker(
         filesDir,
-        SnapshotTransaction.Marker(SnapshotTransaction.Phase.SWAPPING, "fp2", 1L, listOf("usr")),
+        SnapshotTransaction.Marker(SnapshotTransaction.Phase.SWAPPING, "fp2", 1L, listOf("usr"), created = setOf("usr")),
       )
 
       val recovery = SnapshotTransaction.recover(filesDir, stage, File(live, "usr"), File(live, "home"))
@@ -497,15 +603,18 @@ class SnapshotTransactionTest {
   }
 
   @Test
-  fun treatsAnUnreadableMarkerAsAnInterruptedSwap() {
+  fun unknownMarkerPhaseFailsClosedAndPreservesTheJournal() {
     val filesDir = tempDir()
     try {
       SnapshotTransaction.markerFile(filesDir).writeText("phase=NOT_A_PHASE\nfingerprint=\n")
 
       val marker = SnapshotTransaction.readMarker(filesDir)
 
-      assertEquals(SnapshotTransaction.Phase.SWAPPING, marker?.phase)
+      assertEquals(SnapshotTransaction.Phase.UNKNOWN, marker?.phase)
       assertTrue(marker!!.moved.isEmpty())
+      val recovery = SnapshotTransaction.recover(filesDir, SnapshotTransaction.stageRoot(filesDir), File(filesDir, "usr"), File(filesDir, "home"))
+      assertEquals(SnapshotTransaction.Outcome.ROLLBACK_FAILED, recovery.outcome)
+      assertTrue(SnapshotTransaction.markerFile(filesDir).exists())
     } finally {
       SnapshotFs.deletePath(filesDir)
     }
@@ -540,7 +649,9 @@ class SnapshotTransactionTest {
       val merged = livePatch.readText()
       assertFalse("旧版遗留的 ui-layout disable 必须被纠正（#214 规格断言）", merged.contains("ui-layout"))
       assertTrue("live 既有工厂块保留", merged.contains("shell-termux"))
-      assertTrue("live 缺失的工厂块照旧追加", merged.contains("android-manage"))
+      // 这份夹具的工厂块里恰好是已退役的 android-manage：追加后立刻被退役清理摘掉，
+      // 因此这里断言的是「工厂新增的**未退役**块照旧追加」，不再拿退役条目当追加证据。
+      assertTrue("live 缺失的工厂块照旧追加", merged.contains("bash-sandbox"))
       assertTrue("纠正必须留说明（供升级现场追溯）", notes.any { it.contains("ui-layout") })
       SnapshotTransaction.finish(filesDir)
     } finally {
@@ -644,6 +755,198 @@ class SnapshotTransactionTest {
     } finally {
       SnapshotFs.deletePath(filesDir)
     }
+  }
+
+  @Test
+  fun rollbackCanResumeAfterCompensationAndAfterFinalCleanupWithoutLosingAnyOriginal() {
+    val root = tempDir()
+    try {
+      val stage = SnapshotTransaction.stageRoot(root)
+      val usr = File(root, "usr")
+      val home = File(root, "home")
+      writeRuntime(root, "old-node", "old-profile")
+      writeRuntime(stage, "new-node", "new-profile")
+      val dsh = File(home, ".dsh")
+      val profiles = File(dsh, "profiles")
+      val web = File(profiles, "web")
+      val originals = mutableMapOf<File, String>()
+      for (name in SnapshotUserData.preservedNames) {
+        originals[File(dsh, name)] = "global-$name"
+        originals[File(web, name)] = "web-$name"
+      }
+      originals[File(web, ".pre-user")] = "older recovery"
+      originals[File(profiles, "custom/.pre-cache/a.txt")] = "custom recovery"
+      originals[File(profiles, "custom/asset.txt")] = "user asset"
+      originals.forEach { (file, data) -> file.parentFile!!.mkdirs(); file.writeText(data) }
+      val thrown = runCatching {
+        SnapshotTransaction.swap(root, stage, usr, home, SnapshotUserData.preservedNames.toSet(),
+          "target", 13L, onEntry = { if (it.contains("(merged")) throw IOException("crash after merge") })
+      }.exceptionOrNull()
+      assertEquals("crash after merge", thrown?.message)
+      val marker = SnapshotTransaction.readMarker(root)!!
+      assertTrue(SnapshotTransaction.rollback(root, stage, usr, home, marker).ok)
+      val done = SnapshotTransaction.readMarker(root)!!
+      assertTrue(done.rollbackComplete)
+      assertTrue(done.restored.containsAll(done.moved))
+      // 模拟已恢复全部文件、尚未清 marker 时被杀，再连续启动两次。
+      for (expected in listOf(SnapshotTransaction.Outcome.ROLLED_BACK, SnapshotTransaction.Outcome.NONE)) {
+        assertEquals(expected, SnapshotTransaction.recover(root, stage, usr, home).outcome)
+        assertEquals("old-node", File(usr, "bin/node").readText())
+        assertEquals("old-profile", File(web, "cordis.yml").readText())
+        originals.forEach { (file, data) -> assertEquals(file.path, data, file.readText()) }
+        assertEquals(listOf(".pre-user"), web.list()!!.filter { it.startsWith(".pre-") })
+      }
+    } finally {
+      SnapshotFs.deletePath(root)
+    }
+  }
+
+  @Test
+  fun firstRenameWindowIsSafeForFreshInstallAndUpgrade() {
+    for (upgrade in listOf(true, false)) for (recorded in listOf(true, false)) {
+      val root = tempDir()
+      try {
+        val stage = SnapshotTransaction.stageRoot(root)
+        writeRuntime(stage, "new", "new")
+        if (upgrade) writeRuntime(root, "old", "old")
+        SnapshotTransaction.previousRoot(root).mkdirs()
+        val moved = if (recorded) listOf("usr") else emptyList()
+        SnapshotTransaction.writeMarker(root, SnapshotTransaction.Marker(SnapshotTransaction.Phase.SWAPPING,
+          "next", 1L, moved, created = if (upgrade) emptySet() else moved.toSet()))
+        val result = SnapshotTransaction.recover(root, stage, File(root, "usr"), File(root, "home"))
+        assertEquals(SnapshotTransaction.Outcome.ROLLED_BACK, result.outcome)
+        if (upgrade) assertEquals("old", File(root, "usr/bin/node").readText())
+        else assertFalse(File(root, "usr").exists())
+        assertNull(SnapshotTransaction.readMarker(root))
+      } finally {
+        SnapshotFs.deletePath(root)
+      }
+    }
+  }
+
+  @Test
+  fun interruptedRenameBackIsAcknowledgedButMissingLegacyEvidenceBlocksRecovery() {
+    for (intent in listOf(null, "usr")) {
+      val root = tempDir()
+      try {
+        writeRuntime(root, "original", "original")
+        val stage = SnapshotTransaction.stageRoot(root)
+        SnapshotTransaction.previousRoot(root).mkdirs()
+        SnapshotTransaction.writeMarker(root, SnapshotTransaction.Marker(SnapshotTransaction.Phase.SWAPPING,
+          "next", 1L, listOf("usr"), restoring = intent))
+        val result = SnapshotTransaction.recover(root, stage, File(root, "usr"), File(root, "home"))
+        assertEquals(if (intent == null) SnapshotTransaction.Outcome.ROLLBACK_FAILED
+          else SnapshotTransaction.Outcome.ROLLED_BACK, result.outcome)
+        assertEquals(intent == null, SnapshotTransaction.readMarker(root) != null)
+        assertEquals("original", File(root, "usr/bin/node").readText())
+      } finally {
+        SnapshotFs.deletePath(root)
+      }
+    }
+  }
+
+  @Test
+  fun identicalProfilesStayInPlaceAndSuccessfulMergeKeepsExistingPreFiles() {
+    val root = tempDir()
+    try {
+      val stage = SnapshotTransaction.stageRoot(root)
+      writeRuntime(root, "old-node", "same")
+      writeRuntime(stage, "new-node", "same")
+      val original = File(root, "home/.dsh/profiles/web/cordis.yml")
+      val pre = File(original.parentFile, ".pre-keep").apply { writeText("prior") }
+      original.setLastModified(100_000L)
+      val stamp = original.lastModified()
+      SnapshotTransaction.swap(root, stage, File(root, "usr"), File(root, "home"), preserved, "next", 2L)
+      assertEquals(stamp, original.lastModified())
+      assertEquals("same", original.readText())
+      assertEquals("prior", pre.readText())
+      SnapshotTransaction.finish(root)
+      assertEquals("prior", pre.readText())
+    } finally {
+      SnapshotFs.deletePath(root)
+    }
+  }
+
+  @Test
+  fun onlyOwnedOnlineProbationCanStartWithAnUnsettledJournal() {
+    val marker = SnapshotTransaction.Marker(SnapshotTransaction.Phase.SWAPPED, "archive", 1L,
+      purpose = SnapshotTransaction.Purpose.ONLINE_UPDATE)
+    assertFalse(SnapshotTransaction.blocksRuntimeStart(null, false, false))
+    assertFalse(SnapshotTransaction.blocksRuntimeStart(marker, true, true))
+    assertTrue(SnapshotTransaction.blocksRuntimeStart(marker, false, true))
+    assertTrue(SnapshotTransaction.blocksRuntimeStart(null, true, false))
+    assertTrue(SnapshotTransaction.blocksRuntimeStart(marker, true, false))
+    assertTrue(SnapshotTransaction.blocksRuntimeStart(marker.copy(phase = SnapshotTransaction.Phase.SWAPPING), true, true))
+    assertTrue(SnapshotTransaction.blocksRuntimeStart(marker.copy(purpose = SnapshotTransaction.Purpose.FACTORY), true, true))
+  }
+
+  @Test
+  fun unresolvedRollbackRejectsSwapAndResidueReclaimWithoutTouchingLiveOrOriginals() {
+    val root = tempDir()
+    try {
+      val stage = SnapshotTransaction.stageRoot(root)
+      val previous = SnapshotTransaction.previousRoot(root)
+      val live = File(root, "live").apply { writeText("obstruction") }
+      writeRuntime(stage, "next", "next")
+      File(previous, "usr/bin/node").apply { parentFile!!.mkdirs(); writeText("only original") }
+      SnapshotTransaction.writeMarker(root, SnapshotTransaction.Marker(SnapshotTransaction.Phase.SWAPPING,
+        "failed", 1L, listOf("usr")))
+      val usr = File(live, "usr")
+      val home = File(live, "home")
+      val failed = SnapshotTransaction.recover(root, stage, usr, home)
+      assertEquals(SnapshotTransaction.Outcome.ROLLBACK_FAILED, failed.outcome)
+      val journal = SnapshotTransaction.readMarker(root)
+      assertTrue(SnapshotTransaction.reclaimResidue(root).isEmpty())
+      assertTrue(runCatching {
+        SnapshotTransaction.swap(root, stage, usr, home, preserved, "unrelated", 2L)
+      }.exceptionOrNull() is IOException)
+      assertEquals(journal, SnapshotTransaction.readMarker(root))
+      assertEquals("only original", File(previous, "usr/bin/node").readText())
+      assertEquals("next", File(stage, "usr/bin/node").readText())
+      assertEquals("obstruction", live.readText())
+    } finally {
+      SnapshotFs.deletePath(root)
+    }
+  }
+
+  @Test
+  fun shortProfilePublicationKeepsOriginalAndPermissions() {
+    val root = tempDir()
+    try {
+      val source = File(root, "new").apply { writeText("complete") }
+      val target = File(root, "old").apply { writeText("original") }
+      val executable = target.canExecute()
+      val failed = runCatching {
+        SnapshotTransaction.publishProfileFile(source, target) { _, output -> output.writeText("cut") }
+      }
+      assertTrue(failed.exceptionOrNull() is IOException)
+      assertEquals("original", target.readText())
+      assertEquals(executable, target.canExecute())
+      assertEquals(setOf("new", "old"), root.list()!!.toSet())
+    } finally {
+      SnapshotFs.deletePath(root)
+    }
+  }
+
+  @Test
+  fun repairRequiresConfirmedStopAndVerificationBeforePublishingTheFingerprint() {
+    fun source(name: String): String {
+      val relative = "src/main/java/com/dsharnessmobile/shell/$name.kt"
+      return listOf(File(relative), File("app", relative)).first { it.isFile }.readText()
+    }
+    val repair = source("RepairTools").substringAfter("private fun refreshRuntime(").substringBefore("private fun finish(")
+    assertTrue(repair.indexOf("if (!stopped)") in 1 until repair.indexOf("forceRebuild = true"))
+    val refresh = source("EngineManager").substringAfter("private fun refreshSnapshotInternal(")
+      .substringBefore("private fun liveRuntimeEvidence(")
+    val guard = refresh.indexOf("snapshotReplacementDecision(forceRebuild, trackedChildAlive())")
+    assertTrue(guard in 0 until refresh.indexOf("SnapshotTransaction.recover("))
+    assertTrue(refresh.substring(guard, refresh.indexOf("SnapshotTransaction.recover("))
+      .contains("if (replacement != StartupRecovery.READY)"))
+    assertTrue(refresh.contains("if (!forceRebuild && snapshotFresh() && liveRuntimeComplete())"))
+    assertTrue(refresh.indexOf("SnapshotTransaction.Outcome.ROLLBACK_FAILED") in 1 until refresh.indexOf("snapshotFresh()"))
+    val afterSwap = refresh.substringAfter("val swapNotes = SnapshotTransaction.swap(")
+    assertTrue(afterSwap.indexOf("if (!liveRuntimeComplete())") in 1 until afterSwap.indexOf("writeFingerprint(fingerprint)"))
+    assertTrue(afterSwap.indexOf("if (result.ok)") in 1 until afterSwap.indexOf("SnapshotTransaction.clearMarker(filesDir)"))
   }
 
   private fun writeRuntime(root: File, nodeMarker: String, profileMarker: String) {
@@ -861,6 +1164,50 @@ class SnapshotTransactionTest {
   }
 
   @Test
+  fun recoveryCanRetryAfterATransientRollbackFailureAndConvergesIdempotently() {
+    val filesDir = tempDir()
+    try {
+      // The first recovery cannot create live/usr because live is a regular file.
+      File(filesDir, "live").writeText("temporary obstruction")
+      val stage = SnapshotTransaction.stageRoot(filesDir)
+      SnapshotFs.createDirectories(stage)
+      val previous = SnapshotTransaction.previousRoot(filesDir)
+      File(previous, "usr/bin").mkdirs()
+      File(previous, "usr/bin/node").writeText("last known runtime")
+      SnapshotTransaction.writeMarker(
+        filesDir,
+        SnapshotTransaction.Marker(SnapshotTransaction.Phase.SWAPPING, "fp-retry", 1L, listOf("usr")),
+      )
+
+      val failed = SnapshotTransaction.recover(filesDir, stage, File(filesDir, "live/usr"), File(filesDir, "live/home"))
+      assertEquals("first recovery must report the obstruction", SnapshotTransaction.Outcome.ROLLBACK_FAILED, failed.outcome)
+      assertTrue("failed recovery must retain its journal", SnapshotTransaction.readMarker(filesDir) != null)
+      assertEquals("rollback source must survive the failed attempt", "last known runtime", File(previous, "usr/bin/node").readText())
+
+      val failedAgain = SnapshotTransaction.recover(filesDir, stage, File(filesDir, "live/usr"), File(filesDir, "live/home"))
+      assertEquals("a repeated failure must remain an explicit failure", SnapshotTransaction.Outcome.ROLLBACK_FAILED, failedAgain.outcome)
+      assertTrue("repeated failure must still retain its journal", SnapshotTransaction.readMarker(filesDir) != null)
+      assertEquals("repeated failure must not consume its rollback source", "last known runtime", File(previous, "usr/bin/node").readText())
+
+      // Remove only the transient obstruction, then retry as the next process start would.
+      File(filesDir, "live").delete()
+      File(filesDir, "live").mkdirs()
+      val retried = SnapshotTransaction.recover(filesDir, stage, File(filesDir, "live/usr"), File(filesDir, "live/home"))
+      assertEquals("retry must complete the rollback", SnapshotTransaction.Outcome.ROLLED_BACK, retried.outcome)
+      assertEquals("previous runtime must be restored", "last known runtime", File(filesDir, "live/usr/bin/node").readText())
+      assertNull("converged transaction must clear its journal", SnapshotTransaction.readMarker(filesDir))
+      assertFalse("previous source is reclaimable only after successful restore", SnapshotFs.exists(previous))
+      assertFalse("stage residue is cleared after successful restore", SnapshotFs.exists(stage))
+
+      val repeated = SnapshotTransaction.recover(filesDir, stage, File(filesDir, "live/usr"), File(filesDir, "live/home"))
+      assertEquals("another startup after convergence is a no-op", SnapshotTransaction.Outcome.NONE, repeated.outcome)
+      assertEquals("re-entry must not change restored data", "last known runtime", File(filesDir, "live/usr/bin/node").readText())
+    } finally {
+      SnapshotFs.deletePath(filesDir)
+    }
+  }
+
+  @Test
   fun rollbackReportsOkSoTheCallerCanDecideAboutTheMarker() {
     val filesDir = tempDir()
     try {
@@ -957,6 +1304,95 @@ class SnapshotTransactionTest {
     }
   }
 
+  @Test
+  fun spacePrecheckIncludesPreservedFactoryOverwriteCopies() {
+    val filesDir = tempDir()
+    try {
+      val live = File(filesDir, "live").apply { mkdirs() }
+      val stage = SnapshotTransaction.stageRoot(filesDir)
+      writeRuntime(live, "old-node", "old-profile")
+      writeRuntime(stage, "new-node", "new-profile")
+      val liveProfiles = File(live, "home/.dsh/profiles")
+      val stagedProfiles = File(stage, "home/.dsh/profiles")
+      File(liveProfiles, "web/node_modules/p/cordis.yml").apply {
+        parentFile!!.mkdirs()
+        writeBytes(ByteArray(512 * 1024))
+      }
+      File(stagedProfiles, "web/node_modules/p/cordis.yml").apply { parentFile!!.mkdirs(); writeText("factory\n") }
+      var asked = 0L
+      runCatching {
+        SnapshotTransaction.swap(
+          filesDir, stage, File(live, "usr"), File(live, "home"), preserved, "fp-preserve-space", 1L,
+          spaceCheck = { required -> asked = required; "stop" },
+        )
+      }
+      val backupBytes = SnapshotFs.sizeOf(liveProfiles)
+      assertTrue("preserved overwrite bytes must be added to the existing safety allowance",
+        asked >= backupBytes + backupBytes / 4 + 64L * 1024 * 1024 + 512L * 1024)
+      val ownDiff = SnapshotTransaction.preservedBytes(
+        stagedProfiles,
+        liveProfiles,
+        SnapshotTransaction.profileUserFacingFiles(stagedProfiles),
+      )
+      assertTrue("our 512 KiB user file must be in the reservation", ownDiff >= 512L * 1024)
+    } finally {
+      SnapshotFs.deletePath(filesDir)
+    }
+  }
+
+  @Test
+  fun preservationFailureAbortsBeforeTheLiveFileIsReplaced() {
+    val filesDir = tempDir()
+    try {
+      val live = File(filesDir, "live").apply { mkdirs() }
+      val stage = SnapshotTransaction.stageRoot(filesDir)
+      writeRuntime(live, "old-node", "old-profile")
+      writeRuntime(stage, "new-node", "new-profile")
+      val rel = "home/.dsh/profiles/web/node_modules/p/big.bin"
+      val liveFile = File(live, rel).apply { parentFile!!.mkdirs(); writeText("user data") }
+      File(stage, rel).apply { parentFile!!.mkdirs(); writeText("factory") }
+      val error = runCatching {
+        SnapshotTransaction.swap(
+          filesDir = filesDir,
+          stagedRoot = stage,
+          usrDir = File(live, "usr"),
+          homeDir = File(live, "home"),
+          preservedNames = preserved,
+          fingerprint = "fp-preserve-fail",
+          startedAt = 1L,
+          preserveCopy = { _, _ -> throw IOException("simulated disk full") },
+        )
+      }.exceptionOrNull()
+      assertTrue("preserve failure must abort", error != null)
+      assertEquals("user data", liveFile.readText())
+    } finally {
+      SnapshotFs.deletePath(filesDir)
+    }
+  }
+
+  @Test
+  fun sameSizedCorruptPreservationAbortsBeforeReplacingUserBytes() {
+    val filesDir = tempDir()
+    try {
+      val live = File(filesDir, "live").apply { mkdirs() }
+      val stage = SnapshotTransaction.stageRoot(filesDir)
+      writeRuntime(live, "old-node", "same-profile")
+      writeRuntime(stage, "new-node", "same-profile")
+      val rel = "home/.dsh/profiles/web/node_modules/p/user.bin"
+      val original = byteArrayOf(1, 2, 3, 4, 5)
+      val target = File(live, rel).apply { parentFile!!.mkdirs(); writeBytes(original) }
+      File(stage, rel).apply { parentFile!!.mkdirs(); writeText("factory") }
+      val error = runCatching {
+        SnapshotTransaction.swap(
+          filesDir, stage, File(live, "usr"), File(live, "home"), preserved, "fp-bad-copy", 1L,
+          preserveCopy = { from, to -> to.writeBytes(ByteArray(from.length().toInt())) },
+        )
+      }.exceptionOrNull()
+      assertTrue("same-size corruption must reject preservation", error is SnapshotFsException)
+      assertEquals(CODE_PRESERVE_FAILED, (error as SnapshotFsException).code)
+      assertTrue("original bytes must survive", target.readBytes().contentEquals(original))
+    } finally { SnapshotFs.deletePath(filesDir) }
+  }
 
   // ── 0.14.1 D-1 设备侧收尾：已摘除插件的存量迁移 ────────────────────────────────
   //
@@ -1026,6 +1462,7 @@ class SnapshotTransactionTest {
 
       // 幂等：再来一次完整交换（必须重新铺好 staged 树——上一轮已把它换进 live），
       // 迁移不得再有动作、更不得抛错。
+      SnapshotTransaction.finish(filesDir)
       val stage2 = SnapshotTransaction.stageRoot(filesDir)
       SnapshotFs.createDirectories(stage2)
       writeRuntime(stage2, "new-node-2", "new-profile-2")
@@ -1146,6 +1583,433 @@ class SnapshotTransactionTest {
     } finally {
       SnapshotFs.deletePath(filesDir)
     }
+  }
+
+  // ── native 控制切流：android-manage / android-vdisplay 的精确物理清退 ─────────────
+  //
+  // 覆盖升级里 profile 根的两个清单是用户面（不会被工厂面替换），所以「从注入集删掉一个插件」
+  // 在老设备上等于没删：条目还在、包还在、引擎照旧装配。这里钉住清退的四个边界：
+  //   ① 这两个旧执行器对**所有** profile 生效（用户自建 profile 里挂一份也是第二个输入源），
+  //      其它历史退役插件仍只清工厂 profile（web/headless）；
+  //   ② 身份按「id + 包名」或「包名」匹配：同 id 不同包的用户 fork 保留；
+  //   ③ 父路径是符号链接时不跟随，绝不删到 profile 之外；
+  //   ④ 重复迁移是空操作，失败可回滚到迁移前。
+
+  @Test
+  fun retiresAndroidManageAndVdisplayAcrossFactoryProfilesOnly() {
+    val filesDir = tempDir()
+    try {
+      val live = File(filesDir, "live").apply { mkdirs() }
+      val stage = SnapshotTransaction.stageRoot(filesDir)
+      writeRuntime(stage, "new-node", "new-profile")
+      writeFactoryProfile(live, "web")
+      writeFactoryProfile(live, "headless")
+      val userProfile = File(live, "home/.dsh/profiles/custom")
+      writeProfilePatch(
+        userProfile,
+        listOf(
+          "- insert:",
+          "    - id: android-manage",
+          "      name: '@dsh-android/dsh-android-manage'",
+        ),
+      )
+      File(userProfile, "package.json").writeText(
+        "{\"name\":\"my-own-profile\",\"dependencies\":{\"@dsh-android/dsh-android-manage\":\"9.9.9\"}}\n",
+      )
+      val userPackage = File(userProfile, "node_modules/@dsh-android/dsh-android-manage")
+      File(userPackage, "index.js").apply { parentFile!!.mkdirs(); writeText("user") }
+
+      SnapshotTransaction.swap(
+        filesDir = filesDir,
+        stagedRoot = stage,
+        usrDir = File(live, "usr"),
+        homeDir = File(live, "home"),
+        preservedNames = preserved,
+        fingerprint = "fp-retire-1",
+        startedAt = 11L,
+      )
+
+      for (name in listOf("web", "headless")) {
+        val patch = File(live, "home/.dsh/profiles/" + name + "/cordis.patch.yml").readText()
+        assertFalse(name + "：android-manage 条目必须消失", patch.contains("id: android-manage"))
+        assertFalse(name + "：android-vdisplay 条目必须消失", patch.contains("id: android-vdisplay"))
+        assertTrue(name + "：无关装配条目必须保留", patch.contains("id: keep-me"))
+        assertFalse(
+          name + "：存量包目录必须删除",
+          File(live, "home/.dsh/profiles/" + name + "/node_modules/@dsh-android/dsh-android-manage").exists(),
+        )
+        assertFalse(
+          name + "：vdisplay 包目录必须删除",
+          File(live, "home/.dsh/profiles/" + name + "/node_modules/@dsh-android/dsh-android-vdisplay").exists(),
+        )
+        val deps = org.json.JSONObject(
+          File(live, "home/.dsh/profiles/" + name + "/package.json").readText(),
+        ).getJSONObject("dependencies")
+        assertFalse(name + "：退役依赖必须从 package.json 摘掉", deps.has("@dsh-android/dsh-android-manage"))
+        assertFalse(name + "：vdisplay 依赖同样摘掉", deps.has("@dsh-android/dsh-android-vdisplay"))
+        assertTrue(name + "：用户依赖必须保留", deps.has("user-plugin"))
+      }
+
+      // 两个旧执行器是**完整退役**（用户明确定例）：用户自建 profile 里挂一份同样是第二个输入源，
+      // 所以这里也解除注册、摘依赖、清包；条目落进 profile 内的备份文件而不是直接消失。
+      // 其它历史退役插件（dsh-model-sync 等）仍只动工厂 profile。
+      val userPatch = File(userProfile, "cordis.patch.yml").readText()
+      assertFalse("用户自建 profile 的旧执行器条目也必须摘除（否则双 input）",
+        userPatch.contains("name: '@dsh-android/dsh-android-manage'"))
+      assertFalse("用户自建 profile 的旧执行器包必须删除", userPackage.exists())
+      assertFalse(
+        "用户自建 profile 的旧执行器依赖必须摘掉",
+        org.json.JSONObject(File(userProfile, "package.json").readText())
+          .getJSONObject("dependencies").has("@dsh-android/dsh-android-manage"),
+      )
+    } finally {
+      SnapshotFs.deletePath(filesDir)
+    }
+  }
+
+  @Test
+  fun retirementKeepsUserOwnedSameIdOrSameNameEntries() {
+    val filesDir = tempDir()
+    try {
+      val live = File(filesDir, "live").apply { mkdirs() }
+      val stage = SnapshotTransaction.stageRoot(filesDir)
+      writeRuntime(stage, "new-node", "new-profile")
+      writeFactoryProfile(live, "web")
+      val web = File(live, "home/.dsh/profiles/web")
+      writeProfilePatch(
+        web,
+        listOf(
+          "- insert:",
+          "    - id: android-manage",
+          "      name: '@user/my-own-manage'",
+          "    - id: custom-vdisplay",
+          "      name: '@dsh-android/dsh-android-vdisplay'",
+          "    - id: android-manage",
+          "      name: '@dsh-android/dsh-android-manage'",
+          "      config:",
+          "        keep: true",
+          "    - id: keep-me",
+          "      name: '@dsh-android/keep-me'",
+        ),
+      )
+      val userPackage = File(web, "node_modules/@dsh-android/dsh-android-manage")
+      File(userPackage, "index.js").apply { parentFile!!.mkdirs(); writeText("user") }
+
+      SnapshotTransaction.swap(
+        filesDir = filesDir,
+        stagedRoot = stage,
+        usrDir = File(live, "usr"),
+        homeDir = File(live, "home"),
+        preservedNames = preserved,
+        fingerprint = "fp-retire-2",
+        startedAt = 12L,
+      )
+
+      val patch = File(web, "cordis.patch.yml").readText()
+      // 身份边界：同 id 但换了包名 = 用户自己的 fork，保留；
+      // 同包名但换了挂载 id = 仍是旧执行器，照样注册旧工具面，必须退役。
+      assertTrue("同 id 不同包名的用户 fork 必须保留", patch.contains("@user/my-own-manage"))
+      assertTrue("保留的 fork 条目 id 仍在", patch.contains("id: android-manage"))
+      assertFalse("同包名不同 id 仍是旧执行器，必须退役", patch.contains("id: custom-vdisplay"))
+      assertTrue("无关条目保留", patch.contains("id: keep-me"))
+      // 变的是退役力度：旧执行器即使带用户 config 也要解除注册（配置进备份），
+      // 否则它一旦被装配就是第二个输入执行器。
+      assertEquals(
+        "带 config 的旧执行器条目同样退役，只留一条同 id 不同包的用户条目",
+        1,
+        Regex("id: android-manage").findAll(patch).count(),
+      )
+      assertFalse("用户 config 不得留在装配面（旧执行器不再注册）", patch.contains("keep: true"))
+      assertFalse(
+        "旧执行器包目录必须清掉：清单里只剩指向别的包的条目",
+        File(web, "node_modules/@dsh-android/dsh-android-manage").exists(),
+      )
+      val backups = (web.listFiles() ?: emptyArray()).filter { it.name.startsWith(".pre-cordis.patch.yml-") }
+      assertEquals("带 config 的退役条目留一份备份", 1, backups.size)
+      assertTrue("备份里保留用户配置原文", backups.single().readText().contains("keep: true"))
+    } finally {
+      SnapshotFs.deletePath(filesDir)
+    }
+  }
+
+  @Test
+  fun retirementDoesNotFollowSymlinkedScopeOutsideTheProfile() {
+    val filesDir = tempDir()
+    val outside = tempDir()
+    try {
+      val live = File(filesDir, "live").apply { mkdirs() }
+      val stage = SnapshotTransaction.stageRoot(filesDir)
+      writeRuntime(stage, "new-node", "new-profile")
+      writeFactoryProfile(live, "web")
+      val web = File(live, "home/.dsh/profiles/web")
+      writeProfilePatch(
+        web,
+        listOf(
+          "- insert:",
+          "    - id: android-manage",
+          "      name: '@dsh-android/dsh-android-manage'",
+        ),
+      )
+      // 逃逸形态：@dsh-android 这一层是指向 profile 之外的链接，真实内容在 outside 里。
+      val outsideScope = File(outside, "@dsh-android")
+      File(outsideScope, "dsh-android-manage").apply { mkdirs(); File(this, "index.js").writeText("outside") }
+      SnapshotFs.createDirectories(File(web, "node_modules"))
+      val linked = File(web, "node_modules/@dsh-android")
+      val created = runCatching { Files.createSymbolicLink(linked.toPath(), outsideScope.toPath()) }.isSuccess
+      if (!created) return
+
+      SnapshotTransaction.swap(
+        filesDir = filesDir,
+        stagedRoot = stage,
+        usrDir = File(live, "usr"),
+        homeDir = File(live, "home"),
+        preservedNames = preserved,
+        fingerprint = "fp-retire-3",
+        startedAt = 13L,
+      )
+
+      assertTrue(
+        "父路径是链接时不得跟随删除（会把 profile 之外的用户内容删掉）",
+        File(outsideScope, "dsh-android-manage/index.js").isFile,
+      )
+      assertTrue("链接本体也不得被删", SnapshotFs.isSymbolicLink(linked))
+      val patch = File(web, "cordis.patch.yml").readText()
+      assertFalse("清单条目仍然按精确身份摘除", patch.contains("id: android-manage"))
+    } finally {
+      SnapshotFs.deletePath(filesDir)
+      SnapshotFs.deletePath(outside)
+    }
+  }
+
+  /**
+   * 回滚证据：清退是 profiles 合并的一部分，合并中断时整目录从 previous 备份还原。
+   *
+   * 只验证「成功清退」不够：清退是删除动作，合并中途被杀若留下半清退的 profile，装配面
+   * 会既缺工厂条目又缺用户条目。这里构造 SWAPPING + 完整 previous 备份，确认 recovery 把
+   * 退役条目、退役包目录和用户依赖按迁移前的样子还原（下一次刷新再重试清退）。
+   */
+  @Test
+  fun interruptedRetirementRestoresThePreMigrationProfileFromBackup() {
+    val filesDir = tempDir()
+    try {
+      val live = File(filesDir, "live").apply { mkdirs() }
+      val stage = SnapshotTransaction.stageRoot(filesDir)
+      writeRuntime(stage, "new-node", "new-profile")
+      // live 已被清退一半：条目与包都没了，只剩无关条目。
+      writeFactoryProfile(live, "web")
+      val liveProfile = File(live, "home/.dsh/profiles/web")
+      writeProfilePatch(liveProfile, listOf("- id: keep-me", "  name: '@dsh-android/keep-me'"))
+      SnapshotFs.deletePath(File(liveProfile, "node_modules/@dsh-android/dsh-android-manage"))
+      SnapshotFs.deletePath(File(liveProfile, "node_modules/@dsh-android/dsh-android-vdisplay"))
+      // previous = 清退之前的备份：清单是迁移前的样子，且**不含 node_modules**。
+      // 不带 node_modules 是有意的：完整性判据只在它存在时要求符号链接（issue #273 的形态），
+      // 而本机没有建链权限。本用例要证的是「两个清单与依赖随备份整目录还原」。
+      val previous = SnapshotTransaction.previousRoot(filesDir)
+      val backupProfile = File(previous, "home/.dsh/profiles/web")
+      SnapshotFs.createDirectories(backupProfile)
+      File(backupProfile, "package.json").writeText(
+        "{\"name\":\"dsh-profile-web\",\"dsh\":{\"profile\":{\"bundles\":[]}}," +
+          "\"dependencies\":{\"@dsh-android/dsh-android-manage\":\"0.3.0\",\"user-plugin\":\"7\"}}\n",
+      )
+      writeProfilePatch(
+        backupProfile,
+        listOf(
+          "- id: keep-me",
+          "  name: '@dsh-android/keep-me'",
+          "- insert:",
+          "    - id: android-manage",
+          "      name: '@dsh-android/dsh-android-manage'",
+        ),
+      )
+      SnapshotTransaction.writeMarker(
+        filesDir,
+        SnapshotTransaction.Marker(
+          SnapshotTransaction.Phase.SWAPPING, "fp-retire-rollback", 16L, listOf("home/.dsh/profiles"),
+        ),
+      )
+
+      val recovery = SnapshotTransaction.recover(filesDir, stage, File(live, "usr"), File(live, "home"))
+
+      assertEquals(SnapshotTransaction.Outcome.ROLLED_BACK, recovery.outcome)
+      val restored = File(live, "home/.dsh/profiles/web")
+      val patch = File(restored, "cordis.patch.yml").readText()
+      assertTrue("回滚必须还原退役前的装配条目", patch.contains("id: android-manage"))
+      assertFalse("备份里没有 vdisplay 条目，回滚后也不得凭空多出来", patch.contains("id: android-vdisplay"))
+      assertTrue("回滚必须还原无关条目", patch.contains("id: keep-me"))
+      val deps = org.json.JSONObject(File(restored, "package.json").readText()).getJSONObject("dependencies")
+      assertTrue("回滚必须还原退役前的依赖行", deps.has("@dsh-android/dsh-android-manage"))
+      assertTrue("回滚保留用户依赖", deps.has("user-plugin"))
+      assertFalse(
+        "回滚后不得残留本次事务的 marker（下次启动重新走完整刷新）",
+        File(filesDir, SnapshotTransaction.MARKER_NAME).exists(),
+      )
+    } finally {
+      SnapshotFs.deletePath(filesDir)
+    }
+  }
+
+  /**
+   * 用户自建 profile 也必须退役旧执行器（用户明确授权的兼容升级）。
+   *
+   * 只清工厂 profile 不够：自定义 profile 里挂一份旧 manage/vdisplay 照样注册旧工具面，
+   * 与原生 setText/点击并存 = 双 input。两个旧包即使带用户 `config:` 也解除注册，
+   * 但配置先备份到 profile 内的 `.pre-cordis.patch.yml-*.retired`，用户可复查。
+   * 同 id 但不同包名的自定义 fork 仍保留（精确包名才退役），其它第三方插件一概不动。
+   */
+  @Test
+  fun retiresOldExecutorsEvenInUserCreatedProfilesButKeepsCustomForks() {
+    val filesDir = tempDir()
+    try {
+      val live = File(filesDir, "live").apply { mkdirs() }
+      val stage = SnapshotTransaction.stageRoot(filesDir)
+      writeRuntime(stage, "new-node", "new-profile")
+      // 用户自建 profile：名字与结构都不像工厂容器（无 dsh-profile-* / dsh.profile）。
+      val custom = File(live, "home/.dsh/profiles/custom")
+      writeProfilePatch(
+        custom,
+        listOf(
+          "- insert:",
+          "    - id: android-manage",
+          "      name: '@dsh-android/dsh-android-manage'",
+          "      config:",
+          "        keep: true",
+          "    - id: user-manage-fork",
+          "      name: '@dsh-android/dsh-android-manage'",
+          "    - id: android-manage",
+          "      name: '@user/my-own-manage'",
+          "    - id: my-vdisplay",
+          "      name: '@dsh-android/dsh-android-vdisplay'",
+          "    - id: keep-me",
+          "      name: '@user/third-party'",
+        ),
+      )
+      File(custom, "package.json").writeText(
+        "{\"name\":\"my-own-profile\",\"dsh\":{\"profile\":{\"bundles\":[" +
+          "\"@dsh-android/dsh-android-manage\",\"@user/third-party\"]}},\"dependencies\":{" +
+          "\"@dsh-android/dsh-android-manage\":\"0.3.0\"," +
+          "\"@dsh-android/dsh-android-vdisplay\":\"0.1.0\",\"@user/third-party\":\"1.0.0\"}}\n",
+      )
+      for (pkg in listOf("dsh-android-manage", "dsh-android-vdisplay")) {
+        File(custom, "node_modules/@dsh-android/" + pkg + "/lib").apply {
+          mkdirs()
+          File(this, "index.js").writeText("old-executor")
+        }
+      }
+      File(custom, "node_modules/@user/third-party").apply { mkdirs(); File(this, "index.js").writeText("keep") }
+
+      SnapshotTransaction.swap(
+        filesDir = filesDir,
+        stagedRoot = stage,
+        usrDir = File(live, "usr"),
+        homeDir = File(live, "home"),
+        preservedNames = preserved,
+        fingerprint = "fp-retire-custom",
+        startedAt = 17L,
+      )
+
+      val patch = File(custom, "cordis.patch.yml").readText()
+      assertFalse("旧 manage 条目必须从用户自建 profile 摘除（否则双 input）",
+        patch.contains("name: '@dsh-android/dsh-android-manage'"))
+      assertFalse("旧 vdisplay 条目必须摘除，即使挂载 id 是用户自定的",
+        patch.contains("name: '@dsh-android/dsh-android-vdisplay'"))
+      assertTrue("同 id 但不同包名的自定义 fork 必须保留", patch.contains("name: '@user/my-own-manage'"))
+      assertTrue("无关第三方插件保留", patch.contains("name: '@user/third-party'"))
+      assertFalse("旧 manage 包目录必须清掉",
+        File(custom, "node_modules/@dsh-android/dsh-android-manage").exists())
+      assertFalse("旧 vdisplay 包目录必须清掉",
+        File(custom, "node_modules/@dsh-android/dsh-android-vdisplay").exists())
+      assertTrue("其它第三方包不得连带删除",
+        File(custom, "node_modules/@user/third-party/index.js").isFile)
+      val manifest = org.json.JSONObject(File(custom, "package.json").readText())
+      val deps = manifest.getJSONObject("dependencies")
+      assertFalse("旧 manage 依赖必须摘除", deps.has("@dsh-android/dsh-android-manage"))
+      assertFalse("旧 vdisplay 依赖必须摘除", deps.has("@dsh-android/dsh-android-vdisplay"))
+      assertTrue("用户其它依赖必须保留", deps.has("@user/third-party"))
+      val bundles = manifest.getJSONObject("dsh").getJSONObject("profile").getJSONArray("bundles")
+      val bundleList = (0 until bundles.length()).map { bundles.getString(it) }
+      assertTrue("退役包不得留在 bundles",
+        bundleList.none { it == "@dsh-android/dsh-android-manage" || it == "@dsh-android/dsh-android-vdisplay" })
+      assertTrue("用户 bundle 保留", bundleList.contains("@user/third-party"))
+      val backups = (custom.listFiles() ?: emptyArray()).filter { it.name.startsWith(".pre-cordis.patch.yml-") }
+      assertEquals("带 config 的退役条目必须留一份备份", 1, backups.size)
+      val backupText = backups.single().readText()
+      assertTrue("备份里必须含用户配置原文", backupText.contains("keep: true"))
+    } finally {
+      SnapshotFs.deletePath(filesDir)
+    }
+  }
+
+  fun retirementIsIdempotentAcrossRepeatedRefreshes() {
+    val filesDir = tempDir()
+    try {
+      val live = File(filesDir, "live").apply { mkdirs() }
+      writeFactoryProfile(live, "web")
+      val first = SnapshotTransaction.swap(
+        filesDir = filesDir,
+        stagedRoot = SnapshotTransaction.stageRoot(filesDir).also { writeRuntime(it, "n1", "p1") },
+        usrDir = File(live, "usr"),
+        homeDir = File(live, "home"),
+        preservedNames = preserved,
+        fingerprint = "fp-retire-4a",
+        startedAt = 14L,
+      )
+      assertTrue(
+        "第一轮必须留下清退记录：" + first.joinToString("；"),
+        first.any { it.contains("android-manage") },
+      )
+      SnapshotTransaction.finish(filesDir)
+      val stage2 = SnapshotTransaction.stageRoot(filesDir)
+      writeRuntime(stage2, "n2", "p2")
+      val second = SnapshotTransaction.swap(
+        filesDir = filesDir,
+        stagedRoot = stage2,
+        usrDir = File(live, "usr"),
+        homeDir = File(live, "home"),
+        preservedNames = preserved,
+        fingerprint = "fp-retire-4b",
+        startedAt = 15L,
+      )
+      assertTrue(
+        "第二轮不得再报清退动作（幂等）：" + second.joinToString("；"),
+        second.none { it.contains("删除存量包") || it.contains("摘除挂载") },
+      )
+    } finally {
+      SnapshotFs.deletePath(filesDir)
+    }
+  }
+
+  /** 出厂 profile：name=dsh-profile-* + dsh.profile 块，带两条退役插件与一条用户依赖。 */
+  private fun writeFactoryProfile(root: File, name: String) {
+    val profile = File(root, "home/.dsh/profiles/" + name)
+    SnapshotFs.createDirectories(profile)
+    File(profile, "package.json").writeText(
+      "{\"name\":\"dsh-profile-" + name + "\",\"dsh\":{\"profile\":{\"bundles\":[]}}," +
+        "\"dependencies\":{\"@dsh-android/dsh-android-manage\":\"0.3.0\"," +
+        "\"@dsh-android/dsh-android-vdisplay\":\"0.1.0\",\"user-plugin\":\"7\"}}\n",
+    )
+    writeProfilePatch(
+      profile,
+      listOf(
+        "- id: keep-me",
+        "  name: '@dsh-android/keep-me'",
+        "- insert:",
+        "    - id: android-manage",
+        "      name: '@dsh-android/dsh-android-manage'",
+        "    - id: android-vdisplay",
+        "      name: '@dsh-android/dsh-android-vdisplay'",
+      ),
+    )
+    for (pkg in listOf("dsh-android-manage", "dsh-android-vdisplay")) {
+      File(profile, "node_modules/@dsh-android/" + pkg + "/lib").apply {
+        mkdirs()
+        File(this, "index.js").writeText("stale")
+      }
+    }
+  }
+
+  private fun writeProfilePatch(profile: File, lines: List<String>) {
+    SnapshotFs.createDirectories(profile)
+    File(profile, "cordis.patch.yml").writeText(lines.joinToString("\n") + "\n")
   }
 
   // ── M.2 A（issue #273 ①）：回滚不得丢符号链接、不得把半份备份当 live ──────────────
@@ -1314,6 +2178,37 @@ class SnapshotTransactionTest {
     }
   }
 
+  @Test
+  fun writeMarkerPreservesAnUnexpectedDirectoryAndItsContents() {
+    val filesDir = tempDir()
+    try {
+      val target = SnapshotTransaction.markerFile(filesDir)
+      target.mkdirs()
+      val original = File(target, "recovery-evidence").apply { writeText("preserve") }
+      try {
+        SnapshotTransaction.writeMarker(filesDir,
+          SnapshotTransaction.Marker(SnapshotTransaction.Phase.SWAPPING, "fp", 1L))
+        org.junit.Assert.fail("a directory cannot become transaction recovery authority")
+      } catch (error: SnapshotFsException) {
+        assertEquals(CODE_MARKER_WRITE, error.code)
+        // 判别力（2026-10-26 复核）：只断言 code 不够——底层 renameTo/直写落到目录上同样会失败，
+        // 抛出的也是同一个 snapshot-marker-write。于是「显式类型检查被删掉」在 Windows/Linux 上
+        // 都能悄悄保持全绿，这条防线就没有可证伪性。这里钉住**显式检查自己的措辞**：
+        // 只有真的先做了「不跟随链接、只认普通文件」的判定，消息里才会带上 not a regular file。
+        val detail = (error.message ?: "") + " | " + (error.cause?.message ?: "")
+        assertTrue(
+          "拒绝必须来自显式的目标类型检查（消息含 not a regular file），不能只靠底层 rename 失败: " + detail,
+          detail.contains("not a regular file"),
+        )
+      }
+      assertTrue(target.isDirectory)
+      assertEquals("preserve", original.readText())
+      assertFalse(File(filesDir, ".snapshot-transaction.tmp").exists())
+    } finally {
+      SnapshotFs.deletePath(filesDir)
+    }
+  }
+
   /**
    * 正证（B）：正常写入**不得**经过「先删目标」的窗口 —— 判据是写入后 marker 立即可读，
    * 且 tmp 不残留。旧实现的 deletePath 窗口无法在单线程 JVM 里「同步」被抓到，
@@ -1365,7 +2260,7 @@ class SnapshotTransactionTest {
       writeRuntime(live, "old-node", "old-profile")
       writeRuntime(stage, "new-node", "new-profile")
       File(live, "home/.dsh/profiles/web/package.json").writeText(
-        """{"dependencies":{"@user/pin":"1.0.0"},"dsh":{"profile":{"bundles":["@user/custom"]}}}""",
+        """{"dependencies":{"@user/pin":"1.0.0"},"dsh":{"profile":{"bundles":["@user/custom"],"futureCapability":{"enabled":true}}},"futureUserSchema":{"version":7,"unknownFlag":"keep-me"}}""",
       )
       File(stage, "home/.dsh/profiles/web/package.json").writeText(
         """{"dependencies":{"@factory/new":"2.0.0"},"dsh":{"profile":{"bundles":["@deepseek-ai/dsh-base"]}}}""",
@@ -1387,6 +2282,9 @@ class SnapshotTransactionTest {
       val deps = root.getJSONObject("dependencies")
       assertTrue("用户 pin 必须幸存", deps.has("@user/pin"))
       assertTrue("工厂新增依赖必须补入", deps.has("@factory/new"))
+      assertEquals("schema 演进不得丢弃未知用户顶层字段", "keep-me", root.getJSONObject("futureUserSchema").getString("unknownFlag"))
+      assertTrue("schema 演进不得丢弃未知用户嵌套字段",
+        root.getJSONObject("dsh").getJSONObject("profile").getJSONObject("futureCapability").getBoolean("enabled"))
       val bundles = root.getJSONObject("dsh").getJSONObject("profile").getJSONArray("bundles")
       val list = (0 until bundles.length()).map { bundles.getString(it) }
       assertTrue("用户 bundle 幸存", list.contains("@user/custom"))
@@ -1548,7 +2446,9 @@ class SnapshotTransactionTest {
           preservedNames = preserved,
           fingerprint = "fp-space",
           startedAt = 1L,
+          extractionBudget = SnapshotTransaction.ExtractionBudget(1000L shl 20, 1064L shl 20),
           spaceCheck = { required ->
+            assertTrue("交换检查不应再计已分配的 stage", required in (64L shl 20)..(65L shl 20))
             "存储空间不足：运行时更新需要约 " + (required / (1024 * 1024)) + " MB，当前仅 3 MB。"
           },
         )
@@ -1557,6 +2457,8 @@ class SnapshotTransactionTest {
       }
       assertTrue("空间不足必须抛 InsufficientSpaceException（不是泛化的刷新失败）", threw != null)
       assertTrue("异常必须携带 requiredBytes（供用户面显示）", (threw?.requiredBytes ?: 0L) > 0L)
+      val refusal = requireNotNull(threw)
+      assertEquals(1000L + refusal.requiredMiB, requireNotNull(refusal.retryMiB))
       assertTrue("文案必须含 MB 数字: " + threw?.message, (threw?.message ?: "").contains("MB"))
       assertEquals(
         "预检必须在动树之前：live 未被改动",
@@ -1592,6 +2494,7 @@ class SnapshotTransactionTest {
     val readTargets = LinkedHashMap<String, String>()
 
     override fun isLink(file: File): Boolean = file.absolutePath in links
+    override fun existsNoFollow(file: File): Boolean = isLink(file) || super.existsNoFollow(file)
 
     override fun linkTargetOf(file: File): java.nio.file.Path {
       if (failOnRead) throw java.io.IOException("synthetic read-link failure")
@@ -1983,5 +2886,607 @@ class SnapshotTransactionTest {
     } finally {
       SnapshotFs.deletePath(filesDir)
     }
+  }
+
+  @Test
+  fun transactionAdmissionRefusesEveryOverlapAndResidueShape() {
+    assertTrue(SnapshotTransaction.canBeginFactoryTransaction(false, false))
+    assertFalse(SnapshotTransaction.canBeginFactoryTransaction(true, false))
+    assertFalse(SnapshotTransaction.canBeginFactoryTransaction(false, true))
+
+    assertTrue(SnapshotTransaction.canBeginOnlineTransaction(false, false, false, false))
+    assertFalse(SnapshotTransaction.canBeginOnlineTransaction(true, false, false, false))
+    assertFalse(SnapshotTransaction.canBeginOnlineTransaction(false, true, false, false))
+    assertFalse(SnapshotTransaction.canBeginOnlineTransaction(false, false, true, false))
+    assertFalse("unowned previous runtime residue is never overwritten",
+      SnapshotTransaction.canBeginOnlineTransaction(false, false, false, true))
+    assertFalse("unowned stage residue is retained and blocks an online transaction",
+      SnapshotTransaction.canBeginOnlineTransaction(false, false, false, false, true))
+  }
+
+  @Test
+  fun onlineSwapIgnoresArchiveHomeAndRollsBackOnUnconfirmedRestart() {
+    val filesDir = tempDir()
+    try {
+      val stage = SnapshotTransaction.stageRoot(filesDir)
+      val usr = File(filesDir, "usr")
+      val home = File(filesDir, "home").apply { mkdirs() }
+      File(usr, "bin/node").apply { parentFile.mkdirs(); writeText("old-runtime") }
+      File(home, ".dsh/sessions/s1.jsonl").apply { parentFile.mkdirs(); writeText("keep-user-data") }
+      File(home, ".dsh/profiles/web/cordis.patch.yml").apply { parentFile.mkdirs(); writeText("live-profile-must-not-change") }
+      File(stage, "usr/bin/node").apply { parentFile.mkdirs(); writeText("new-runtime") }
+      File(stage, "home/.dsh/profiles/web/cordis.patch.yml").apply {
+        parentFile.mkdirs(); writeText("archive-profile-must-not-activate")
+      }
+      File(stage, "home/.dsh/sessions/s1.jsonl").apply {
+        parentFile.mkdirs(); writeText("archive-user-data-must-not-activate")
+      }
+      SnapshotTransaction.writeMarker(
+        filesDir,
+        SnapshotTransaction.Marker(
+          SnapshotTransaction.Phase.STAGED, "new-archive-sha", 1L,
+          purpose = SnapshotTransaction.Purpose.ONLINE_UPDATE, priorFingerprint = "old-bundled-sha",
+          baseFingerprint = "embedded-base-sha",
+        ),
+      )
+
+      SnapshotTransaction.swap(
+        filesDir, stage, usr, home, emptySet(), "new-archive-sha", 1L,
+        purpose = SnapshotTransaction.Purpose.ONLINE_UPDATE, priorFingerprint = "old-bundled-sha",
+        baseFingerprint = "embedded-base-sha",
+      )
+      assertEquals("new-runtime", File(usr, "bin/node").readText())
+      assertEquals("keep-user-data", File(home, ".dsh/sessions/s1.jsonl").readText())
+      assertEquals("live-profile-must-not-change", File(home, ".dsh/profiles/web/cordis.patch.yml").readText())
+      assertEquals("archive-profile-must-not-activate", File(stage, "home/.dsh/profiles/web/cordis.patch.yml").readText())
+      assertEquals(SnapshotTransaction.Purpose.ONLINE_UPDATE, SnapshotTransaction.readMarker(filesDir)?.purpose)
+      assertEquals("embedded-base-sha", SnapshotTransaction.readMarker(filesDir)?.baseFingerprint)
+
+      val recovery = SnapshotTransaction.recover(filesDir, stage, usr, home)
+      assertEquals(SnapshotTransaction.Outcome.ROLLED_BACK, recovery.outcome)
+      assertEquals("old-bundled-sha", recovery.fingerprintToRestore)
+      assertEquals("old-runtime", File(usr, "bin/node").readText())
+      assertEquals("keep-user-data", File(home, ".dsh/sessions/s1.jsonl").readText())
+      assertEquals("live-profile-must-not-change", File(home, ".dsh/profiles/web/cordis.patch.yml").readText())
+      assertFalse("transaction-owned full archive stage is cleaned after rollback", stage.exists())
+      assertNull(SnapshotTransaction.readMarker(filesDir))
+    } finally {
+      SnapshotFs.deletePath(filesDir)
+    }
+  }
+
+  @Test
+  fun factorySwapRechecksLiveBeforeColdRecoveryEvenIfRollbackCouldNotStart() {
+    val files = tempDir()
+    try {
+      val previous = SnapshotTransaction.previousRoot(files).apply { mkdirs() }
+      val stage = SnapshotTransaction.stageRoot(files)
+      val usr = File(files, "usr")
+      val home = File(files, "home")
+      val fingerprint = File(files, ".snapshot-fingerprint").apply { writeText("old") }
+      File(usr, "partial").apply { parentFile.mkdirs(); writeText("not bootable") }
+      SnapshotTransaction.writeMarker(files,
+        SnapshotTransaction.Marker(SnapshotTransaction.Phase.SWAPPED, "new", 1L, listOf("usr")))
+      fun restart() = SnapshotTransaction.recover(files, stage, usr, home) { File(usr, "bin/node").isFile }
+      repeat(2) {
+        assertEquals(SnapshotTransaction.Outcome.ROLLBACK_FAILED, restart().outcome)
+        assertEquals(SnapshotTransaction.Phase.SWAPPED, SnapshotTransaction.readMarker(files)?.phase)
+        assertTrue(previous.isDirectory)
+        assertEquals("old", fingerprint.readText())
+      }
+      File(previous, "usr/bin/node").apply { parentFile.mkdirs(); writeText("original") }
+      assertEquals(SnapshotTransaction.Outcome.ROLLED_BACK, restart().outcome)
+      assertEquals("original", File(usr, "bin/node").readText())
+      assertNull(SnapshotTransaction.readMarker(files))
+    } finally {
+      SnapshotFs.deletePath(files)
+    }
+  }
+
+  @Test
+  fun factoryRollbackCannotLeaveTheNewFingerprintOnTheRestoredTree() {
+    for (alreadyRestored in listOf(false, true)) {
+      val files = tempDir()
+      try {
+        val usr = File(files, "usr")
+        val target = if (alreadyRestored) usr else File(SnapshotTransaction.previousRoot(files), "usr")
+        File(target, "bin/node").apply { parentFile.mkdirs(); writeText("original") }
+        val identity = File(files, ".snapshot-fingerprint").apply { writeText("new\n") }
+        val phase = if (alreadyRestored) SnapshotTransaction.Phase.SWAPPING else SnapshotTransaction.Phase.SWAPPED
+        SnapshotTransaction.writeMarker(files, SnapshotTransaction.Marker(phase, "new", 1L, listOf("usr"),
+          restored = if (alreadyRestored) setOf("usr") else emptySet(), rollbackComplete = alreadyRestored))
+        val result = SnapshotTransaction.recover(files, SnapshotTransaction.stageRoot(files), usr, File(files, "home")) { false }
+        assertEquals(SnapshotTransaction.Outcome.ROLLED_BACK, result.outcome)
+        assertEquals("original", File(usr, "bin/node").readText())
+        assertEquals("", identity.readText())
+        assertNull(SnapshotTransaction.readMarker(files))
+      } finally { SnapshotFs.deletePath(files) }
+    }
+  }
+
+  @Test
+  fun onlyLegacyOnlineRollbackMayFinishAgainstTheVerifiedPriorIdentity() {
+    for (legacy in listOf(false, true)) {
+      val files = tempDir()
+      try {
+        val stage = SnapshotTransaction.stageRoot(files)
+        val usr = File(files, "usr")
+        val home = File(files, "home")
+        File(usr, "bin/node").apply { parentFile.mkdirs(); writeText("old-runtime") }
+        val fingerprint = File(files, ".snapshot-fingerprint").apply { writeText("different") }
+        val journal = SnapshotTransaction.markerFile(files)
+        journal.writeText("phase=SWAPPING\nfingerprint=next\nstarted=1\npurpose=ONLINE_UPDATE\n" +
+          "priorFingerprint=old\nmoved=usr\n" + if (legacy) "" else "restoreJournal=1\n")
+        fun restart() = SnapshotTransaction.recover(files, stage, usr, home)
+        assertEquals(SnapshotTransaction.Outcome.ROLLBACK_FAILED, restart().outcome)
+        fingerprint.writeText("old")
+        val recovered = restart()
+        assertEquals(if (legacy) SnapshotTransaction.Outcome.ROLLED_BACK
+          else SnapshotTransaction.Outcome.ROLLBACK_FAILED, recovered.outcome)
+        assertEquals(!legacy, journal.exists())
+        assertEquals("old-runtime", File(usr, "bin/node").readText())
+        assertEquals("old", fingerprint.readText())
+      } finally {
+        SnapshotFs.deletePath(files)
+      }
+    }
+  }
+
+  @Test
+  fun onlineRollbackRefusesWhenItsOnlyPriorRuntimeIsMissing() {
+    val filesDir = tempDir()
+    try {
+      val stage = SnapshotTransaction.stageRoot(filesDir)
+      val usr = File(filesDir, "usr")
+      val home = File(filesDir, "home").apply { mkdirs() }
+      File(usr, "bin/node").apply { parentFile.mkdirs(); writeText("old-runtime") }
+      File(stage, "usr/bin/node").apply { parentFile.mkdirs(); writeText("new-runtime") }
+      SnapshotTransaction.writeMarker(
+        filesDir,
+        SnapshotTransaction.Marker(SnapshotTransaction.Phase.STAGED, "new", 1L,
+          purpose = SnapshotTransaction.Purpose.ONLINE_UPDATE, priorFingerprint = "old"),
+      )
+      SnapshotTransaction.swap(
+        filesDir, stage, usr, home, emptySet(), "new", 1L,
+        purpose = SnapshotTransaction.Purpose.ONLINE_UPDATE, priorFingerprint = "old",
+      )
+      SnapshotFs.deletePath(File(SnapshotTransaction.previousRoot(filesDir), "usr"))
+
+      val recovery = SnapshotTransaction.recover(filesDir, stage, usr, home)
+      assertEquals(SnapshotTransaction.Outcome.ROLLBACK_FAILED, recovery.outcome)
+      assertTrue(recovery.failures.single().contains("online rollback source missing"))
+      assertEquals("new-runtime", File(usr, "bin/node").readText())
+      assertEquals("failed rollback must retain its journal", SnapshotTransaction.Phase.SWAPPED,
+        SnapshotTransaction.readMarker(filesDir)?.phase)
+    } finally {
+      SnapshotFs.deletePath(filesDir)
+    }
+  }
+
+  @Test
+  fun onlineSwappingJournalBeforeFirstRenameKeepsLivePriorRuntime() {
+    val filesDir = tempDir()
+    try {
+      val stage = SnapshotTransaction.stageRoot(filesDir)
+      val usr = File(filesDir, "usr")
+      val home = File(filesDir, "home").apply { mkdirs() }
+      File(usr, "bin/node").apply { parentFile.mkdirs(); writeText("old-runtime") }
+      File(stage, "usr/bin/node").apply { parentFile.mkdirs(); writeText("new-runtime") }
+      SnapshotTransaction.writeMarker(
+        filesDir,
+        SnapshotTransaction.Marker(
+          SnapshotTransaction.Phase.SWAPPING, "new-archive", 1L, moved = listOf("usr"),
+          purpose = SnapshotTransaction.Purpose.ONLINE_UPDATE, priorFingerprint = "old-bundled",
+        ),
+      )
+
+      val recovery = SnapshotTransaction.recover(filesDir, stage, usr, home)
+      assertEquals(SnapshotTransaction.Outcome.ROLLED_BACK, recovery.outcome)
+      assertEquals("old-bundled", recovery.fingerprintToRestore)
+      assertEquals("old-runtime", File(usr, "bin/node").readText())
+      assertFalse(stage.exists())
+      assertNull(SnapshotTransaction.readMarker(filesDir))
+    } finally {
+      SnapshotFs.deletePath(filesDir)
+    }
+  }
+
+  @Test
+  fun committedOnlineSwapRecoversForwardAndKeepsNewRuntime() {
+    val filesDir = tempDir()
+    try {
+      val stage = SnapshotTransaction.stageRoot(filesDir)
+      val usr = File(filesDir, "usr")
+      val home = File(filesDir, "home").apply { mkdirs() }
+      File(usr, "bin/node").apply { parentFile.mkdirs(); writeText("old-runtime") }
+      File(stage, "usr/bin/node").apply { parentFile.mkdirs(); writeText("new-runtime") }
+      File(stage, "home/.dsh/profiles/web/cordis.patch.yml").apply { parentFile.mkdirs(); writeText("staged-only") }
+      File(home, ".dsh/profiles/web/cordis.patch.yml").apply { parentFile.mkdirs(); writeText("user-home-stays") }
+      SnapshotTransaction.swap(
+        filesDir, stage, usr, home, emptySet(), "new", 1L,
+        purpose = SnapshotTransaction.Purpose.ONLINE_UPDATE, priorFingerprint = "old",
+      )
+      val swapped = SnapshotTransaction.readMarker(filesDir)!!
+      SnapshotTransaction.writeMarker(filesDir, swapped.copy(phase = SnapshotTransaction.Phase.ONLINE_COMMITTED))
+
+      val recovery = SnapshotTransaction.recover(filesDir, stage, usr, home)
+      assertEquals(SnapshotTransaction.Outcome.ROLLED_FORWARD, recovery.outcome)
+      assertEquals("new", recovery.fingerprintToCommit)
+      assertTrue(recovery.onlineUpdateCommit)
+      assertEquals("new-runtime", File(usr, "bin/node").readText())
+      assertEquals("user-home-stays", File(home, ".dsh/profiles/web/cordis.patch.yml").readText())
+      SnapshotTransaction.finish(filesDir)
+      assertFalse("committed transaction cleans its private full-archive stage", stage.exists())
+      assertNull(SnapshotTransaction.readMarker(filesDir))
+      assertFalse(SnapshotFs.exists(SnapshotTransaction.previousRoot(filesDir)))
+    } finally {
+      SnapshotFs.deletePath(filesDir)
+    }
+  }
+
+  @Test
+  fun oldTransactionMarkerWithoutPurposeRemainsFactory() {
+    val filesDir = tempDir()
+    try {
+      SnapshotTransaction.markerFile(filesDir).writeText("phase=SWAPPED\nfingerprint=legacy\nstarted=1\nmoved=usr\n")
+      assertEquals(SnapshotTransaction.Purpose.FACTORY, SnapshotTransaction.readMarker(filesDir)?.purpose)
+    } finally {
+      SnapshotFs.deletePath(filesDir)
+    }
+  }
+
+  @Test
+  fun unknownPurposeAndOnlineCommittedWithoutPurposeCannotCommitOrCleanUp() {
+    val filesDir = tempDir()
+    try {
+      val usr = File(filesDir, "usr/bin/node").apply { parentFile.mkdirs(); writeText("live") }
+      val home = File(filesDir, "home").apply { mkdirs() }
+      val marker = SnapshotTransaction.markerFile(filesDir)
+
+      marker.writeText("phase=SWAPPED\nfingerprint=next\nstarted=1\npurpose=FUTURE_KIND\nmoved=usr\n")
+      var recovery = SnapshotTransaction.recover(filesDir, SnapshotTransaction.stageRoot(filesDir), usr.parentFile.parentFile, home)
+      assertEquals(SnapshotTransaction.Purpose.UNKNOWN, SnapshotTransaction.readMarker(filesDir)?.purpose)
+      assertEquals(SnapshotTransaction.Outcome.ROLLBACK_FAILED, recovery.outcome)
+      assertEquals("live", usr.readText())
+      assertTrue(marker.exists())
+
+      marker.writeText("phase=ONLINE_COMMITTED\nfingerprint=next\nstarted=1\nmoved=usr\n")
+      recovery = SnapshotTransaction.recover(filesDir, SnapshotTransaction.stageRoot(filesDir), usr.parentFile.parentFile, home)
+      assertEquals("missing purpose defaults only for legacy factory markers", SnapshotTransaction.Purpose.FACTORY,
+        SnapshotTransaction.readMarker(filesDir)?.purpose)
+      assertEquals(SnapshotTransaction.Outcome.ROLLBACK_FAILED, recovery.outcome)
+      assertFalse(recovery.onlineUpdateCommit)
+      assertEquals("live", usr.readText())
+      assertTrue(marker.exists())
+    } finally {
+      SnapshotFs.deletePath(filesDir)
+    }
+  }
+
+  @Test
+  fun pruneOrphanUpdateArchivesDeletesOnlyUnreferencedUpdateTarballs() {
+    val filesDir = tempDir()
+    try {
+      val orphan1 = File(filesDir, "update-11111111-1111-1111-1111-111111111111.tar.xz").apply { writeText("stale") }
+      val active = File(filesDir, "update-22222222-2222-2222-2222-222222222222.tar.xz").apply { writeText("active") }
+      val unrelated = File(filesDir, "user-backup.tar.xz").apply { writeText("keep") }
+
+      val removed = SnapshotTransaction.pruneOrphanUpdateArchives(filesDir, activeFile = active)
+      assertEquals(listOf(orphan1.name), removed)
+      assertFalse(orphan1.exists())
+      assertTrue(active.exists())
+      assertTrue(unrelated.exists())
+    } finally {
+      SnapshotFs.deletePath(filesDir)
+    }
+  }
+
+  @Test
+  fun narrowedProfilesBackupSkipsUnchangedAndUserCustomTreesWhileRestoringBothOnRollback() {
+    val filesDir = tempDir()
+    try {
+      val live = File(filesDir, "live").apply { mkdirs() }
+      val stage = SnapshotTransaction.stageRoot(filesDir)
+      writeRuntime(live, "old-node", "old-profile")
+      writeRuntime(stage, "new-node", "new-profile")
+
+      val identicalBytes = ByteArray(256 * 1024) { (it % 127).toByte() }
+      File(live, "home/.dsh/profiles/web/node_modules/pkg/same.bin").apply {
+        parentFile.mkdirs()
+        writeBytes(identicalBytes)
+      }
+      File(stage, "home/.dsh/profiles/web/node_modules/pkg/same.bin").apply {
+        parentFile.mkdirs()
+        writeBytes(identicalBytes)
+      }
+      val userProfileAsset = File(live, "home/.dsh/profiles/custom-user/assets/big.bin").apply {
+        parentFile.mkdirs()
+        writeBytes(ByteArray(384 * 1024) { 9 })
+      }
+      File(live, "home/.dsh/profiles/custom-user/cordis.patch.yml").writeText("- id: custom-keep\n")
+      File(stage, "home/.dsh/profiles/web/node_modules/new-only/index.js").apply {
+        parentFile.mkdirs()
+        writeText("added\n")
+      }
+
+      var requiredSwapBytes = 0L
+      SnapshotTransaction.swap(
+        filesDir = filesDir,
+        stagedRoot = stage,
+        usrDir = File(live, "usr"),
+        homeDir = File(live, "home"),
+        preservedNames = preserved,
+        fingerprint = "fp-narrow",
+        startedAt = 1L,
+        spaceCheck = { required -> requiredSwapBytes = required; null },
+      )
+
+      val prevProfiles = File(filesDir, ".snapshot-previous/home/.dsh/profiles")
+      assertFalse(
+        "user custom profile large payload must not be duplicated into .snapshot-previous",
+        File(prevProfiles, "custom-user/assets/big.bin").exists(),
+      )
+      assertFalse(
+        "byte-identical factory file must not be duplicated into .snapshot-previous",
+        File(prevProfiles, "web/node_modules/pkg/same.bin").exists(),
+      )
+      assertTrue(
+        "modified factory manifest must still be backed up",
+        File(prevProfiles, "web/cordis.yml").isFile,
+      )
+      assertTrue(
+        "user custom profile cordis.patch.yml remains covered in narrowed backup",
+        File(prevProfiles, "custom-user/cordis.patch.yml").isFile,
+      )
+      assertTrue(
+        "precheck swap reservation excludes skipped identical & user custom trees",
+        requiredSwapBytes < 256L * 1024L + 128L * 1024L * 1024L &&
+          requiredSwapBytes < 64L * 1024L * 1024L + 200_000L,
+      )
+      assertTrue(File(live, "home/.dsh/profiles/web/node_modules/new-only/index.js").isFile)
+
+      val rb = SnapshotTransaction.rollback(
+        filesDir = filesDir,
+        stagedRoot = stage,
+        usrDir = File(live, "usr"),
+        homeDir = File(live, "home"),
+        marker = SnapshotTransaction.readMarker(filesDir)!!,
+      )
+      assertTrue("narrowed rollback must succeed: " + rb.failures, rb.ok)
+      assertEquals("old-profile", File(live, "home/.dsh/profiles/web/cordis.yml").readText())
+      assertTrue(userProfileAsset.isFile)
+      assertTrue(File(live, "home/.dsh/profiles/web/node_modules/pkg/same.bin").isFile)
+      assertFalse(
+        "entries newly added during failed merge must be removed on narrowed rollback",
+        File(live, "home/.dsh/profiles/web/node_modules/new-only/index.js").exists(),
+      )
+    } finally {
+      SnapshotFs.deletePath(filesDir)
+    }
+  }
+
+  /**
+   * issue #1863：旧版 live `cordis.patch.yml` 含双行单点写法（`agent-default-model` + `disabled: true`
+   * 与 `- insert: - id: agent-default-model-mobile`），跨版升级时 `FactoryProfilePatch.merge()` 必然把
+   * `agent-default-model-mobile` 归一迁走。退役结构校验必须放行本次计划内移除的 `LEGACY_MOBILE_ID`，
+   * 否则 `swap()` 抛出 `SnapshotFsException(snapshot-atomic-write)` 并锁死启动。
+   */
+  @Test
+  fun profileSwapNormalizesLegacyAgentDefaultModelWithoutTrippingRetirementGuard() {
+    val filesDir = tempDir()
+    try {
+      val live = File(filesDir, "live").apply { mkdirs() }
+      val stage = SnapshotTransaction.stageRoot(filesDir)
+      writeRuntime(live, "old-node", "old-profile")
+      writeRuntime(stage, "new-node", "new-profile")
+      val livePatch = File(live, "home/.dsh/profiles/web/cordis.patch.yml")
+      livePatch.writeText(
+        """
+          - id: agent-default-model
+            disabled: true
+          - insert:
+              - id: agent-default-model-mobile
+                name: '@deepseek-ai/dsh-agent-default-model'
+                config:
+                  provider: xiaomimimo
+                  model: mimo-v2.5
+          - insert:
+              - id: dsh-undo-savepoint
+                name: dsh-undo-savepoint
+          - id: ui-layout
+            disabled: true
+          - id: user-custom
+            config:
+              theme: keep
+        """.trimIndent() + "\n",
+      )
+      File(stage, "home/.dsh/profiles/web/cordis.patch.yml").writeText(
+        """
+          - id: agent-default-model
+            config:
+              provider: deepseek-official
+              model: deepseek-v4-flash
+          - insert:
+              - id: shell-termux
+                name: '@dsh-android/dsh-shell-termux'
+        """.trimIndent() + "\n",
+      )
+
+      SnapshotTransaction.swap(
+        filesDir = filesDir,
+        stagedRoot = stage,
+        usrDir = File(live, "usr"),
+        homeDir = File(live, "home"),
+        preservedNames = preserved,
+        fingerprint = "fp1863",
+        startedAt = 1L,
+      )
+
+      val merged = livePatch.readText()
+      assertFalse("归一后不得残留 agent-default-model-mobile", merged.contains("agent-default-model-mobile"))
+      assertFalse("退役工厂条目必须移除", merged.contains("dsh-undo-savepoint"))
+      assertFalse("退役 disabled 行必须移除", merged.contains("ui-layout"))
+      assertTrue("用户 provider 必须保留", merged.contains("provider: xiaomimimo"))
+      assertTrue("用户 model 必须保留", merged.contains("model: mimo-v2.5"))
+      assertFalse("上游行不得保留 disabled: true", merged.contains("disabled: true"))
+      assertTrue("用户自定义条目必须保留", merged.contains("id: user-custom"))
+      assertTrue("工厂新条目必须补入", merged.contains("id: shell-termux"))
+      SnapshotTransaction.finish(filesDir)
+    } finally {
+      SnapshotFs.deletePath(filesDir)
+    }
+  }
+
+  /**
+   * issue #1863 反证：
+   *  A) 用户自装同名 `agent-default-model-mobile`（非官方包名）不得触发归一且必须完整保留；
+   *  B) 写盘校验 `validateRetirementKeepsOtherEntries` 仍拦截计划外消失（即使 id 为 `agent-default-model-mobile`
+   *     或传了未授权的 `allowedRemovedIds`）。
+   */
+  @Test
+  fun profileSwapPreservesUserOwnedLegacyMobileNameAndRejectsUnplannedDrop() {
+    val filesDir = tempDir()
+    try {
+      val live = File(filesDir, "live").apply { mkdirs() }
+      val stage = SnapshotTransaction.stageRoot(filesDir)
+      writeRuntime(live, "old-node", "old-profile")
+      writeRuntime(stage, "new-node", "new-profile")
+      val livePatch = File(live, "home/.dsh/profiles/web/cordis.patch.yml")
+      livePatch.writeText(
+        """
+          - id: agent-default-model
+            disabled: true
+          - insert:
+              - id: agent-default-model-mobile
+                name: '@user/my-default-model'
+                config:
+                  provider: custom
+          - id: user-custom
+            config:
+              theme: keep
+        """.trimIndent() + "\n",
+      )
+      File(stage, "home/.dsh/profiles/web/cordis.patch.yml").writeText(
+        """
+          - id: agent-default-model
+            config:
+              provider: deepseek-official
+          - insert:
+              - id: shell-termux
+                name: '@dsh-android/dsh-shell-termux'
+        """.trimIndent() + "\n",
+      )
+
+      SnapshotTransaction.swap(
+        filesDir = filesDir,
+        stagedRoot = stage,
+        usrDir = File(live, "usr"),
+        homeDir = File(live, "home"),
+        preservedNames = preserved,
+        fingerprint = "fp1863-user",
+        startedAt = 2L,
+      )
+
+      val merged = livePatch.readText()
+      assertTrue("用户自装同名条目不得被归一删除", merged.contains("id: agent-default-model-mobile"))
+      assertTrue("用户自装包名必须保留", merged.contains("@user/my-default-model"))
+      assertTrue("用户自定义条目必须保留", merged.contains("id: user-custom"))
+      SnapshotTransaction.finish(filesDir)
+
+      val guard = SnapshotTransaction::class.java.getDeclaredMethod(
+        "validateRetirementKeepsOtherEntries",
+        String::class.java,
+        String::class.java,
+        String::class.java,
+        Set::class.java,
+      )
+      guard.isAccessible = true
+      val self = SnapshotTransaction::class.java.getDeclaredField("INSTANCE").get(null)
+
+      val beforeWithMobile = "- id: agent-default-model-mobile\n  name: '@user/my-default-model'\n- id: user-custom\n"
+      val afterDroppedMobile = "- id: user-custom\n"
+      val unplannedFailure = runCatching {
+        try {
+          guard.invoke(self, beforeWithMobile, afterDroppedMobile, "cordis.patch.yml", emptySet<String>())
+        } catch (e: java.lang.reflect.InvocationTargetException) {
+          throw e.targetException
+        }
+      }.exceptionOrNull()
+      assertTrue("未声明 LEGACY_MOBILE_ID 时消失必须抛出 SnapshotFsException", unplannedFailure is SnapshotFsException)
+      assertEquals(CODE_ATOMIC_WRITE, (unplannedFailure as SnapshotFsException).code)
+
+      val beforeWithCustom = "- id: user-custom\n- id: shell-termux\n"
+      val afterDroppedCustom = "- id: shell-termux\n"
+      val unauthorizedFailure = runCatching {
+        try {
+          guard.invoke(self, beforeWithCustom, afterDroppedCustom, "cordis.patch.yml", setOf("user-custom"))
+        } catch (e: java.lang.reflect.InvocationTargetException) {
+          throw e.targetException
+        }
+      }.exceptionOrNull()
+      assertTrue("政策上界之外的 id 即使传入 allowedRemovedIds 也必须被拦截", unauthorizedFailure is SnapshotFsException)
+      assertEquals(CODE_ATOMIC_WRITE, (unauthorizedFailure as SnapshotFsException).code)
+    } finally {
+      SnapshotFs.deletePath(filesDir)
+    }
+  }
+
+  @Test
+  fun smallFilePreflightUsesAllocatedBlocksAndKeepsSwapReserve() {
+    val sha = "a".repeat(64)
+    val manifest = org.json.JSONObject("""
+      {"schema":2,"complete":true,"fingerprint":"$sha","snapshotStorage":{
+       "entries":27001,"dataBytes":216000,"allocatedBytes":{"4096":110596096,"16384":442384384}}}
+    """)
+    fun allocation(block: Long, extra: Long) =
+      SnapshotTransaction.bundledAllocationBytes(manifest, sha, block) { extra }
+    assertEquals(27001L * 4096, allocation(4096, 0))
+    assertEquals(27001L * 8192, allocation(4096, 4096))
+    assertEquals(27001L * 16384, allocation(16384, -1))
+    assertEquals(27001L * 4096, allocation(4096, Long.MAX_VALUE))
+    val home = tempDir()
+    try {
+      val need = SnapshotTransaction.preExtractionRequiredBytes(requireNotNull(allocation(4096, 0)), home)
+      assertEquals(27001L * 4096 + 64L * 1024 * 1024, need)
+      assertTrue(need > 100L * 1024 * 1024)
+    } finally {
+      SnapshotFs.deletePath(home)
+    }
+  }
+
+  @Test
+  fun invalidOrStaleStorageInventoryCannotDrivePreflightOrProbe() {
+    val sha = "b".repeat(64)
+    val raw = """{"schema":2,"complete":true,"fingerprint":"$sha","snapshotStorage":{
+      "entries":4,"dataBytes":5000,"allocatedBytes":{"4096":12288}}}"""
+    fun reject(text: String, block: Long = 4096) {
+      assertNull(SnapshotTransaction.bundledAllocationBytes(org.json.JSONObject(text), sha, block) {
+        error("invalid inventory reached the allocation probe")
+      })
+    }
+    reject("{}")
+    reject(raw.replace(sha, "a".repeat(64)))
+    reject(raw.replace("true", "false"))
+    reject(raw.replace("snapshotStorage", "old"))
+    reject(raw.replace("12288", "-1"))
+    reject(raw.replace("12288", "12345"))
+    reject(raw.replace("12288", "4096"))
+    reject(raw.replace("12288", "65536"))
+    reject(raw.replace("5000", Long.MAX_VALUE.toString()))
+    reject(raw.replace(":4,", ":240001,"))
+    reject(raw.replace("12288", "\"12288\""))
+    reject(raw, 0)
+    reject(raw, 8192)
+  }
+
+  @Test
+  fun allocationPreflightRejectsOversizedMetadataWithoutAcceptingATruncatedPrefix() {
+    val limit = 512 * 1024
+    val json = """{"schema":2}""".padEnd(limit).toByteArray()
+    assertEquals(2, SnapshotTransaction.readAllocationManifest(json.inputStream()).getInt("schema"))
+    val tooLong = (json + ByteArray(10)).inputStream()
+    val failure = runCatching { SnapshotTransaction.readAllocationManifest(tooLong) }.exceptionOrNull()
+    assertTrue(failure is IOException)
+    assertEquals(9, tooLong.available())
   }
 }

@@ -21,13 +21,13 @@
   <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
   <!-- 0.13.2 W7：悬浮球（系统级悬浮窗，用户经设置页授予；OverlayController 引导）。 -->
   <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
-
-  <!-- 语音输入插件（@local/dsh-plugin-voice-input 等，Web Speech API）需要麦克风。
-       此前 manifest 未声明 RECORD_AUDIO，导致 appops 为 RECORD_AUDIO: ignore，
-       系统权限页也不出现「麦克风」入口，语音输入恒为「权限被拒绝」。 -->
-  <uses-permission android:name="android.permission.RECORD_AUDIO" />
-  <!-- 设备操控插件（@zseven-w/dsh-android：截图 / Vision OCR / UI 树）需要摄像头。 -->
+  <!-- 原生拍照（WebView 加号面板的拍照瓦片）：运行时申请，拒绝时桥回 permission-denied 且不弹二次窗。
+       uses-feature 声明 required=false —— 拍照是可选能力，没有相机的设备仍要能装本应用并跑引擎
+       （缺它时相机分支回 camera-unavailable，其余功能不受影响）。 -->
   <uses-permission android:name="android.permission.CAMERA" />
+  <uses-permission android:name="android.permission.RECORD_AUDIO" />
+  <uses-feature android:name="android.hardware.camera" android:required="false" />
+  <uses-feature android:name="android.hardware.camera.any" android:required="false" />
 
   <application
     android:label="@string/app_name"
@@ -39,36 +39,22 @@
     android:networkSecurityConfig="@xml/network_security_config"
     android:requestLegacyExternalStorage="true"
     android:preserveLegacyExternalStorage="true">
+    <meta-data android:name="com.dsharnessmobile.shell.PHONE_CONTROL_CUA" android:value="${phoneControlCua}" />
 
     <service
       android:name=".EngineService"
       android:exported="false"
       android:foregroundServiceType="dataSync" />
 
-    <!-- 0.13.2 ADB 输入通道 IME（ADBKeyboard 协议；android_ui_input 中文输入；
-         仅在被选为当前输入法时提交文本，见 AdbKeyboardService.canCommit）。 -->
+    <!-- 旧 WebView（<114）兼容档的远端渲染器：独立进程 + 数据目录后缀隔离
+         （docs/BROWSER-COMPAT-SPIKE-2026-10-24.md）。仅被主进程显式绑定，不导出；
+         BrowserHost 未接线（tier-2）前保持闲置。 -->
     <service
-      android:name=".AdbKeyboardService"
-      android:exported="true"
-      android:permission="android.permission.BIND_INPUT_METHOD"
-      android:label="@string/adb_keyboard_label">
-      <intent-filter>
-        <action android:name="android.view.InputMethod" />
-      </intent-filter>
-      <meta-data
-        android:name="android.view.im"
-        android:resource="@xml/input_method" />
-    </service>
+      android:name=".BrowserProcessService"
+      android:exported="false"
+      android:process=":browser" />
 
-    <!-- ADBKeyboard 协议广播入口（ADB_INPUT_TEXT/ADB_CLEAR_TEXT）；仅在 IME 活跃时生效。 -->
-    <receiver
-      android:name=".AdbKeyboardReceiver"
-      android:exported="true">
-      <intent-filter>
-        <action android:name="ADB_INPUT_TEXT" />
-        <action android:name="ADB_CLEAR_TEXT" />
-      </intent-filter>
-    </receiver>
+    <!-- Text input is owned by the native controller; no application IME is registered. -->
 
     <!-- 0.13.2 W7：悬浮球实时面板（TYPE_APPLICATION_OVERLAY + FileObserver 事件流）。 -->
     <service
@@ -77,7 +63,7 @@
 
     <!-- 0.13.5 W4：设备控制无障碍服务（语义控制面：按需取节点快照 + performAction）。
          用户在系统设置里开启一次即生效；未开启时控制通道失败关闭（回退 ADB 通道）。
-         控制队列只服务本机引擎（127.0.0.1:3080）且要求共享令牌。 -->
+         控制队列只服务本机引擎（默认 127.0.0.1:4145，端口冲突时由壳侧发布实际端口）且要求共享令牌。 -->
     <service
       android:name=".DeviceControlService"
       android:exported="true"
@@ -112,14 +98,41 @@
       </intent-filter>
     </receiver>
 
+    <!--
+      issue #1605：`launchMode="singleTop"`。
+
+      缺陷形态：此前没有 launchMode（= standard），而来件处理只在 `onCreate` 调用。
+      ① 发送方带 FLAG_ACTIVITY_SINGLE_TOP/CLEAR_TOP 时走 `onNewIntent`，来件完全不被处理
+         —— 文件既不拷贝也不提示，用户以为分享成功了；
+      ② 只带 NEW_TASK 时 standard 语义再压一个实例，而 `webViewRef` 与
+         `OverlayService.frameConsumer` 是进程级单例，旧实例 onDestroy 会清掉新实例的
+         frame consumer，无障碍 webSnapshot/webAction 可能指到被压下面的 WebView。
+
+      singleTop 让「应用已在前台」的来件走 onNewIntent（同一实例、同一 WebView、同一 consumer），
+      而冷启动仍走 onCreate —— 两条路径现在共用 `handleIncomingIntent`。
+    -->
     <activity
       android:name=".MainActivity"
+      android:enableOnBackInvokedCallback="true"
       android:exported="true"
-      android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|uiMode"
+      android:launchMode="singleTop"
+      android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|keyboard|navigation|uiMode"
       android:windowSoftInputMode="adjustResize">
       <intent-filter>
         <action android:name="android.intent.action.MAIN" />
         <category android:name="android.intent.category.LAUNCHER" />
+      </intent-filter>
+      <!-- 订阅登录回跳（0.14.11）：OAuth 回调页把用户送回本应用。
+           缺陷形态（真机 2026-11-07 实锤）：回调页用 `intent://oauth-return#Intent;scheme=com.dsharnessmobile.shell`
+           自动跳转，而 manifest 里从来没有这个 scheme —— 系统于是弹「打开方式」，列表里只有钉钉/Edge，
+           没有 DeepCode，用户以为跳转失败。注册后系统能把该 URI 直接交给本 Activity（singleTop，
+           走 onNewIntent），同时它也成为系统「默认打开」的显式候选，不再弹选择器。
+           只声明 scheme + host，不接受任意 scheme：URI 里不含 code/state，仅承载「回到应用」这一事实。 -->
+      <intent-filter>
+        <action android:name="android.intent.action.VIEW" />
+        <category android:name="android.intent.category.DEFAULT" />
+        <category android:name="android.intent.category.BROWSABLE" />
+        <data android:scheme="com.dsharnessmobile.shell" android:host="oauth-return" />
       </intent-filter>
       <!-- 0.13.0 F5（M3.5）：系统「使用其他应用打开」+ 分享面板入口（D14 查看与分享都支持）。 -->
       <intent-filter>
@@ -142,11 +155,25 @@
       </intent-filter>
     </activity>
 
+    <!-- 悬浮输入区的附件取件代理（entry_ui_v2，2026-11-12）：透明、无界面、取完即退。
+         为什么必须是 Activity：拍照/相册/文件三种取件都要走 Activity result 通道，而输入区住在
+         OverlayService 里。taskAffinity 置空 + excludeFromRecents；必须保留历史直到 ActivityResult 返回，
+         也不该把主界面顶走；Theme.Translucent.NoTitleBar 保证没有任何可见过渡。 -->
+    <activity
+      android:name=".OverlayAttachProxyActivity"
+      android:exported="false"
+      android:excludeFromRecents="true"
+      android:taskAffinity=""
+      android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
     <!-- 内置控制台：快照 bash 交互终端（引擎未运行时也可排查）。 -->
+    <activity android:name=".RepairActivity" android:exported="false"
+      android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|keyboard|navigation"
+      android:windowSoftInputMode="adjustResize" />
     <activity
       android:name=".ConsoleActivity"
       android:exported="false"
-      android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|uiMode"
+      android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|keyboard|navigation|uiMode"
       android:windowSoftInputMode="adjustResize" />
 
     <!-- 外部阅读器打开文件（issue #52）：FileProvider 向 ACTION_VIEW 目标
