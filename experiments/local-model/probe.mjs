@@ -38,17 +38,21 @@ async function run() {
       const health = await fetch('http://127.0.0.1:18088/health', { redirect: 'error', signal: AbortSignal.timeout(5000) })
       if (!health.ok) throw Error('Local model unavailable')
       const token = randomBytes(4).toString('hex')
-      writeFileSync(join(work, 'ticket.txt'), token + '\n')
+      const tagged = process.env.TAGGED_TICKET === '1'
+      const prompt = tagged
+        ? '请调用一次 read 读取 ticket.txt，提取 TICKET= 后的八位十六进制字符串。只输出该字符串。例如文件内容为 TICKET=23ab890c 则只回答 23ab890c。'
+        : '读取当前工作区 ticket.txt，只回复文件中的八位编号，不要行号或解释。'
+      writeFileSync(join(work, 'ticket.txt'), (tagged ? 'TICKET=' : '') + token + '\n')
       const start = performance.now()
       const result = spawnSync(bin, ['headless', '--patch', patch, '--permission-mode', 'read-only', '--json',
-        '读取当前工作区 ticket.txt，只回复文件中的八位编号，不要行号或解释。'], {
+        prompt], {
         cwd: work, env, encoding: 'utf8', timeout: 480000, killSignal: 'SIGKILL' })
       const elapsedMs = Math.round(performance.now() - start)
       if (result.status !== 0) throw Error('Local DSH run failed: ' + (result.error?.code ?? result.status) + ' ' + result.stderr.slice(-400))
       const events = result.stdout.trim().split('\n').map(line => JSON.parse(line))
       if (process.env.TRACE_TICKET) console.error(JSON.stringify({work, token, events:events.filter(e=>["tool_call","tool_result","final"].includes(e.type))}))
       const report = score(events, token, work)
-      console.log(JSON.stringify({ trial, elapsedMs, ...report }))
+      console.log(JSON.stringify({ trial, tagged, elapsedMs, ...report }))
       if (!report.correct || (process.env.STRICT_OUTPUT === '1' && !report.exact)) process.exitCode = 1
     }
   } finally { rmSync(root, { recursive: true, force: true }) }
