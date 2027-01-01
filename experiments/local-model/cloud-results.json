@@ -1,0 +1,208 @@
+{
+  "date": "2027-01-01",
+  "host": "Linux x86_64 CPU, Node 24.24.0, llama.cpp b13880, DSH 0.4.0-rc.2",
+  "scope": "Synthetic one-file tasks, read-only. Timings include DSH startup and concurrent load, exclude model loading. Not device measurements.",
+  "miniCPM5_2B_first_run_before_alias_change": [
+    {
+      "elapsed_ms": 294557,
+      "read_count": 1,
+      "read_returned_value": true,
+      "answer_contains_value": true,
+      "strict_pass": true,
+      "token": "3529fbc4",
+      "reply_length": 8,
+      "output_tokens": 22
+    },
+    {
+      "elapsed_ms": 32181,
+      "read_count": 1,
+      "read_returned_value": true,
+      "answer_contains_value": true,
+      "strict_pass": true,
+      "token": "79d622c2",
+      "reply_length": 8,
+      "output_tokens": 23
+    },
+    {
+      "elapsed_ms": 54800,
+      "read_count": 6,
+      "read_returned_value": true,
+      "answer_contains_value": true,
+      "strict_pass": false,
+      "token": "07d85fe3",
+      "reply_length": 84,
+      "output_tokens": 128
+    }
+  ],
+  "miniCPM5_2B_final": [
+    {
+      "elapsed_ms": 115615,
+      "read_count": 1,
+      "read_returned_value": true,
+      "answer_contains_value": true,
+      "strict_pass": true,
+      "token": "e4ba852e",
+      "reply_length": 8,
+      "output_tokens": 23
+    },
+    {
+      "elapsed_ms": 7798,
+      "read_count": 1,
+      "read_returned_value": true,
+      "answer_contains_value": true,
+      "strict_pass": true,
+      "token": "18376585",
+      "reply_length": 8,
+      "output_tokens": 21
+    },
+    {
+      "elapsed_ms": 7585,
+      "read_count": 1,
+      "read_returned_value": true,
+      "answer_contains_value": true,
+      "strict_pass": true,
+      "token": "6ccba160",
+      "reply_length": 8,
+      "output_tokens": 22
+    }
+  ],
+  "lfm3_1_7B_final_two_processes": [
+    {
+      "elapsed_ms": 74916,
+      "read_count": 1,
+      "read_returned_value": true,
+      "answer_contains_value": true,
+      "strict_pass": false,
+      "token": "d7a62332",
+      "reply_length": 435,
+      "output_tokens": 158
+    },
+    {
+      "strict_pass": false,
+      "error": "DSH exit 1 without a final scored record. Next trial did not start."
+    }
+  ],
+  "qwen3_5_2B_tagged_control": [
+    {
+      "elapsed_ms": 77646,
+      "read_count": 1,
+      "read_returned_value": true,
+      "answer_contains_value": true,
+      "strict_pass": false,
+      "token": "da859988",
+      "reply_length": 23,
+      "output_tokens": 54
+    },
+    {
+      "elapsed_ms": 7745,
+      "read_count": 1,
+      "read_returned_value": true,
+      "answer_contains_value": false,
+      "strict_pass": false,
+      "token": "539115c1",
+      "reply_length": 8,
+      "output_tokens": 45
+    },
+    {
+      "elapsed_ms": 11944,
+      "read_count": 1,
+      "read_returned_value": true,
+      "answer_contains_value": false,
+      "strict_pass": false,
+      "token": "71de5b11",
+      "reply_length": 8,
+      "output_tokens": 45
+    }
+  ],
+  "mirror_probe": [
+    {
+      "model": "MiniCPM5-2B",
+      "host": "huggingface.co",
+      "http_status": 206,
+      "bytes": 131072,
+      "seconds": 7.515717
+    },
+    {
+      "model": "MiniCPM5-2B",
+      "host": "hf-mirror.com",
+      "http_status": 206,
+      "bytes": 131072,
+      "seconds": 7.599298
+    },
+    {
+      "model": "LFM3-1.7B",
+      "host": "modelscope.cn",
+      "http_status": 206,
+      "bytes": 131072,
+      "seconds": 7.859635
+    },
+    {
+      "model": "MiniCPM5-2B",
+      "host": "modelscope.cn",
+      "http_status": 206,
+      "bytes": 131072,
+      "seconds": 8.070594
+    },
+    {
+      "model": "LFM3-1.7B",
+      "host": "huggingface.co",
+      "http_status": 206,
+      "bytes": 131072,
+      "seconds": 6.849907
+    },
+    {
+      "model": "2B",
+      "host": "hf-mirror.com",
+      "http_status": 206,
+      "bytes": 131072,
+      "seconds": 6.434865
+    },
+    {
+      "model": "LFM3-1.7B",
+      "host": "hf-mirror.com",
+      "http_status": 206,
+      "bytes": 131072,
+      "seconds": 7.021277
+    },
+    {
+      "model": "2B",
+      "host": "modelscope.cn",
+      "http_status": 206,
+      "bytes": 131072,
+      "seconds": 7.055509
+    },
+    {
+      "model": "0.8B",
+      "host": "huggingface.co",
+      "http_status": 206,
+      "bytes": 131072,
+      "seconds": 5.444007
+    },
+    {
+      "model": "2B",
+      "host": "huggingface.co",
+      "http_status": 206,
+      "bytes": 131072,
+      "seconds": 5.979076
+    },
+    {
+      "model": "0.8B",
+      "host": "modelscope.cn",
+      "http_status": 206,
+      "bytes": 131072,
+      "seconds": 6.803953
+    },
+    {
+      "model": "0.8B",
+      "host": "hf-mirror.com",
+      "http_status": 206,
+      "bytes": 131072,
+      "seconds": 9.139955
+    }
+  ],
+  "other_runs": [
+    "Qwen3.5-2B original task, absolute-path diagnostic: read correct file, final reply contained only a line number.",
+    "DSH 0.4.1-alpha.2, 8192-token context: Qwen3.5-2B exceeded context, Qwen3.5-0.8B exited 1.",
+    "Excluded a preliminary LFM3 run shared by two competing clients after a bind failure. Separate plugin runs recorded here."
+  ]
+}
